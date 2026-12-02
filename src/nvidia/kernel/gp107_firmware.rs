@@ -82,11 +82,30 @@ impl Drop for ImageBuffer {
     }
 }
 
+/// Linux-firmware directory of the Pascal chip being brought up
+/// (GP104 = nvidia/gp104, GP106 = nvidia/gp106, GP107 = nvidia/gp107; same file names).
+static CHIP_DIR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(7);
+
+pub(crate) fn set_chip_dir(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    let dir = match id { ChipId::Gp104 => 4, ChipId::Gp106 => 6, _ => 7 };
+    CHIP_DIR.store(dir, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn chip_dir() -> u32 {
+    CHIP_DIR.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 macro_rules! gp107_file {
     ($name:literal) => {
-        concat!("nvidia/gp107/", $name, ".bin\0").as_bytes()
+        match crate::gp107_firmware::chip_dir() {
+            4 => concat!("nvidia/gp104/", $name, ".bin\0").as_bytes(),
+            6 => concat!("nvidia/gp106/", $name, ".bin\0").as_bytes(),
+            _ => concat!("nvidia/gp107/", $name, ".bin\0").as_bytes(),
+        }
     };
 }
+pub(crate) use gp107_file;
 
 struct Graphics {
     boot: FirmwareBytes,
@@ -536,12 +555,12 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0xf4, 0),
     (0xf8, 0),
 ];
-const CONTEXT_LIMIT: usize = 0x100000;
+const CONTEXT_LIMIT: usize = 0x180000; // original + clone of a GP104 main image (0xb8b00 measured on a GTX 1070)
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
 const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
 const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
-const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + PAGE as usize;
+const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + 2 * PAGE as usize; // 3 leaf page tables: the GP104/GP106 context area and golden buffer
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const USERD_CHANNELS: u32 = 4096;
 const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
@@ -888,9 +907,7 @@ fn instance_image(
     let offset = virtual_base % REGION;
     let leaves = (offset + bytes as u64).div_ceil(REGION);
     if (instance | data | virtual_base) & (PAGE - 1) != 0
-        || virtual_base >= 0x20000000
-        || bytes == 0
-        || leaves > 2
+        || virtual_base >= 0x20000000 || bytes == 0 || leaves > 3
         || virtual_base / REGION + leaves > 256
         || image.len() != (5 + leaves as usize) * PAGE as usize
     {
@@ -1094,6 +1111,17 @@ fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> 
 #[inline(never)]
 fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
+    // A P106-100 (GP106) FECS raises its host interrupt during boot (ucode code 0x18 in mailbox 6);
+    // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. A GTX 1070
+    // (GP104) and the GP107 path leave it clear, so this is a no-op there.
+    let pending = guard.read(0x409c18)?;
+    if pending != 0 {
+        let code = guard.read(FECS + 0x818)?;
+        unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0224, code) };
+        guard.write(0x409c20, pending)?;
+        guard.write(FECS + 0x858, u32::MAX)?;
+        guard.write(0x400100, 0x0008_0000)?;
+    }
     guard.write(FECS_MAILBOX0, 0)?;
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
     guard.write(FECS_METHOD_PUSH, 0x21)?;
@@ -1714,6 +1742,7 @@ fn reset_context_switch(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
 
 /// Bind and save the inactive context. The caller owns the empty channel and
 /// stops both FIFO and GR before restoring this instance and backing pages.
+
 #[inline(never)]
 fn verify_context_transfer(
     aperture: &mut Aperture<'_>,

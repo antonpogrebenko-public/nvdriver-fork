@@ -1762,7 +1762,14 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
-    owner->gp107 = ((info->boot0 >> 20) & 0x1ff) == 0x137;
+    /* These chips share signed-runtime retirement; PMU clocks remain GP107-only. */
+    switch ((info->boot0 >> 20) & 0x1ff) {
+    case 0x134:
+    case 0x136:
+    case 0x137:
+        owner->gp107 = true;
+        break;
+    }
     /* A previous binding can have left streaming DMA in quarantine. Verify
      * the PCIe fence even across module reload before publishing a new owner. */
     if (owner->gp107) {

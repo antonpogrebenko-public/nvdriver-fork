@@ -2567,6 +2567,7 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
+    gp107_firmware::set_chip_dir(profile.id);
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
         (
@@ -2599,7 +2600,9 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)? {
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
+    {
         return Ok(true);
     }
     let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
@@ -2643,7 +2646,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
     #[cfg(not(nv_rs_edu_guest))]
-    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+    if runtime
+        && matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        )
         && try_gp107_signed_runtime(lease, profile)?
     {
         return Ok(());
