@@ -1250,7 +1250,13 @@ impl Session {
             transport: &mut self.transport,
             hardware: &mut clock.hardware,
         };
-        if let Some([client, handle, flags, duration, _]) = request {
+        if let Some([client, handle, flags, duration, destroy]) = request {
+            if policy.hardware.gp102 && (destroy != 0 || flags == gp107_boost::CLEAR_CUDA) {
+                policy.io.note(0x4c47_0201, destroy);
+                policy.io.note(0x4c47_0202, client);
+                policy.io.note(0x4c47_0203, handle);
+                policy.io.note(0x4c47_0204, flags);
+            }
             let existing = clock.owners.iter().position(|slot| {
                 slot.as_ref()
                     .is_some_and(|owner| owner.client == client && owner.handle == handle)
@@ -1357,8 +1363,17 @@ impl Session {
 }
 
 impl RuntimeClock {
-    pub(super) fn destroy(&mut self, client: u32, handle: u32) -> Result<(), NvStatus> {
+    pub(super) fn destroy(&mut self, client: u32, handle: u32, pci: *mut c_void) -> Result<(), NvStatus> {
         let clock = self.data();
+        if clock.hardware.gp102 {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0201, 1);
+                nv_rs_bringup_note(pci, 0x4c47_0202, client);
+                nv_rs_bringup_note(pci, 0x4c47_0203, handle);
+                nv_rs_bringup_note(pci, 0x4c47_0204, 0);
+            }
+        }
+
         let existing = clock.owners.iter().position(|slot| {
             slot.as_ref()
                 .is_some_and(|owner| owner.client == client && owner.handle == handle)
@@ -1715,6 +1730,33 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    fn log_mclk_restore_fault(io: &mut PmuIo<'_, '_>) {
+        io.note(0x4c47_01e0, 0xdead);
+        for (note, reg) in [
+            (0x4c47_01e1, 0x0040_0700),
+            (0x4c47_01e2, 0x0040_0100),
+            (0x4c47_01e3, 0x0040_0110),
+            (0x4c47_01e4, 0x0000_2100),
+            (0x4c47_01e5, 0x0000_259c),
+            (0x4c47_01e6, 0x0010_0e60),
+            (0x4c47_01e7, 0x0010_a100),
+            (0x4c47_01e8, 0x0010_a04c),
+            (0x4c47_01e9, 0x0010_a008),
+        ] {
+            if let Ok(v) = io.register(reg) {
+                io.note(note, v);
+            }
+        }
+        let mut st_pack = 0u32;
+        for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
+            if let Ok(st) = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE) {
+                st_pack |= (st & 0xf) << (fbp * 4);
+            }
+        }
+        io.note(0x4c47_01ea, st_pack);
+    }
+
+    #[inline(never)]
     fn verify_gp102_strap0(io: &mut PmuIo<'_, '_>) -> Result<u8, NvStatus> {
         let boot0 = io.register(0x0000_0000)?;
         let chip = (boot0 >> 20) & 0x1ff;
@@ -1757,6 +1799,7 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
         word_count: usize,
+        sequence: u32,
     ) -> Result<NvStatus, NvStatus> {
         use pmu_fbq::Io;
         if transport.has_failed() {
@@ -1769,7 +1812,9 @@ impl ClockHardware {
         let bytes = &seq_buf.bytes()[..byte_len];
         io.surface_write(gp10x_mclk_p0::SEQ_SURFACE_OFFSET, bytes)?;
         let mut rpc = gp10x_mclk_p0::build_seq_rpc(byte_len as u32);
+        io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
         let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
+        io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
         let packed = u32::from(rpc[5]) | (u32::from(rpc[4]) << 8) | ((byte_len as u32) << 16);
         io.note(0x4c47_01dc, packed);
         let status = res?;
@@ -1785,11 +1830,12 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
         word_count: usize,
+        sequence: u32,
     ) -> Result<NvStatus, NvStatus> {
         if self.mclk_restore_failed || transport.has_failed() {
             return Err(INVALID_STATE);
         }
-        Self::run_seq_words_in(self.seq_buf.as_ref().ok_or(INVALID_STATE)?, io, transport, word_count)
+        Self::run_seq_words_in(self.seq_buf.as_ref().ok_or(INVALID_STATE)?, io, transport, word_count, sequence)
     }
 
     #[inline(never)]
@@ -1841,7 +1887,7 @@ impl ClockHardware {
         }
         io.write_register(0x0013_7300, 0x2000_0103)?;
         let n1 = self.write_seq_words(|w| gp10x_mclk_p0::build_seq1_init_p8(active_subp0, w))?;
-        self.run_seq_words(io, transport, n1)?;
+        self.run_seq_words(io, transport, n1, 1)?;
         Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
         Self::write_fbpa_050_all(io, false)?;
         self.mclk_init_done = true;
@@ -1889,7 +1935,7 @@ impl ClockHardware {
                     w,
                 )
             })?;
-            self.run_seq_words(io, transport, n2)?;
+            self.run_seq_words(io, transport, n2, 2)?;
             self.mclk_p0_active = true;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P0)?;
             Self::write_fbpa_050_all(io, true)?;
@@ -1939,7 +1985,7 @@ impl ClockHardware {
             let n3 = Self::write_seq_words_in(seq_buf, |w| {
                 gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
             })?;
-            Self::run_seq_words_in(seq_buf, io, transport, n3)?;
+            Self::run_seq_words_in(seq_buf, io, transport, n3, 3)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
             Self::write_fbpa_050_all(io, true)?;
             Self::log_mclk_snapshot(io, 0x0303)?;
@@ -1953,7 +1999,7 @@ impl ClockHardware {
             let n4 = Self::write_seq_words_in(seq_buf, |w| {
                 gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w)
             })?;
-            Self::run_seq_words_in(seq_buf, io, transport, n4)?;
+            Self::run_seq_words_in(seq_buf, io, transport, n4, 4)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             Self::write_fbpa_050_all(io, false)?;
             *mclk_p0_active = false;
@@ -1962,6 +2008,7 @@ impl ClockHardware {
         })();
         if let Err(err) = res {
             io.note(0x4c47_01df, err.0 | 0x8000_0000);
+            Self::log_mclk_restore_fault(io);
         }
         res
     }
@@ -2015,9 +2062,9 @@ impl ClockHardware {
                 io.note(0x4c47_01dd, r9a00);
                 io.note(0x4c47_01de, r9a280);
                 let n_exit = self.write_seq_words(gp10x_mclk_p0::build_probe_exit)?;
-                self.run_seq_words(io, transport, n_exit)?;
+                self.run_seq_words(io, transport, n_exit, 16)?;
                 let n_fb = self.write_seq_words(gp10x_mclk_p0::build_probe_fb_stop)?;
-                self.run_seq_words(io, transport, n_fb)?;
+                self.run_seq_words(io, transport, n_fb, 17)?;
                 Self::log_mclk_snapshot(io, 0x0101)
             }
             2 => {

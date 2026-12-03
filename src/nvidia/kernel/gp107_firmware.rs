@@ -2192,7 +2192,7 @@ impl RuntimeClockControl<'_, '_> {
             if destroy != 0 {
                 return self
                     .clock
-                    .destroy(client, handle)
+                    .destroy(client, handle, self.lease.pci_token())
                     .err()
                     .map_or(0, |status| status.0);
             }
