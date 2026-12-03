@@ -2590,6 +2590,7 @@ fn try_gp107_signed_runtime(
             Err(-19)
         };
     }
+    unsafe { gp107_firmware::scrub_protected_video(lease)? };
     let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
     if shadow <= runtime_floor {
         return Ok(false);

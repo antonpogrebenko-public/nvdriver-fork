@@ -947,7 +947,69 @@ fn avoid_protected(aperture: &mut Aperture<'_>, start: u64, end: u64) -> Result<
     Ok(())
 }
 
-impl PreparedFirmware {}
+impl PreparedFirmware {
+}
+
+struct ScrubIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    error: i32,
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for ScrubIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        self.guard.read(offset).map_err(|error| {
+            self.error = error;
+            nv_rs_abi::NvStatus(0x40)
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        self.guard.write(offset, value).map_err(|error| {
+            self.error = error;
+            nv_rs_abi::NvStatus(0x40)
+        })
+    }
+}
+
+impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
+    fn delay_us(&mut self, microseconds: u32) {
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
+/// Runs the NVDEC scrubber when the VBIOS left the video protected region locked, before the
+/// ACR cycle reads the WPR bounds. Nothing is touched when it is not locked. Unlike Nouveau,
+/// a locked region without the scrubber file is an error: the ACR cycle cannot run under it.
+#[inline(never)]
+pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease) -> Result<(), i32> {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let pci = guard.pci_token();
+    let mut io = ScrubIo { guard: &mut guard, error: -5 };
+    let required = scrub::scrub_required(&mut io);
+    if !required.map_err(|_| io.error)? {
+        return Ok(());
+    }
+    drop(guard);
+    let blob = unsafe { FirmwareBytes::request(pci, gp107_file!("nvdec/scrubber"))? };
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let mut io = ScrubIo { guard: &mut guard, error: -5 };
+    let result = scrub::scrub(&mut io, blob.bytes());
+    let (code, error) = match result {
+        Ok(()) => (0, 0),
+        Err(Error::Register(_)) => (1, io.error),
+        Err(Error::Image) => (2, -22),
+        Err(Error::NoEngine) => (3, -19),
+        Err(Error::Timeout) => (4, -110),
+        Err(Error::Mailbox(mailbox)) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0231, mailbox) };
+            (5, -5)
+        }
+        Err(Error::StillLocked) => (6, -5),
+    };
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0230, code) };
+    if error == 0 { Ok(()) } else { Err(error) }
+}
+
 
 // Linux v6.8 Nouveau subdev/pmu/{gm200,gp102}.c uses the PMU-specific
 // context trigger and the common Falcon state register without an IRQ gate.
