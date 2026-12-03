@@ -161,9 +161,14 @@ pub(super) fn read_vin_fuses(
     guard: &mut LockedGpuRegisters,
 ) -> Result<gp107_clock_vin::Fuses, i32> {
     Ok(gp107_clock_vin::Fuses {
+        // nvgpu@1ae0167 hw_fuse_gp106.h:139-258 (fuse_vin_cal_*_r).
         revision: guard.read(0x2164c)?,
         gpc0: guard.read(0x21650)?,
         gpc1: guard.read(0x21654)?,
+        gpc2: guard.read(0x21658)?,
+        gpc3: guard.read(0x2165c)?,
+        gpc4: guard.read(0x21660)?,
+        gpc5: guard.read(0x21664)?,
         shared: guard.read(0x21668)?,
         sram: guard.read(0x2166c)?,
     })

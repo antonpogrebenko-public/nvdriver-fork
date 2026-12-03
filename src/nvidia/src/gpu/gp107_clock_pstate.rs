@@ -9,8 +9,10 @@ const PSTATE_HEADER_BYTES: usize = 10;
 const PSTATE_BASE_BYTES: usize = 3;
 const CLOCK_BYTES: usize = 6;
 const PSTATE_BYTES: usize = PSTATE_BASE_BYTES + DOMAIN_SLOTS * CLOCK_BYTES;
+// BIT 'P' v2 +0x38: Nouveau v6.8 vpstate.c:28-39. 16-byte v2.0 header observed on GP102 only.
 const BASE_CLOCK_POINTER: usize = 0x38;
-const BASE_CLOCK_HEADER_BYTES: usize = 0x12;
+const BASE_CLOCK_HEADER_GP102: u8 = 0x10;
+const BASE_CLOCK_HEADER_GP107: u8 = 0x12;
 const BASE_CLOCK_SLOTS: usize = 4;
 const BASE_CLOCK_SLOT_BYTES: usize = 10;
 const BASE_CLOCK_RECORD_BYTES: usize = 1 + BASE_CLOCK_SLOTS * BASE_CLOCK_SLOT_BYTES;
@@ -114,12 +116,15 @@ impl<'a> ClockPstates<'a> {
         }
 
         let base = table(rom, power, BASE_CLOCK_POINTER)?;
-        let &[0x20, 0x12, 1, count, 4, 10, boost_index, ..] = base else {
+        let &[0x20, header_len @ (BASE_CLOCK_HEADER_GP102 | BASE_CLOCK_HEADER_GP107), 1, count, 4, 10, boost_index, ..] =
+            base
+        else {
             return Err(NvStatus::NOT_SUPPORTED);
         };
-        let last = BASE_CLOCK_HEADER_BYTES + usize::from(count) * BASE_CLOCK_RECORD_BYTES;
+        let header_len = usize::from(header_len);
+        let last = header_len + usize::from(count) * BASE_CLOCK_RECORD_BYTES;
         let boost_record = base
-            .get(BASE_CLOCK_HEADER_BYTES..last)
+            .get(header_len..last)
             .ok_or_else(invalid)?
             .as_chunks::<BASE_CLOCK_RECORD_BYTES>()
             .0

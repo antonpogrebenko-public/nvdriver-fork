@@ -13,16 +13,25 @@ pub struct Fuses {
     pub revision: u32,
     pub gpc0: u32,
     pub gpc1: u32,
+    pub gpc2: u32,
+    pub gpc3: u32,
+    pub gpc4: u32,
+    pub gpc5: u32,
     pub shared: u32,
     pub sram: u32,
 }
 
 impl Fuses {
     fn calibration(&self, id: u8) -> Result<(u32, u32), NvStatus> {
+        // nvgpu@1ae0167 ctrlclkavfs.h:30-40, fuse_gp106.c:63-99.
         let delta = match id {
             0 => self.shared,
             3 => 0,
             4 => self.gpc1,
+            5 => self.gpc2,
+            6 => self.gpc3,
+            7 => self.gpc4,
+            8 => self.gpc5,
             10 => self.sram,
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
@@ -149,6 +158,10 @@ mod tests {
             revision: 1,
             gpc0: 0x01a3_6747,
             gpc1: 0x0001_a835,
+            gpc2: 0,
+            gpc3: 0,
+            gpc4: 0,
+            gpc5: 0,
             shared: 0x0001_9823,
             sram: 0x0042_300a,
         };
@@ -173,5 +186,29 @@ mod tests {
             serialize_group(&rom, &fuses, &mut output),
             Err(NvStatus::INVALID_ARGUMENT)
         );
+    }
+
+    #[test]
+    fn gp102_six_gpc_vin_fuse_calibration() {
+        let fuses = Fuses {
+            revision: 1,
+            gpc0: 0x01d3_6917,
+            gpc1: 0x0000_988f,
+            gpc2: 0x0046_f88f,
+            gpc3: 0x0044_98ba,
+            gpc4: 0x0042_0890,
+            gpc5: 0x0042_5843,
+            shared: 0x0044_f87b,
+            sram: 0x0043_5986,
+        };
+        assert_eq!(fuses.calibration(3), Ok((10_272, 467_250)));
+        assert_eq!(fuses.calibration(4), Ok((10_133, 469_500)));
+        assert_eq!(fuses.calibration(5), Ok((10_133, 439_500)));
+        assert_eq!(fuses.calibration(6), Ok((10_091, 449_000)));
+        assert_eq!(fuses.calibration(7), Ok((10_132, 459_250)));
+        assert_eq!(fuses.calibration(8), Ok((10_207, 458_000)));
+        assert_eq!(fuses.calibration(0), Ok((10_152, 447_500)));
+        assert_eq!(fuses.calibration(10), Ok((9_892, 440_750)));
+        assert_eq!(fuses.calibration(9), Err(NvStatus::NOT_SUPPORTED));
     }
 }

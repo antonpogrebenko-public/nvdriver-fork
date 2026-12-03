@@ -6,7 +6,9 @@ use nv_rs_abi::NvStatus;
 const VFE_HEADER_BYTES: usize = 7;
 const VBIOS_VARIABLE_BYTES: usize = 0x19;
 const VBIOS_EQUATION_BYTES: usize = 0x18;
-const MAX_VARIABLES: usize = 9;
+// Bit 15 of the u16 dependency mask is RESOLVED, leaving 15 variable slots
+// (nvgpu@1ae0167 vfe_var.c:75 allows up to 32; GP102 VBIOS uses 10).
+const MAX_VARIABLES: usize = 15;
 const MAX_EQUATIONS: usize = 0x96;
 const CVB_POINTER: usize = 0x20;
 
@@ -473,5 +475,78 @@ mod tests {
         let programs = ClockPrograms::from_rom(&rom).unwrap();
         assert!(vfe.has_equation(9));
         assert_eq!(programs.validate_vfe(&vfe), Err(NvStatus::NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn vfe_3x_accepts_ten_variables_and_rejects_sixteen() {
+        let make_rom = |var_count: u8| {
+            let mut rom = std::vec![0u8; 0x800];
+            let bit = 0x100usize;
+            rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+            rom[bit + 8] = 12;
+            rom[bit + 9] = 6;
+            rom[bit + 10] = 2;
+            let sum = rom[bit..bit + 11]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[bit + 11] = 0u8.wrapping_sub(sum);
+            // Token 'P' v2 @ 0x200
+            let t0 = bit + 12;
+            rom[t0] = b'P';
+            rom[t0 + 1] = 2;
+            rom[t0 + 2..t0 + 4].copy_from_slice(&0x30u16.to_le_bytes());
+            rom[t0 + 4..t0 + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+            // Token 'V' v1 @ 0x240
+            let t1 = t0 + 6;
+            rom[t1] = b'V';
+            rom[t1 + 1] = 1;
+            rom[t1 + 2..t1 + 4].copy_from_slice(&4u16.to_le_bytes());
+            rom[t1 + 4..t1 + 6].copy_from_slice(&0x0240u16.to_le_bytes());
+
+            // Perf +0x20 -> VFE 3.0 @ 0x300
+            rom[0x220..0x224].copy_from_slice(&0x0300u32.to_le_bytes());
+            // Virtual field/reg tables @ 0x260, 0x280 (empty 0-count v0x10 tables)
+            rom[0x240..0x242].copy_from_slice(&0x0260u16.to_le_bytes());
+            rom[0x242..0x244].copy_from_slice(&0x0280u16.to_le_bytes());
+            rom[0x260..0x263].copy_from_slice(&[0x10, 3, 0]);
+            rom[0x280..0x283].copy_from_slice(&[0x10, 13, 0]);
+
+            // VFE 3.0 header @ 0x300
+            rom[0x300..0x307].copy_from_slice(&[0x30, 7, 0x19, var_count, 0x18, 1, 200]);
+            for i in 0..usize::from(var_count) {
+                let off = 0x307 + i * VBIOS_VARIABLE_BYTES;
+                rom[off] = if i == usize::from(var_count) - 1 {
+                    SUM
+                } else {
+                    FREQUENCY
+                };
+                if rom[off] == SUM {
+                    rom[off + 9] = 0;
+                    rom[off + 10] = 1;
+                }
+            }
+            let eq = 0x307 + usize::from(var_count) * VBIOS_VARIABLE_BYTES;
+            rom[eq] = QUADRATIC;
+            rom[eq + 1] = var_count - 1;
+            rom[eq + 2] = INVALID_INDEX;
+            rom
+        };
+
+        let rom10 = make_rom(10);
+        let vfe = ClockVfe::from_rom(&rom10).unwrap();
+        let mut vars = std::vec![0u8; VARIABLE_GROUP_BYTES];
+        let mut eqs = std::vec![0u8; EQUATION_GROUP_BYTES];
+        assert_eq!(vfe.serialize_variables(&mut vars), Ok(()));
+        assert_eq!(vfe.serialize_equations(&mut eqs), Ok(()));
+        // Leaf variables 0 and 1 both feed derived SUM variable 9 (byte 0x0d bit 1) and eq 0.
+        assert_ne!(vars[VARIABLE_HEADER_BYTES + 0x0d] & (1 << 1), 0);
+        assert_ne!(vars[VARIABLE_HEADER_BYTES + 0x2c] & 1, 0);
+
+        let rom16 = make_rom(16);
+        assert!(matches!(
+            ClockVfe::from_rom(&rom16),
+            Err(NvStatus::NOT_SUPPORTED)
+        ));
     }
 }

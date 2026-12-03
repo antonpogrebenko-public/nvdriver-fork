@@ -400,6 +400,93 @@ pub fn serialize_groups(rom: &[u8], out: &mut [u8]) -> Result<(), NvStatus> {
     Ok(())
 }
 
+fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, NvStatus> {
+    let pair = bytes.get(offset..offset + 2).ok_or_else(invalid)?;
+    Ok(u16::from_le_bytes([pair[0], pair[1]]))
+}
+
+/// Assemble a runtime VBIOS image from a raw PROM dump by walking the PCI ROM /
+/// NPDS / NPDE image chain and placing the first `0xe0` extension image right
+/// after image 0 (skipping any `0x03` UEFI image), matching Linux v6.8 Nouveau
+/// `nvkm/subdev/bios/{pcir.c:27-69,npde.c:28-59,image.c:29-83,base.c:31-47,170-178}`.
+pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatus> {
+    let mut base = 0usize;
+    let mut image0_size = 0usize;
+    let mut imaged_addr = None;
+    let mut total_end = 0usize;
+    let mut saw_last = false;
+
+    for idx in 0..16 {
+        let sig = read_u16(prom, base)?;
+        if !matches!(sig, 0xaa55 | 0xbb77 | 0x4e56) {
+            return Err(invalid());
+        }
+        let pcir_rel = usize::from(read_u16(prom, base + 0x18)?);
+        if pcir_rel == 0 {
+            return Err(invalid());
+        }
+        let pcir = base.checked_add(pcir_rel).ok_or_else(invalid)?;
+        let header = prom.get(pcir..pcir + 0x18).ok_or_else(invalid)?;
+        if !matches!(&header[..4], b"PCIR" | b"RGIS" | b"NPDS") {
+            return Err(invalid());
+        }
+        let hdr_len = usize::from(u16::from_le_bytes([header[0x0a], header[0x0b]]));
+        let mut size = usize::from(u16::from_le_bytes([header[0x10], header[0x11]])) * 512;
+        let image_type = header[0x14];
+        let mut last = header[0x15] & 0x80 != 0;
+
+        if idx == 0 && (header[4..6] != [0xde, 0x10] || image_type != 0) {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        if image_type == 0x70 {
+            last = true;
+        } else if let Some(npde) = pcir.checked_add(hdr_len).map(|end| (end + 0x0f) & !0x0f)
+            && let Some(npde_hdr) = prom.get(npde..npde + 12)
+            && &npde_hdr[..4] == b"NPDE"
+        {
+            size = usize::from(u16::from_le_bytes([npde_hdr[8], npde_hdr[9]])) * 512;
+            last = npde_hdr[10] & 0x80 != 0;
+        }
+
+        let end = base.checked_add(size).ok_or_else(invalid)?;
+        if size == 0 || end > prom.len() {
+            return Err(invalid());
+        }
+        if idx == 0 {
+            image0_size = size;
+        } else if image_type == 0xe0 && imaged_addr.is_none() {
+            imaged_addr = Some(base);
+        }
+        total_end = end;
+        if last {
+            saw_last = true;
+            break;
+        }
+        base = end;
+    }
+
+    if !saw_last || image0_size == 0 || total_end == 0 {
+        return Err(invalid());
+    }
+    let tail_len = imaged_addr.map_or(0, |addr| total_end.saturating_sub(addr));
+    let total = image0_size.checked_add(tail_len).ok_or_else(invalid)?;
+    if total > out.len() {
+        return Err(NvStatus::INSUFFICIENT_RESOURCES);
+    }
+    for (dst, &src) in out[..image0_size].iter_mut().zip(&prom[..image0_size]) {
+        *dst = core::hint::black_box(src);
+    }
+    if let Some(addr) = imaged_addr {
+        for (dst, &src) in out[image0_size..total]
+            .iter_mut()
+            .zip(&prom[addr..total_end])
+        {
+            *dst = core::hint::black_box(src);
+        }
+    }
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -474,5 +561,205 @@ mod tests {
                 assert_eq!(*actual, stock, "{name} at {offset:#x}");
             }
         }
+    }
+
+    #[test]
+    fn assemble_prom_image_skips_uefi_and_appends_nv_data() {
+        let mut prom = std::vec![0u8; 4 * 512];
+        // Image 0: PC-AT (type 0x00, 512 B, not last via NPDE)
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        prom[0x18..0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0x06, 0x1b]);
+        prom[0x2a..0x2c].copy_from_slice(&0x18u16.to_le_bytes());
+        prom[0x30..0x32].copy_from_slice(&1u16.to_le_bytes());
+        prom[0x34] = 0x00;
+        prom[0x35] = 0x00;
+        prom[0x40..0x44].copy_from_slice(b"NPDE");
+        prom[0x48..0x4a].copy_from_slice(&1u16.to_le_bytes());
+        prom[0x4a] = 0x00;
+        prom[0x100] = 0xaa;
+
+        // Image 1: UEFI (type 0x03, 512 B, pcir last=1 but NPDE last=0)
+        let i1 = 512;
+        prom[i1..i1 + 2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        prom[i1 + 0x18..i1 + 0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+        prom[i1 + 0x20..i1 + 0x24].copy_from_slice(b"PCIR");
+        prom[i1 + 0x2a..i1 + 0x2c].copy_from_slice(&0x18u16.to_le_bytes());
+        prom[i1 + 0x30..i1 + 0x32].copy_from_slice(&1u16.to_le_bytes());
+        prom[i1 + 0x34] = 0x03;
+        prom[i1 + 0x35] = 0x80;
+        prom[i1 + 0x40..i1 + 0x44].copy_from_slice(b"NPDE");
+        prom[i1 + 0x48..i1 + 0x4a].copy_from_slice(&1u16.to_le_bytes());
+        prom[i1 + 0x4a] = 0x00;
+        prom[i1 + 0x100] = 0xbb;
+
+        // Image 2: NV data (type 0xe0, 512 B)
+        let i2 = 1024;
+        prom[i2..i2 + 2].copy_from_slice(&0x4e56u16.to_le_bytes());
+        prom[i2 + 0x18..i2 + 0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+        prom[i2 + 0x20..i2 + 0x24].copy_from_slice(b"NPDS");
+        prom[i2 + 0x2a..i2 + 0x2c].copy_from_slice(&0x18u16.to_le_bytes());
+        prom[i2 + 0x30..i2 + 0x32].copy_from_slice(&1u16.to_le_bytes());
+        prom[i2 + 0x34] = 0xe0;
+        prom[i2 + 0x40..i2 + 0x44].copy_from_slice(b"NPDE");
+        prom[i2 + 0x48..i2 + 0x4a].copy_from_slice(&1u16.to_le_bytes());
+        prom[i2 + 0x4a] = 0x00;
+        prom[i2 + 0x100] = 0xcc;
+
+        // Image 3: NV tail (type 0x70, 512 B -> always last)
+        let i3 = 1536;
+        prom[i3..i3 + 2].copy_from_slice(&0x4e56u16.to_le_bytes());
+        prom[i3 + 0x18..i3 + 0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+        prom[i3 + 0x20..i3 + 0x24].copy_from_slice(b"NPDS");
+        prom[i3 + 0x2a..i3 + 0x2c].copy_from_slice(&0x18u16.to_le_bytes());
+        prom[i3 + 0x30..i3 + 0x32].copy_from_slice(&1u16.to_le_bytes());
+        prom[i3 + 0x34] = 0x70;
+        prom[i3 + 0x100] = 0xdd;
+
+        let mut out = std::vec![0u8; 4 * 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(3 * 512));
+        assert_eq!(out[0x100], 0xaa);
+        assert_eq!(out[512 + 0x100], 0xcc);
+        assert_eq!(out[1024 + 0x100], 0xdd);
+    }
+
+    #[test]
+    fn assemble_prom_image_single_image_and_rejects_non_nvidia() {
+        let mut prom = std::vec![0u8; 512];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        prom[0x18..0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0xba, 0x1c]);
+        prom[0x2a..0x2c].copy_from_slice(&0x18u16.to_le_bytes());
+        prom[0x30..0x32].copy_from_slice(&1u16.to_le_bytes());
+        prom[0x34] = 0x00;
+        prom[0x35] = 0x80;
+        prom[0x80] = 0x5a;
+
+        let mut out = std::vec![0u8; 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
+        assert_eq!(out[0x80], 0x5a);
+
+        prom[0x24..0x26].copy_from_slice(&[0x02, 0x10]);
+        assert_eq!(
+            assemble_prom_image(&prom, &mut out),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+    }
+
+    #[test]
+    fn assemble_prom_image_rejects_unterminated_chain() {
+        let mut prom = std::vec![0u8; 16 * 512];
+        for i in 0..16 {
+            let b = i * 512;
+            prom[b..b + 2].copy_from_slice(&0xaa55u16.to_le_bytes());
+            prom[b + 0x18..b + 0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+            prom[b + 0x20..b + 0x24].copy_from_slice(b"PCIR");
+            prom[b + 0x24..b + 0x28].copy_from_slice(&[0xde, 0x10, 0x06, 0x1b]);
+            prom[b + 0x2a..b + 0x2c].copy_from_slice(&0x18u16.to_le_bytes());
+            prom[b + 0x30..b + 0x32].copy_from_slice(&1u16.to_le_bytes());
+            prom[b + 0x34] = 0x00;
+            prom[b + 0x35] = 0x00;
+        }
+        let mut out = std::vec![0u8; 16 * 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Err(invalid()));
+    }
+
+    #[test]
+    #[ignore = "requires a captured GP102 PROM dump"]
+    fn gp102_prom_parses_all_pmu_board_groups() {
+        let prom = std::fs::read(std::env::var_os("GP102_PROM_ROM").unwrap()).unwrap();
+        let mut rom = std::vec![0u8; prom.len()];
+        let len = assemble_prom_image(&prom, &mut rom).unwrap();
+        let rom = &rom[..len];
+
+        let mut voltage = std::vec![0u8; GROUP_BYTES];
+        assert_eq!(serialize_groups(rom, &mut voltage), Ok(()));
+        let vid = ThermalVid::from_groups(&voltage).unwrap();
+        assert_eq!(vid.readback(0xa0, 0x40), Ok((0x40, 700_000)));
+
+        let domains = super::super::gp107_clock_domains::ClockDomains::from_rom(rom).unwrap();
+        let mut buf = std::vec![0u8; super::super::gp107_clock_domains::GROUP_BYTES];
+        assert_eq!(domains.serialize_group(&mut buf), Ok(()));
+
+        let programs = super::super::gp107_clock_programs::ClockPrograms::from_rom(rom).unwrap();
+        let mut buf = std::vec![0u8; super::super::gp107_clock_programs::GROUP_BYTES];
+        assert_eq!(
+            programs.serialize_group(
+                &domains,
+                super::super::gp107_clock_fll::LUT_POINTS,
+                &mut buf
+            ),
+            Ok(())
+        );
+
+        let fuses = super::super::gp107_clock_vin::Fuses {
+            revision: 1,
+            gpc0: 0x01d3_6917,
+            gpc1: 0x0000_988f,
+            gpc2: 0x0046_f88f,
+            gpc3: 0x0044_98ba,
+            gpc4: 0x0042_0890,
+            gpc5: 0x0042_5843,
+            shared: 0x0044_f87b,
+            sram: 0x0043_5986,
+        };
+        let mut buf = std::vec![0u8; super::super::gp107_clock_vin::GROUP_BYTES];
+        assert_eq!(
+            super::super::gp107_clock_vin::serialize_group(rom, &fuses, &mut buf),
+            Ok(())
+        );
+
+        let mut fll = std::vec![0u8; super::super::gp107_clock_fll::GROUP_BYTES];
+        assert_eq!(
+            super::super::gp107_clock_fll::serialize_group(rom, &domains, &mut fll),
+            Ok(())
+        );
+        for id in 3..=8 {
+            let scale = super::super::gp107_clock_fll::frequency_scale(
+                &fll,
+                super::super::gp107_clock_transition::GPC2CLK,
+                Some(id),
+            )
+            .unwrap();
+            assert_eq!(scale.coefficient_mhz(48), 1215);
+        }
+
+        let mut pts = std::vec![0u8; super::super::gp107_clock_points::GROUP_BYTES];
+        assert_eq!(
+            super::super::gp107_clock_points::serialize_group(&programs, &domains, &mut pts),
+            Ok(())
+        );
+        let mut status = std::vec![0u8; super::super::gp107_clock_points::STATUS_BYTES];
+        assert_eq!(
+            super::super::gp107_clock_points::serialize_status(&pts, &mut status),
+            Ok(())
+        );
+
+        let mut ctrl = std::vec![0u8; super::super::gp107_clock_control::GROUP_BYTES];
+        assert_eq!(
+            super::super::gp107_clock_control::serialize_group(rom, &domains, &mut ctrl),
+            Ok(())
+        );
+
+        let vfe = super::super::gp107_clock_vfe::ClockVfe::from_rom(rom).unwrap();
+        let mut vars = std::vec![0u8; super::super::gp107_clock_vfe::VARIABLE_GROUP_BYTES];
+        let mut eqs = std::vec![0u8; super::super::gp107_clock_vfe::EQUATION_GROUP_BYTES];
+        assert_eq!(vfe.serialize_variables(&mut vars), Ok(()));
+        assert_eq!(vfe.serialize_equations(&mut eqs), Ok(()));
+
+        let therm = super::super::gp107_clock_thermal::ClockThermal::from_rom(rom).unwrap();
+        let mut tdev = std::vec![0u8; super::super::gp107_clock_thermal::DEVICE_GROUP_BYTES];
+        let mut tch = std::vec![0u8; super::super::gp107_clock_thermal::CHANNEL_GROUP_BYTES];
+        assert_eq!(therm.serialize_devices(&mut tdev), Ok(()));
+        assert_eq!(therm.serialize_channels(&mut tch), Ok(()));
+
+        let pstates = super::super::gp107_clock_pstate::ClockPstates::from_rom(rom).unwrap();
+        assert_eq!(pstates.initial_id(), 8);
+        assert_eq!(pstates.highest_target(), 3);
+        let boost = pstates.boost_clock(0).unwrap();
+        assert_eq!(boost.pstate_id, 0);
+        assert_eq!(boost.frequency_mhz, 2960);
     }
 }
