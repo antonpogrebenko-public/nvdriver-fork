@@ -1,0 +1,1079 @@
+//! GP102 (GTX 1080 Ti, GDDR5X, strap 0) P8 (405 MHz) <-> P0 (5508 MHz) MCLK switch.
+//!
+//! Evidence classes:
+//! - PMU SEQ opcodes and super-surface offset (`RM_PMU_UNIT_SEQ = 0x02`,
+//!   `SEQ_SURFACE_OFFSET = 0x0020_6f60`): open sources (`envytools@f102b82`
+//!   `docs/nvrm/pmu/seq.rst`, `linux-nvgpu@1ae0167` `gp106/mclk_gp106.c`),
+//!   verified live on `gp107-pmu.fw` in Run 3.
+//! - REFMPLL / DRAMPLL frequency decode and `dramdiv4_rec_clk1` counter:
+//!   `linux-nvgpu@1ae0167` `gp106/clk_gp106.c:146-225`.
+//! - Host FBIO shadow bank init, 96-entry GDDR5X training pattern RAM, host
+//!   pre/post FBPA writes, and headless `SEQ1..SEQ4` register scripts:
+//!   **original-driver mmiotrace observation**
+//!   (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`, NVIDIA 580.178.04
+//!   on GP102 `10de:1b06`, Cycle 1 lines 445633-445842, 865556-868371,
+//!   873062-875620, 1044065-1050081, 1083449-1087563; cross-checked against
+//!   Cycle 4 lines 3893668-4098763). No NVIDIA binary or firmware was
+//!   disassembled or decompiled.
+
+pub const SEQ_SURFACE_OFFSET: u32 = 0x0020_6f60;
+pub const SEQ_MAX_BYTES: usize = 0x0020_7a00 - SEQ_SURFACE_OFFSET as usize;
+pub const SEQ_MAX_WORDS: usize = SEQ_MAX_BYTES / 4;
+
+pub const PMU_UNIT_SEQ: u8 = 0x02;
+pub const FBP_COUNT: usize = 6;
+pub const FBP_STRIDE: u32 = 0x4000;
+pub const FBPA_050_BASE: u32 = 0x0090_0050;
+pub const PATTERN_ENTRIES: usize = 96;
+
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:445633-445842`).
+pub const FBIO_SHADOW_BANK_INIT: [(u32, u32); 72] = [
+    // Delay bank 0 (L445633-445651)
+    (0x0098_4d98, 0x2222_2222),
+    (0x0098_4d9c, 0x2222_2222),
+    (0x0098_4da0, 0x2222_2222),
+    (0x0098_4da4, 0x2222_2222),
+    (0x0098_4da8, 0x2222_2222),
+    (0x0098_4dac, 0x2222_2222),
+    (0x0098_4d70, 0x0000_0000),
+    (0x0098_4d74, 0x0000_0000),
+    (0x0098_4d78, 0x0000_0000),
+    (0x0098_4d7c, 0x0000_0000),
+    (0x0098_4d80, 0x0000_0000),
+    (0x0098_4d84, 0x0000_0000),
+    (0x0098_4d88, 0x0000_0000),
+    (0x0098_4d8c, 0x0000_0000),
+    (0x0098_4d90, 0x0000_0000),
+    (0x0098_4d94, 0x0000_0000),
+    // Delay bank 1 (L445659-445689)
+    (0x009a_08e0, 0x0000_0010),
+    (0x0098_4d98, 0x4444_4444),
+    (0x0098_4d9c, 0x4444_4444),
+    (0x0098_4da0, 0x4444_4444),
+    (0x0098_4da4, 0x4444_4444),
+    (0x0098_4da8, 0x4444_4444),
+    (0x0098_4dac, 0x4444_4444),
+    (0x0098_4d70, 0x2222_2222),
+    (0x0098_4d74, 0x2222_2222),
+    (0x0098_4d78, 0x2222_2222),
+    (0x0098_4d7c, 0x2222_2222),
+    (0x0098_4d80, 0x2222_2222),
+    (0x0098_4d84, 0x2222_2222),
+    (0x0098_4d88, 0x2222_2222),
+    (0x0098_4d8c, 0x2222_2222),
+    (0x0098_4d90, 0x2222_2222),
+    (0x0098_4d94, 0x2222_2222),
+    (0x009a_08e0, 0x0000_0000),
+    // FBIO_DELAY Bank 1 = P5 (L445702-445733)
+    (0x009a_065c, 0x0000_0010),
+    (0x0098_467c, 0xfff1_0000),
+    (0x0098_4708, 0x0003_0002),
+    (0x009a_070c, 0x0000_4d4d),
+    (0x0090_06a0, 0x1010_1010),
+    (0x0090_06a4, 0x1010_1010),
+    (0x0090_46a0, 0x1010_1010),
+    (0x0090_46a4, 0x1010_1010),
+    (0x0090_86a0, 0x1010_1010),
+    (0x0090_86a4, 0x1010_1010),
+    (0x0090_c6a0, 0x1010_1010),
+    (0x0090_c6a4, 0x1010_1010),
+    (0x0091_06a0, 0x1010_1010),
+    (0x0091_06a4, 0x1010_1010),
+    (0x0091_46a0, 0x1010_1010),
+    (0x0091_46a4, 0x1010_1010),
+    (0x0098_46a8, 0x0f0f_0f0f),
+    (0x0098_46ac, 0x0f0f_0f0f),
+    // FBIO_DELAY Bank 2 = P0 (L445741-445772)
+    (0x009a_065c, 0x0000_0020),
+    (0x0098_467c, 0xffff_0000),
+    (0x0098_4708, 0x0003_0550),
+    (0x009a_070c, 0x0000_5353),
+    (0x0090_06a0, 0x0303_0303),
+    (0x0090_06a4, 0x0303_0303),
+    (0x0090_46a0, 0x0303_0303),
+    (0x0090_46a4, 0x0303_0303),
+    (0x0090_86a0, 0x0303_0303),
+    (0x0090_86a4, 0x0303_0303),
+    (0x0090_c6a0, 0x0303_0303),
+    (0x0090_c6a4, 0x0303_0303),
+    (0x0091_06a0, 0x0303_0303),
+    (0x0091_06a4, 0x0303_0303),
+    (0x0091_46a0, 0x0303_0303),
+    (0x0091_46a4, 0x0303_0303),
+    (0x0098_46a8, 0x0303_0303),
+    (0x0098_46ac, 0x0303_0303),
+    // Restore bank 0 + FBIO config (L445780, L445842)
+    (0x009a_065c, 0x0000_0000),
+    (0x009a_0584, 0x0400_4000),
+];
+
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:865636-866595`).
+pub const TRAINING_PATTERN_BYTES: [u8; PATTERN_ENTRIES] = [
+    0x0f, 0xff, 0xff, 0x05, 0xfa, 0x05, 0x0a, 0xf0, 0xff, 0x05, 0xff, 0x00, 0x0a, 0xf0, 0xfa, 0x05,
+    0xfa, 0x00, 0x0a, 0xf5, 0xf5, 0x00, 0xfa, 0x05, 0x0a, 0xfa, 0xf5, 0x05, 0xfa, 0x0a, 0x05, 0xf5,
+    0xf5, 0x05, 0xfa, 0x0a, 0x0f, 0xf5, 0xfa, 0x00, 0xff, 0x0a, 0x05, 0xf0, 0xfa, 0x05, 0xfa, 0x05,
+    0x0f, 0xff, 0xff, 0x05, 0xfa, 0x05, 0x0a, 0xf0, 0xff, 0x05, 0x0f, 0xf0, 0x0a, 0xf0, 0xfa, 0x05,
+    0xfa, 0x00, 0x0a, 0xf5, 0xf5, 0x00, 0xfa, 0x05, 0x0a, 0xfa, 0xf5, 0x05, 0xfa, 0x0a, 0x05, 0xf5,
+    0xf5, 0x05, 0xfa, 0x0a, 0x0f, 0xf5, 0xfa, 0x00, 0xff, 0x0a, 0x05, 0xf0, 0xfa, 0x05, 0xfa, 0x05,
+];
+
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:865616-865626`).
+pub const FBPA_04XX_SAFE: [(u32, u32); 6] = [
+    (0x009a_0468, 0x39c0_1005),
+    (0x009a_0420, 0x0000_0142),
+    (0x009a_0400, 0x0000_1707),
+    (0x009a_0410, 0x3001_8707),
+    (0x009a_0440, 0x2244_4f40),
+    (0x009a_0444, 0x0466_001f),
+];
+
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:875206-875216`).
+pub const FBPA_04XX_P0: [(u32, u32); 6] = [
+    (0x009a_0468, 0x39c4_0040),
+    (0x009a_0420, 0x0000_0143),
+    (0x009a_0400, 0x0000_171f),
+    (0x009a_0410, 0x3001_8507),
+    (0x009a_0440, 0x22e4_ff40),
+    (0x009a_0444, 0x0466_443f),
+];
+
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1048617-1048627`).
+pub const FBPA_04XX_P5: [(u32, u32); 6] = [
+    (0x009a_0468, 0x39c2_7027),
+    (0x009a_0420, 0x0000_0142),
+    (0x009a_0400, 0x0000_1700),
+    (0x009a_0410, 0x3001_8507),
+    (0x009a_0440, 0x22e8_4f40),
+    (0x009a_0444, 0x0466_883f),
+];
+
+pub const fn pattern_word_for_byte(pat_b: u8) -> u32 {
+    match pat_b & 0x0f {
+        0x0 => 0x0000_0000,
+        0x5 => 0x5555_5555,
+        0xa => 0xaaaa_aaaa,
+        _ => 0xffff_ffff,
+    }
+}
+
+/// Builds the 10 BAR0 register writes for GDDR5X training pattern RAM entry `index`.
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:865636-866595`).
+pub const fn pattern_ram_writes(index: usize) -> [(u32, u32); 10] {
+    let idx_val = (index as u32) << 8;
+    let pat_b = TRAINING_PATTERN_BYTES[index] as u32;
+    let pat_w = pattern_word_for_byte(TRAINING_PATTERN_BYTES[index]);
+    [
+        (0x009a_0968, idx_val),
+        (0x009a_0920, pat_b),
+        (0x009a_0918, pat_w),
+        (0x009a_0920, pat_b | 0x100),
+        (0x009a_0918, pat_w),
+        (0x009a_096c, idx_val),
+        (0x009a_0924, pat_b),
+        (0x009a_091c, pat_w),
+        (0x009a_0924, pat_b | 0x100),
+        (0x009a_091c, pat_w),
+    ]
+}
+
+/// Updates per-FBP `0x900050 + fbp*0x4000` speed bits (`0x4400` safe/P8, `0x5000` P5/P0).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:865556-865557,875609-875610,1044065-1044066,1050070-1050071`).
+pub const fn fbpa_050_rmw(current: u32, high_speed: bool) -> u32 {
+    (current & 0xffff_00ff) | if high_speed { 0x0000_5000 } else { 0x0000_4400 }
+}
+
+/// Replaces the upper-16 pad calibration field of `0x9a0b08` / `0x9a0b18` (`0x3333` P0, `0x5555` P5/P8).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:866759-866760,874586-874587,1044300-1044301`).
+pub const fn pad_cal_rmw(current: u32, upper16: u16) -> u32 {
+    (current & 0x0000_ffff) | ((upper16 as u32) << 16)
+}
+
+pub fn build_seq_rpc(script_bytes: u32) -> [u8; 0x20] {
+    let mut rpc = [0u8; 0x20];
+    rpc[0] = 0x00;
+    rpc[1] = PMU_UNIT_SEQ;
+    rpc[2] = 0x00;
+    rpc[0x18..0x1c].copy_from_slice(&script_bytes.to_le_bytes());
+    rpc
+}
+
+pub fn refmpll_khz(coeff: u32, sdm: u32) -> Option<u32> {
+    let m = u64::from(coeff & 0xff);
+    let n = u64::from((coeff >> 8) & 0xff);
+    let pl = u64::from((coeff >> 16) & 0x3f);
+    if m == 0 || pl == 0 || n == 0 {
+        return None;
+    }
+    let fn_raw = (sdm & 0xffff) as i16 as i64;
+    let num = 27_000i64.checked_mul((n as i64) * 4096 + fn_raw)?;
+    let den = (m * pl * 4096) as i64;
+    if num <= 0 || den <= 0 {
+        return None;
+    }
+    u32::try_from(num / den).ok()
+}
+
+pub fn drampll_khz(ref_khz: u32, dram_coeff: u32) -> Option<u32> {
+    let m = u64::from(dram_coeff & 0xff);
+    let n = u64::from((dram_coeff >> 8) & 0xff);
+    let pl = u64::from((dram_coeff >> 16) & 0x3f);
+    if m == 0 || pl == 0 || n == 0 || ref_khz == 0 {
+        return None;
+    }
+    let out = u64::from(ref_khz).checked_mul(n)? / (m * pl);
+    u32::try_from(out).ok()
+}
+
+pub fn mclk_khz(mux_f0: u32, ref_coeff: u32, ref_sdm: u32, dram_coeff: u32) -> Option<u32> {
+    let ref_khz = refmpll_khz(ref_coeff, ref_sdm)?;
+    match mux_f0 & 3 {
+        1 => Some(ref_khz),
+        2 => drampll_khz(ref_khz, dram_coeff),
+        _ => None,
+    }
+}
+
+struct SeqBuilder<'a> {
+    out: &'a mut [u32],
+    len: usize,
+    overflow: bool,
+}
+
+impl<'a> SeqBuilder<'a> {
+    fn new(out: &'a mut [u32]) -> Self {
+        Self {
+            out,
+            len: 0,
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, w: u32) {
+        if self.len < self.out.len() {
+            self.out[self.len] = w;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn fb_stop(&mut self, pause: bool) {
+        self.push(0x0003_0020);
+        self.push(u32::from(pause));
+        self.push(0);
+    }
+
+    fn wait_ns(&mut self, ns: u32) {
+        self.push(0x0002_002e);
+        self.push(ns);
+    }
+
+    fn wait_ns_13(&mut self, ns: u32) {
+        self.push(0x0002_0013);
+        self.push(ns);
+    }
+
+    fn poll_bitmask(&mut self, reg: u32, mask: u32, val: u32, timeout_ns: u32) {
+        self.push(0x0002_0000);
+        self.push(val);
+        self.push(0x0002_0001);
+        self.push(reg);
+        self.push(0x0003_0015);
+        self.push(mask);
+        self.push(timeout_ns);
+    }
+
+    fn poll_next_reg(&mut self, reg: u32, mask: u32, timeout_ns: u32) {
+        self.push(0x0002_0001);
+        self.push(reg);
+        self.push(0x0003_0015);
+        self.push(mask);
+        self.push(timeout_ns);
+    }
+
+    fn write_list(&mut self, pairs: &[(u32, u32)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let words = 1 + 2 * pairs.len();
+        self.push(((words as u32) << 16) | 0x0021);
+        for &(reg, val) in pairs {
+            self.push(reg);
+            self.push(val);
+        }
+    }
+
+    fn write_list_with_subp(
+        &mut self,
+        prefix: &[(u32, u32)],
+        active_subp0: u8,
+        subp_val: u32,
+        suffix: &[(u32, u32)],
+    ) {
+        let mut subp_pairs = [(0u32, 0u32); 12];
+        let mut n = 0usize;
+        for fbp in 0..FBP_COUNT {
+            let base = 0x0090_0000 + (fbp as u32) * FBP_STRIDE;
+            if (active_subp0 & (1 << fbp)) != 0 {
+                subp_pairs[n] = (base + 0x910, subp_val);
+                n += 1;
+            }
+            subp_pairs[n] = (base + 0x914, subp_val);
+            n += 1;
+        }
+        let total = prefix.len() + n + suffix.len();
+        let words = 1 + 2 * total;
+        self.push(((words as u32) << 16) | 0x0021);
+        for &(r, v) in prefix {
+            self.push(r);
+            self.push(v);
+        }
+        for &(r, v) in &subp_pairs[..n] {
+            self.push(r);
+            self.push(v);
+        }
+        for &(r, v) in suffix {
+            self.push(r);
+            self.push(v);
+        }
+    }
+
+    fn poll_training_status(&mut self, active_subp0: u8, timeout_ns: u32) {
+        for fbp in 0..FBP_COUNT {
+            let status_reg = 0x0090_0974 + (fbp as u32) * FBP_STRIDE;
+            let mask = if (active_subp0 & (1 << fbp)) != 0 {
+                0x0f
+            } else {
+                0x0c
+            };
+            if fbp == 0 {
+                self.poll_bitmask(status_reg, mask, 0, timeout_ns);
+            } else {
+                self.poll_next_reg(status_reg, mask, timeout_ns);
+            }
+        }
+    }
+
+    fn exit(&mut self) {
+        self.push(0x0002_0016);
+        self.push(0);
+    }
+
+    fn finish(self) -> Option<usize> {
+        if self.overflow || self.len > SEQ_MAX_WORDS {
+            None
+        } else {
+            Some(self.len)
+        }
+    }
+}
+
+pub fn build_probe_exit(out: &mut [u32]) -> Option<usize> {
+    let mut b = SeqBuilder::new(out);
+    b.exit();
+    b.finish()
+}
+
+pub fn build_probe_fb_stop(out: &mut [u32]) -> Option<usize> {
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.wait_ns(1_000);
+    b.fb_stop(false);
+    b.exit();
+    b.finish()
+}
+
+/// Headless `SEQ1_init` (initial P8 405 MHz GDDR5X calibration/training).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:866797-866902`,
+/// kick `L867164`, headless omits PDISP vblank preamble and `0x62c000`).
+pub fn build_seq1_init_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.write_list_with_subp(
+        &[(0x009a_0200, 0x028f_9002)],
+        active_subp0,
+        0x080c_0000,
+        &[(0x009a_0210, 0x0000_0000)],
+    );
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0310, 0x0000_0001)]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+        (0x009a_0090, 0x0000_0061),
+        (0x009a_0090, 0xc000_007f),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x009a_1f38, 0x0001_3f3f),
+        (0x009a_1f34, 0x0001_0000),
+        (0x009a_0d34, 0x0000_0000),
+        (0x009a_0824, 0xc08f_8fe7),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73f4, 0x0001_1100),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73ec, 0x0001_0000),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0000_1111),
+        (0x009a_065c, 0x0000_0000),
+        (0x009a_0698, 0x0606_0606),
+        (0x009a_069c, 0x0606_0606),
+        (0x009a_0694, 0x060c_060c),
+        (0x009a_0824, 0x4084_8fe7),
+    ]);
+    b.wait_ns_13(300);
+    b.write_list(&[(0x009a_08e0, 0x0000_0000), (0x009a_0090, 0x4000_007e)]);
+    b.wait_ns(2_000);
+    b.write_list(&[
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0310, 0x0000_0001),
+        (0x009a_0210, 0x8000_0000),
+        (0x009a_0300, 0x0000_0025),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0318, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list_with_subp(
+        &[(0x009a_0978, 0x887a_3e4f), (0x009a_0830, 0x0027_1099)],
+        active_subp0,
+        0x880a_0000,
+        &[],
+    );
+    b.poll_training_status(active_subp0, 500_000);
+    b.write_list(&[(0x009a_0830, 0x0127_1099), (0x009a_0830, 0x0027_1099)]);
+    b.fb_stop(false);
+    b.write_list(&[(0x009a_0200, 0x028f_9802)]);
+    b.exit();
+    b.finish()
+}
+
+/// Headless `SEQ2_P8_to_P0` (P8 405 MHz -> P0 5508 MHz GDDR5X switch).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:874638-874819`,
+/// kick `L875081`, cross-checked against Cycle 4 `L3900813`; headless omits
+/// PDISP vblank preamble and `0x62c000`).
+pub fn build_seq2_p8_to_p0(
+    active_subp0: u8,
+    pad_b08: u32,
+    pad_b18: u32,
+    out: &mut [u32],
+) -> Option<usize> {
+    let b08_p0 = pad_cal_rmw(pad_b08, 0x3333);
+    let b18_p0 = pad_cal_rmw(pad_b18, 0x3333);
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.write_list(&[
+        (0x009a_0330, 0x0010_0014),
+        (0x0000_d638, 0x0000_6000),
+        (0x0000_d604, 0x0000_0001),
+    ]);
+    b.wait_ns(20_000);
+    b.write_list_with_subp(
+        &[(0x009a_0200, 0x028f_9002)],
+        active_subp0,
+        0x080c_0000,
+        &[(0x009a_0210, 0x0000_0000)],
+    );
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0310, 0x0000_0001)]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+        (0x009a_0090, 0x0000_0061),
+        (0x009a_0090, 0xc000_007f),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0824, 0xf78c_8fe7),
+        (0x009a_0d40, 0x0001_e020),
+        (0x009a_0800, 0x0000_0000),
+        (0x0013_73f0, 0x0000_0003),
+        (0x009a_0830, 0x0067_9098),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73f4, 0x0001_1100),
+        (0x0013_2020, 0x2003_0000),
+        (0x0013_7320, 0x0000_0000),
+        (0x0013_2030, 0x1000_0001),
+        (0x0013_2034, 0x0e5f_1000),
+        (0x0013_2024, 0x0005_3201),
+        (0x0013_202c, 0x0000_0100),
+        (0x0013_2028, 0x1008_0010),
+        (0x0013_2020, 0x2003_0001),
+    ]);
+    b.poll_bitmask(0x0013_7390, 0x0002_0000, 0x0002_0000, 64_000);
+    b.write_list(&[
+        (0x0013_202c, 0x0000_0300),
+        (0x0013_2028, 0x1004_0010),
+        (0x0013_73f4, 0x0000_1100),
+        (0x0013_2000, 0x9801_0000),
+        (0x0013_2000, 0x9801_0001),
+    ]);
+    b.poll_bitmask(0x0013_7390, 0x0000_0002, 0x0000_0002, 64_000);
+    b.write_list(&[
+        (0x0013_73f4, 0x0000_1110),
+        (0x0013_73ec, 0x0003_0000),
+        (0x0013_73f0, 0x0000_0002),
+        (0x0013_73f4, 0x0000_1112),
+        (0x0013_73f4, 0x0000_0012),
+        (0x009a_0808, 0x4808_0070),
+        (0x009a_0200, 0x028f_1002),
+        (0x009a_0824, 0xf78c_8fe5),
+        (0x009a_0808, 0x4aa8_0070),
+        (0x009a_0824, 0xf78c_8f85),
+        (0x009a_1f38, 0x0001_3f3f),
+        (0x009a_1f34, 0x0001_0000),
+        (0x009a_0d34, 0x0000_0000),
+    ]);
+    b.wait_ns_13(300);
+    b.write_list(&[(0x009a_065c, 0x0000_0022)]);
+    b.wait_ns_13(300);
+    b.write_list(&[
+        (0x009a_082c, 0x0005_0000),
+        (0x009a_0830, 0x0067_a098),
+        (0x009a_0248, 0x1c14_4444),
+        (0x009a_0290, 0x1546_9838),
+        (0x009a_0294, 0x3115_c393),
+        (0x009a_0298, 0x5516_0800),
+        (0x009a_029c, 0x2200_314a),
+        (0x009a_02a0, 0x6d83_0032),
+        (0x009a_02a4, 0x7472_70b2),
+        (0x009a_02a8, 0x5100_0608),
+        (0x009a_02cc, 0x0a06_3400),
+        (0x009a_02e8, 0x0000_0007),
+        (0x009a_0200, 0x0287_1003),
+        (0x009a_0614, 0x6006_6e77),
+        (0x009a_0610, 0x6006_6e77),
+        (0x0010_0778, 0x8200_0666),
+        (0x009a_024c, 0x1c04_062b),
+        (0x009a_1f30, 0x002c_1c03),
+        (0x009a_0590, 0x0b02_0f08),
+        (0x009a_08e0, 0x0000_0011),
+        (0x009a_0390, 0x2a80_052a),
+        (0x009a_0394, 0x0000_3848),
+        (0x009a_0508, 0x8000_0001),
+        (0x009a_082c, 0x0005_8000),
+        (0x009a_0b04, 0x3333_0000),
+        (0x009a_0b14, 0x3333_0000),
+        (0x009a_0b08, b08_p0),
+        (0x009a_0b18, b18_p0),
+        (0x009a_08d0, 0x000f_000f),
+        (0x009a_0090, 0x4000_007e),
+    ]);
+    b.wait_ns(2_000);
+    b.write_list(&[
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0310, 0x0000_0001),
+        (0x009a_0210, 0x8000_0000),
+        (0x009a_0390, 0x2a80_052b),
+        (0x009a_0338, 0x0030_0103),
+        (0x009a_0300, 0x0000_0177),
+        (0x009a_0354, 0x0080_0622),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0330, 0x0010_0094)]);
+    b.wait_ns_13(2_000);
+    b.write_list(&[
+        (0x009a_0340, 0x0050_08c0),
+        (0x009a_0348, 0x0070_0000),
+        (0x009a_0200, 0x8287_1003),
+        (0x009a_0318, 0x0000_0001),
+        (0x009a_0200, 0x0287_1003),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list_with_subp(
+        &[(0x009a_0978, 0x887e_1e4f)],
+        active_subp0,
+        0xa40e_0000,
+        &[],
+    );
+    b.poll_training_status(active_subp0, 500_000);
+    b.wait_ns(1_000);
+    b.write_list_with_subp(
+        &[(0x009a_0800, 0x0000_0004)],
+        active_subp0,
+        0x250c_0000,
+        &[],
+    );
+    b.fb_stop(false);
+    b.write_list(&[(0x0017_e298, 0x1551_1554)]);
+    b.exit();
+    b.finish()
+}
+
+/// Headless `SEQ3_P0_to_P5` (P0 5508 MHz -> P5 810 MHz GDDR5X step-down).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1044352-1044533`,
+/// kick `L1044795`, cross-checked against Cycle 4 `L4064439`; headless omits
+/// PDISP vblank preamble and `0x62c000`).
+pub fn build_seq3_p0_to_p5(
+    active_subp0: u8,
+    pad_b08: u32,
+    pad_b18: u32,
+    out: &mut [u32],
+) -> Option<usize> {
+    let b08_p5 = pad_cal_rmw(pad_b08, 0x5555);
+    let b18_p5 = pad_cal_rmw(pad_b18, 0x5555);
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.write_list_with_subp(
+        &[],
+        active_subp0,
+        0x240c_0000,
+        &[(0x009a_0210, 0x0000_0000)],
+    );
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0310, 0x0000_0001)]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x8287_1003),
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0200, 0x0287_1003),
+        (0x009a_0090, 0x0000_0061),
+        (0x009a_0090, 0xc000_007f),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0824, 0xf78f_8f85),
+        (0x009a_1f38, 0x0001_3f3f),
+        (0x009a_1f34, 0x0001_0000),
+        (0x009a_0d34, 0x0000_0000),
+        (0x009a_0824, 0xf78f_8fe7),
+        (0x009a_0d40, 0x0001_e000),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x009a_0808, 0x4aa0_0070),
+        (0x009a_0200, 0x0287_9003),
+        (0x009a_0830, 0x0167_2098),
+        (0x009a_0830, 0x0067_2098),
+        (0x0013_73f4, 0x0000_1112),
+        (0x0013_73f4, 0x0000_1110),
+        (0x0013_73f4, 0x0000_1100),
+        (0x0013_2000, 0x9803_0000),
+        (0x0013_2000, 0x9803_0002),
+        (0x0013_2020, 0x2003_0000),
+        (0x0013_7320, 0x0000_0000),
+        (0x0013_2030, 0x1000_0006),
+        (0x0013_2034, 0x0667_1000),
+        (0x0013_2024, 0x0002_3b01),
+        (0x0013_202c, 0x0000_0100),
+        (0x0013_2028, 0x1008_0010),
+        (0x0013_2020, 0x2003_0001),
+    ]);
+    b.poll_bitmask(0x0013_7390, 0x0002_0000, 0x0002_0000, 64_000);
+    b.write_list(&[
+        (0x0013_202c, 0x0000_0300),
+        (0x0013_2028, 0x1004_0010),
+        (0x0013_73f4, 0x0001_1100),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73f0, 0x0000_0001),
+        (0x0013_73ec, 0x0001_0000),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0000_1111),
+        (0x009a_0830, 0x0027_2099),
+        (0x009a_065c, 0x0000_0011),
+        (0x009a_0670, 0xb408_1306),
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0694, 0x060c_060c),
+        (0x009a_0824, 0x4084_8fe7),
+    ]);
+    b.wait_ns_13(300);
+    b.wait_ns(10_000);
+    b.write_list(&[
+        (0x009a_0670, 0x3408_1306),
+        (0x009a_0590, 0x0b00_0f08),
+        (0x009a_082c, 0x0015_8000),
+        (0x009a_0830, 0x0027_1099),
+        (0x009a_0248, 0x0914_4444),
+        (0x009a_0290, 0x0716_2d12),
+        (0x009a_0294, 0x2411_c289),
+        (0x009a_0298, 0xaa07_0411),
+        (0x009a_029c, 0x2200_194a),
+        (0x009a_02a0, 0xd361_8032),
+        (0x009a_02a4, 0xa6b2_70a2),
+        (0x009a_02a8, 0x0100_860b),
+        (0x009a_02cc, 0x0a02_3900),
+        (0x009a_02e8, 0x0000_0006),
+        (0x009a_0200, 0x028f_9002),
+        (0x009a_0614, 0x4004_4e77),
+        (0x009a_0610, 0x4004_4e77),
+        (0x009a_0808, 0x4aa0_0050),
+        (0x0010_0778, 0x8200_0444),
+        (0x009a_024c, 0x0904_062b),
+        (0x009a_1f30, 0x002c_1803),
+        (0x009a_08e0, 0x0000_0000),
+        (0x009a_0390, 0x0000_092a),
+        (0x009a_0394, 0x0000_3041),
+        (0x009a_0508, 0x8000_000a),
+        (0x009a_082c, 0x0015_0000),
+        (0x009a_0b04, 0x5555_0000),
+        (0x009a_0b14, 0x5555_0000),
+        (0x009a_0b08, b08_p5),
+        (0x009a_0b18, b18_p5),
+        (0x009a_08d0, 0x0033_0033),
+        (0x009a_0090, 0x4000_007e),
+    ]);
+    b.wait_ns(2_000);
+    b.write_list(&[
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0310, 0x0000_0001),
+        (0x009a_0210, 0x8000_0000),
+        (0x009a_0390, 0x0000_092a),
+        (0x009a_0338, 0x0030_0123),
+        (0x009a_0300, 0x0000_0325),
+        (0x009a_0354, 0x0080_0400),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0330, 0x0010_0030),
+        (0x009a_0340, 0x0050_02c0),
+        (0x009a_0348, 0x0070_0080),
+        (0x0000_d638, 0x0000_3000),
+        (0x0000_d604, 0x0000_0001),
+    ]);
+    b.wait_ns(20_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0318, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list_with_subp(
+        &[(0x009a_0978, 0x887a_1e4b), (0x009a_0830, 0x0027_1099)],
+        active_subp0,
+        0x980a_0000,
+        &[],
+    );
+    b.poll_training_status(active_subp0, 500_000);
+    b.write_list_with_subp(
+        &[(0x009a_0830, 0x0127_1099), (0x009a_0830, 0x0027_1099)],
+        active_subp0,
+        0x1908_0000,
+        &[],
+    );
+    b.fb_stop(false);
+    b.write_list(&[(0x009a_0200, 0x028f_9802), (0x0017_e298, 0x0000_0000)]);
+    b.exit();
+    b.finish()
+}
+
+/// Headless `SEQ4_P5_to_P8` (P5 810 MHz -> P8 405 MHz boot-clock restore).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1083752-1083877`,
+/// kick `L1084139`, cross-checked against Cycle 4 `L4098763`; headless omits
+/// PDISP vblank preamble and `0x62c000`).
+pub fn build_seq4_p5_to_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
+    let mut b = SeqBuilder::new(out);
+    b.fb_stop(true);
+    b.write_list_with_subp(
+        &[(0x009a_0200, 0x028f_9002)],
+        active_subp0,
+        0x180c_0000,
+        &[(0x009a_0210, 0x0000_0000)],
+    );
+    b.wait_ns(1_000);
+    b.write_list(&[(0x009a_0310, 0x0000_0001)]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+        (0x009a_0090, 0x0000_0061),
+        (0x009a_0090, 0xc000_007f),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0698, 0x0000_0000),
+        (0x009a_069c, 0x0000_0000),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x009a_1f38, 0x0001_3f3f),
+        (0x009a_1f34, 0x0001_0000),
+        (0x009a_0d34, 0x0000_0000),
+        (0x009a_0824, 0xc08f_8fe7),
+        (0x009a_0824, 0x4087_8fe7),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73f4, 0x0001_1100),
+        (0x0013_2020, 0x2003_0000),
+        (0x0013_7320, 0x0000_0000),
+        (0x0013_2024, 0x0004_3b01),
+        (0x0013_202c, 0x0000_0100),
+        (0x0013_2028, 0x1008_0010),
+        (0x0013_2020, 0x2003_0001),
+    ]);
+    b.poll_bitmask(0x0013_7390, 0x0002_0000, 0x0002_0000, 64_000);
+    b.write_list(&[
+        (0x0013_202c, 0x0000_0300),
+        (0x0013_2028, 0x1004_0010),
+        (0x0013_73f4, 0x0001_1110),
+        (0x0013_73ec, 0x0001_0000),
+        (0x0013_73f4, 0x0001_1111),
+        (0x0013_73f4, 0x0000_1111),
+        (0x009a_065c, 0x0000_0000),
+        (0x009a_0698, 0x0606_0606),
+        (0x009a_069c, 0x0606_0606),
+        (0x009a_0694, 0x060c_060c),
+        (0x009a_0824, 0x4084_8fe7),
+    ]);
+    b.wait_ns_13(300);
+    b.write_list(&[
+        (0x009a_0248, 0x0514_4444),
+        (0x009a_0290, 0x040c_170a),
+        (0x009a_0294, 0x2411_0289),
+        (0x009a_0298, 0xaa04_0311),
+        (0x009a_02cc, 0x0a01_3900),
+        (0x009a_0808, 0x4800_0070),
+        (0x009a_024c, 0x0504_062b),
+        (0x009a_08e0, 0x0000_0000),
+        (0x009a_0090, 0x4000_007e),
+    ]);
+    b.wait_ns(2_000);
+    b.write_list(&[
+        (0x009a_0314, 0x0000_0001),
+        (0x009a_0310, 0x0000_0001),
+        (0x009a_0210, 0x8000_0000),
+        (0x009a_0338, 0x0030_0023),
+        (0x009a_0300, 0x0000_0025),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list(&[
+        (0x009a_0340, 0x0050_0180),
+        (0x009a_0200, 0x828f_9002),
+        (0x009a_0318, 0x0000_0001),
+        (0x009a_0200, 0x028f_9002),
+    ]);
+    b.wait_ns(1_000);
+    b.write_list_with_subp(
+        &[(0x009a_0978, 0x887a_3e4f), (0x009a_0830, 0x0027_1099)],
+        active_subp0,
+        0x880a_0000,
+        &[],
+    );
+    b.poll_training_status(active_subp0, 500_000);
+    b.write_list(&[(0x009a_0830, 0x0127_1099), (0x009a_0830, 0x0027_1099)]);
+    b.fb_stop(false);
+    b.write_list(&[(0x009a_0200, 0x028f_9802)]);
+    b.exit();
+    b.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn validate_seq_stream(words: &[u32]) {
+        assert!(!words.is_empty());
+        assert!(words.len() <= SEQ_MAX_WORDS);
+        let mut i = 0;
+        let mut saw_exit = false;
+        while i < words.len() {
+            let hdr = words[i];
+            let opc = hdr & 0xff;
+            let sz = (hdr >> 16) as usize;
+            assert!(sz >= 2, "invalid SEQ instruction size {sz} at {i}");
+            assert!(i + sz <= words.len(), "truncated SEQ instruction at {i}");
+            if opc == 0x16 {
+                assert_eq!(i + sz, words.len(), "EXIT must be last instruction");
+                saw_exit = true;
+            }
+            i += sz;
+        }
+        assert!(saw_exit, "SEQ stream missing EXIT");
+    }
+
+    #[test]
+    fn clock_decoders_match_p8_p5_p0_trace_bundles() {
+        assert_eq!(
+            mclk_khz(1, 0x0004_3b01, 0x0667_1000, 0x0001_1401),
+            Some(405_000)
+        );
+        assert_eq!(
+            mclk_khz(1, 0x0002_3b01, 0x0667_1000, 0x0001_1401),
+            Some(810_000)
+        );
+        assert_eq!(
+            mclk_khz(2, 0x0005_3201, 0x0e5f_1000, 0x0001_1401),
+            Some(5_508_000)
+        );
+        assert_eq!(mclk_khz(0, 0x0004_3b01, 0x0667_1000, 0x0001_1401), None);
+        assert_eq!(refmpll_khz(0, 0), None);
+        assert_eq!(drampll_khz(275_400, 0), None);
+    }
+
+    #[test]
+    fn rmw_helpers_preserve_unmodified_bits() {
+        assert_eq!(fbpa_050_rmw(0xff00_44f9, true), 0xff00_50f9);
+        assert_eq!(fbpa_050_rmw(0xff00_50fd, false), 0xff00_44fd);
+        assert_eq!(pad_cal_rmw(0x5555_d4eb, 0x3333), 0x3333_d4eb);
+        assert_eq!(pad_cal_rmw(0x3333_e3e3, 0x5555), 0x5555_e3e3);
+    }
+
+    #[test]
+    fn pattern_ram_writes_match_first_and_last_trace_entries() {
+        let w0 = pattern_ram_writes(0);
+        assert_eq!(
+            w0,
+            [
+                (0x009a_0968, 0x0000_0000),
+                (0x009a_0920, 0x0000_000f),
+                (0x009a_0918, 0xffff_ffff),
+                (0x009a_0920, 0x0000_010f),
+                (0x009a_0918, 0xffff_ffff),
+                (0x009a_096c, 0x0000_0000),
+                (0x009a_0924, 0x0000_000f),
+                (0x009a_091c, 0xffff_ffff),
+                (0x009a_0924, 0x0000_010f),
+                (0x009a_091c, 0xffff_ffff),
+            ]
+        );
+        let w95 = pattern_ram_writes(95);
+        assert_eq!(w95[0], (0x009a_0968, 0x0000_5f00));
+        assert_eq!(w95[1], (0x009a_0920, 0x0000_0005));
+        assert_eq!(w95[2], (0x009a_0918, 0x5555_5555));
+        assert_eq!(w95[8], (0x009a_0924, 0x0000_0105));
+        assert_eq!(w95[9], (0x009a_091c, 0x5555_5555));
+    }
+
+    #[test]
+    fn seq_scripts_valid_and_exact_sizes_for_11_subpartitions() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let active_subp0 = 0x3e;
+
+        let n_exit = build_probe_exit(&mut buf).unwrap();
+        validate_seq_stream(&buf[..n_exit]);
+        assert_eq!(n_exit, 2);
+
+        let n_fb = build_probe_fb_stop(&mut buf).unwrap();
+        validate_seq_stream(&buf[..n_fb]);
+        assert_eq!(n_fb, 10);
+
+        let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
+        validate_seq_stream(&buf[..n1]);
+        assert_eq!(n1, 209 - 17);
+
+        let n2 = build_seq2_p8_to_p0(active_subp0, 0x5555_d4eb, 0x5555_e4e4, &mut buf).unwrap();
+        validate_seq_stream(&buf[..n2]);
+        assert_eq!(n2, 362 - 17);
+        assert!(buf[..n2]
+            .windows(2)
+            .any(|w| w == [0x0013_2024, 0x0005_3201]));
+        assert!(buf[..n2]
+            .windows(2)
+            .any(|w| w == [0x0000_d638, 0x0000_6000]));
+        assert!(buf[..n2]
+            .windows(2)
+            .any(|w| w == [0x0013_2000, 0x9801_0001]));
+        assert!(buf[..n2]
+            .windows(2)
+            .any(|w| w == [0x009a_0b18, 0x3333_e4e4]));
+        assert!(buf[..n2]
+            .windows(2)
+            .any(|w| w == [0x0017_e298, 0x1551_1554]));
+
+        let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_d4ea, 0x3333_e3e3, &mut buf).unwrap();
+        validate_seq_stream(&buf[..n3]);
+        assert_eq!(n3, 362 - 17);
+        assert!(buf[..n3]
+            .windows(2)
+            .any(|w| w == [0x0013_2024, 0x0002_3b01]));
+        assert!(buf[..n3]
+            .windows(2)
+            .any(|w| w == [0x0000_d638, 0x0000_3000]));
+        assert!(buf[..n3]
+            .windows(2)
+            .any(|w| w == [0x009a_0b18, 0x5555_e3e3]));
+        assert!(buf[..n3]
+            .windows(2)
+            .any(|w| w == [0x0017_e298, 0x0000_0000]));
+
+        let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
+        validate_seq_stream(&buf[..n4]);
+        assert_eq!(n4, 251 - 17);
+        assert!(buf[..n4]
+            .windows(2)
+            .any(|w| w == [0x0013_2024, 0x0004_3b01]));
+    }
+
+    fn fnv1a_words(words: &[u32]) -> u32 {
+        let mut h: u32 = 0x811c_9dc5;
+        for &w in words {
+            for b in w.to_le_bytes() {
+                h ^= u32::from(b);
+                h = h.wrapping_mul(0x0100_0193);
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn seq_scripts_are_bit_identical_to_trace_cycle1() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let active_subp0 = 0x3e;
+
+        let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
+        assert_eq!(fnv1a_words(&buf[..n1]), 0x49ef_c8eb);
+
+        let n2 = build_seq2_p8_to_p0(active_subp0, 0x5555_d4eb, 0x5555_e4e4, &mut buf).unwrap();
+        assert_eq!(fnv1a_words(&buf[..n2]), 0xe938_41ef);
+
+        let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_d4ea, 0x3333_e3e3, &mut buf).unwrap();
+        assert_eq!(fnv1a_words(&buf[..n3]), 0x7a96_6151);
+
+        let n4 = build_seq4_p5_to_p8(active_subp0, &mut buf).unwrap();
+        assert_eq!(fnv1a_words(&buf[..n4]), 0x5b59_dd08);
+    }
+
+    #[test]
+    fn small_buffer_returns_none() {
+        let mut tiny = [0u32; 8];
+        assert!(build_seq1_init_p8(0x3e, &mut tiny).is_none());
+        assert!(build_seq2_p8_to_p0(0x3e, 0, 0, &mut tiny).is_none());
+        assert!(build_seq3_p0_to_p5(0x3e, 0, 0, &mut tiny).is_none());
+        assert!(build_seq4_p5_to_p8(0x3e, &mut tiny).is_none());
+    }
+
+    #[test]
+    fn seq_rpc_encodes_unit_and_length() {
+        let rpc = build_seq_rpc(1380);
+        assert_eq!(rpc[0], 0x00);
+        assert_eq!(rpc[1], PMU_UNIT_SEQ);
+        assert_eq!(rpc[2], 0x00);
+        assert_eq!(
+            u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
+            1380
+        );
+    }
+}
