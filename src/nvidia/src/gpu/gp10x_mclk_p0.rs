@@ -26,6 +26,26 @@ pub const FBP_STRIDE: u32 = 0x4000;
 pub const FBPA_050_BASE: u32 = 0x0090_0050;
 pub const PATTERN_ENTRIES: usize = 96;
 
+/// Cold-boot THERM, FBPA clock-gating (`NV_PFB_FBPA_CG`, `NV_PFB_FBPA_CG1`), and LTC init.
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:445543,445584,445593,445626-445627`).
+pub const FBPA_CG_INIT: [(u32, u32); 4] = [
+    (0x0002_06b8, 0x0000_0000),
+    (0x009a_0000, 0x0000_0043),
+    (0x009a_0280, 0x0000_0000),
+    (0x0017_e3a0, 0x0000_0e8c),
+];
+
+/// Cold-boot `FBPA_PAD_CAL_CFG` (`0x9a0b00`) and `FBPA_MRS14` (`0x9a035c`) values
+/// already present before the warm-reload trace began.
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:866752,874579,1044293`
+/// for `0x9a0b00=0x22222206`; `:866632,874449,1044161` for `0x9a035c=0x00e00000`).
+pub const PAD_CAL_CFG_STOCK: u32 = 0x2222_2206;
+pub const MRS14_STOCK: u32 = 0x00e0_0000;
+
 /// Evidence class: original-driver mmiotrace observation
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:445633-445842`).
 pub const FBIO_SHADOW_BANK_INIT: [(u32, u32); 72] = [
@@ -477,10 +497,19 @@ pub fn build_seq1_init_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:874638-874819`,
 /// kick `L875081`, cross-checked against Cycle 4 `L3900813`; headless omits
 /// PDISP vblank preamble and `0x62c000`).
+/// Cold-boot `DRAMPLL_COEFF` (`0x132004`) target for P0 (5508 MHz = 275.4 MHz * 20).
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:874548`).
+pub const DRAMPLL_COEFF_P0: u32 = 0x0001_1401;
+
 pub fn build_seq2_p8_to_p0(
     active_subp0: u8,
+    pad_b00: u32,
     pad_b08: u32,
     pad_b18: u32,
+    dram_coeff: u32,
+    mrs14: u32,
     out: &mut [u32],
 ) -> Option<usize> {
     let b08_p0 = pad_cal_rmw(pad_b08, 0x3333);
@@ -531,13 +560,24 @@ pub fn build_seq2_p8_to_p0(
         (0x0013_2020, 0x2003_0001),
     ]);
     b.poll_bitmask(0x0013_7390, 0x0002_0000, 0x0002_0000, 64_000);
-    b.write_list(&[
-        (0x0013_202c, 0x0000_0300),
-        (0x0013_2028, 0x1004_0010),
-        (0x0013_73f4, 0x0000_1100),
-        (0x0013_2000, 0x9801_0000),
-        (0x0013_2000, 0x9801_0001),
-    ]);
+    if dram_coeff == DRAMPLL_COEFF_P0 {
+        b.write_list(&[
+            (0x0013_202c, 0x0000_0300),
+            (0x0013_2028, 0x1004_0010),
+            (0x0013_73f4, 0x0000_1100),
+            (0x0013_2000, 0x9801_0000),
+            (0x0013_2000, 0x9801_0001),
+        ]);
+    } else {
+        b.write_list(&[
+            (0x0013_202c, 0x0000_0300),
+            (0x0013_2028, 0x1004_0010),
+            (0x0013_73f4, 0x0000_1100),
+            (0x0013_2000, 0x9801_0000),
+            (0x0013_2004, DRAMPLL_COEFF_P0),
+            (0x0013_2000, 0x9801_0001),
+        ]);
+    }
     b.poll_bitmask(0x0013_7390, 0x0000_0002, 0x0000_0002, 64_000);
     b.write_list(&[
         (0x0013_73f4, 0x0000_1110),
@@ -557,6 +597,9 @@ pub fn build_seq2_p8_to_p0(
     b.wait_ns_13(300);
     b.write_list(&[(0x009a_065c, 0x0000_0022)]);
     b.wait_ns_13(300);
+    if pad_b00 != PAD_CAL_CFG_STOCK {
+        b.write_list(&[(0x009a_0b00, PAD_CAL_CFG_STOCK)]);
+    }
     b.write_list(&[
         (0x009a_082c, 0x0005_0000),
         (0x009a_0830, 0x0067_a098),
@@ -589,6 +632,7 @@ pub fn build_seq2_p8_to_p0(
         (0x009a_08d0, 0x000f_000f),
         (0x009a_0090, 0x4000_007e),
     ]);
+
     b.wait_ns(2_000);
     b.write_list(&[
         (0x009a_0314, 0x0000_0001),
@@ -602,13 +646,24 @@ pub fn build_seq2_p8_to_p0(
     b.wait_ns(1_000);
     b.write_list(&[(0x009a_0330, 0x0010_0094)]);
     b.wait_ns_13(2_000);
-    b.write_list(&[
-        (0x009a_0340, 0x0050_08c0),
-        (0x009a_0348, 0x0070_0000),
-        (0x009a_0200, 0x8287_1003),
-        (0x009a_0318, 0x0000_0001),
-        (0x009a_0200, 0x0287_1003),
-    ]);
+    if mrs14 == MRS14_STOCK {
+        b.write_list(&[
+            (0x009a_0340, 0x0050_08c0),
+            (0x009a_0348, 0x0070_0000),
+            (0x009a_0200, 0x8287_1003),
+            (0x009a_0318, 0x0000_0001),
+            (0x009a_0200, 0x0287_1003),
+        ]);
+    } else {
+        b.write_list(&[
+            (0x009a_0340, 0x0050_08c0),
+            (0x009a_0348, 0x0070_0000),
+            (0x009a_035c, MRS14_STOCK),
+            (0x009a_0200, 0x8287_1003),
+            (0x009a_0318, 0x0000_0001),
+            (0x009a_0200, 0x0287_1003),
+        ]);
+    }
     b.wait_ns(1_000);
     b.write_list_with_subp(
         &[(0x009a_0978, 0x887e_1e4f)],
@@ -984,7 +1039,16 @@ mod tests {
         validate_seq_stream(&buf[..n1]);
         assert_eq!(n1, 209 - 17);
 
-        let n2 = build_seq2_p8_to_p0(active_subp0, 0x5555_d4eb, 0x5555_e4e4, &mut buf).unwrap();
+        let n2 = build_seq2_p8_to_p0(
+            active_subp0,
+            PAD_CAL_CFG_STOCK,
+            0x5555_d4eb,
+            0x5555_e4e4,
+            DRAMPLL_COEFF_P0,
+            MRS14_STOCK,
+            &mut buf,
+        )
+        .unwrap();
         validate_seq_stream(&buf[..n2]);
         assert_eq!(n2, 362 - 17);
         assert!(buf[..n2]
@@ -1046,7 +1110,16 @@ mod tests {
         let n1 = build_seq1_init_p8(active_subp0, &mut buf).unwrap();
         assert_eq!(fnv1a_words(&buf[..n1]), 0x49ef_c8eb);
 
-        let n2 = build_seq2_p8_to_p0(active_subp0, 0x5555_d4eb, 0x5555_e4e4, &mut buf).unwrap();
+        let n2 = build_seq2_p8_to_p0(
+            active_subp0,
+            PAD_CAL_CFG_STOCK,
+            0x5555_d4eb,
+            0x5555_e4e4,
+            DRAMPLL_COEFF_P0,
+            MRS14_STOCK,
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(fnv1a_words(&buf[..n2]), 0xe938_41ef);
 
         let n3 = build_seq3_p0_to_p5(active_subp0, 0x3333_d4ea, 0x3333_e3e3, &mut buf).unwrap();
@@ -1060,9 +1133,76 @@ mod tests {
     fn small_buffer_returns_none() {
         let mut tiny = [0u32; 8];
         assert!(build_seq1_init_p8(0x3e, &mut tiny).is_none());
-        assert!(build_seq2_p8_to_p0(0x3e, 0, 0, &mut tiny).is_none());
+        assert!(build_seq2_p8_to_p0(
+            0x3e,
+            PAD_CAL_CFG_STOCK,
+            0,
+            0,
+            DRAMPLL_COEFF_P0,
+            MRS14_STOCK,
+            &mut tiny
+        )
+        .is_none());
         assert!(build_seq3_p0_to_p5(0x3e, 0, 0, &mut tiny).is_none());
         assert!(build_seq4_p5_to_p8(0x3e, &mut tiny).is_none());
+    }
+
+    #[test]
+    fn seq2_cold_boot_programs_drampll_coeff_when_needed() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let n_cold = build_seq2_p8_to_p0(
+            0x3e,
+            PAD_CAL_CFG_STOCK,
+            0x5555_0000,
+            0x5555_0000,
+            0x0001_0801,
+            MRS14_STOCK,
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n_cold]);
+        assert_eq!(n_cold, (362 - 17) + 2);
+        assert!(buf[..n_cold].windows(6).any(|w| w
+            == [
+                0x0013_2000,
+                0x9801_0000,
+                0x0013_2004,
+                DRAMPLL_COEFF_P0,
+                0x0013_2000,
+                0x9801_0001,
+            ]));
+    }
+
+    #[test]
+    fn seq2_cold_boot_programs_pad_cal_cfg_and_mrs14_when_needed() {
+        let mut buf = [0u32; SEQ_MAX_WORDS];
+        let n_cold = build_seq2_p8_to_p0(
+            0x3e,
+            0x0122_2206,
+            0x5555_0000,
+            0x5555_0000,
+            0x0001_0801,
+            0x00e0_0802,
+            &mut buf,
+        )
+        .unwrap();
+        validate_seq_stream(&buf[..n_cold]);
+        assert_eq!(n_cold, (362 - 17) + 2 + 3 + 2);
+        let pos_b00 = buf[..n_cold]
+            .windows(2)
+            .position(|w| w == [0x009a_0b00, PAD_CAL_CFG_STOCK])
+            .expect("missing cold-boot 0x9a0b00 write");
+        let pos_b04 = buf[..n_cold]
+            .windows(2)
+            .position(|w| w == [0x009a_0b04, 0x3333_0000])
+            .expect("missing 0x9a0b04 write");
+        assert!(
+            pos_b00 < pos_b04,
+            "0x9a0b00 must be programmed before 0x9a0b04..b18"
+        );
+        assert!(buf[..n_cold]
+            .windows(4)
+            .any(|w| w == [0x009a_0348, 0x0070_0000, 0x009a_035c, MRS14_STOCK]));
     }
 
     #[test]

@@ -1692,6 +1692,12 @@ impl ClockHardware {
         io.note(0x4c47_01d6, (f0 & 0xffff) | ((f4 & 0xffff) << 16));
         io.note(0x4c47_01d7, r90);
         io.note(0x4c47_01d8, d638);
+        let mut st_pack = 0u32;
+        for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
+            let st = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
+            st_pack |= (st & 0xf) << (fbp * 4);
+        }
+        io.note(0x4c47_01ea, st_pack);
         Ok(())
     }
 
@@ -1778,9 +1784,11 @@ impl ClockHardware {
         }
         let active_subp0 = Self::verify_gp102_strap0(io)?;
         self.mclk_active_subp0 = active_subp0;
-        // Phase A: one-time FBIO delay/shadow bank preload.
+        // Phase A: cold-boot THERM/FBPA CG/LTC init (L445543, L445584, L445593, L445626-445627)
+        // and FBIO delay/shadow bank preload (L445633-445842).
         // Evidence class: original-driver mmiotrace observation
-        // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:445633-445842).
+        // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt).
+        Self::write_pairs(io, &gp10x_mclk_p0::FBPA_CG_INIT)?;
         Self::write_pairs(io, &gp10x_mclk_p0::FBIO_SHADOW_BANK_INIT)?;
         // Phase B: training pattern RAM + initial P8 calibration (0x137300=0x20000103 at L866647).
         // Evidence class: original-driver mmiotrace observation
@@ -1819,18 +1827,40 @@ impl ClockHardware {
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             io.write_register(0x0013_2000, 0x9801_0000)?;
             io.write_register(0x0013_7300, 0x2000_0103)?;
+            let dram_coeff = io.register(0x0013_2004)?;
+            let pad_b00 = io.register(0x009a_0b00)?;
             let pad_b08 = io.register(0x009a_0b08)?;
             let pad_b18 = io.register(0x009a_0b18)?;
+            let mrs14 = io.register(0x009a_035c)?;
+            io.note(0x4c47_01d5, dram_coeff);
             io.note(0x4c47_01d9, pad_b08);
             io.note(0x4c47_01da, pad_b18);
             let n2 = self.write_seq_words(|w| {
-                gp10x_mclk_p0::build_seq2_p8_to_p0(active_subp0, pad_b08, pad_b18, w)
+                gp10x_mclk_p0::build_seq2_p8_to_p0(
+                    active_subp0,
+                    pad_b00,
+                    pad_b08,
+                    pad_b18,
+                    dram_coeff,
+                    mrs14,
+                    w,
+                )
             })?;
             self.run_seq_words(io, transport, n2)?;
             self.mclk_p0_active = true;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P0)?;
             Self::write_fbpa_050_all(io, true)?;
             Self::log_mclk_snapshot(io, 0x0302)?;
+            // Verify per-FBP GDDR5X training status (0x900974 + fbp*0x4000 == 0 on active subpartitions;
+            // Evidence class: original-driver mmiotrace observation L875199).
+            for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
+                let mask = if (active_subp0 & (1 << fbp)) != 0 { 0x0f } else { 0x0c };
+                let st = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
+                if st & mask != 0 {
+                    io.note(0x4c47_01df, 0x4000_0000 | ((fbp as u32) << 8) | (st & 0xff));
+                    return Err(INVALID_STATE);
+                }
+            }
             Ok(())
         })();
         if let Err(err) = res {
