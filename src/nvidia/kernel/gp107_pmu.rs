@@ -1701,28 +1701,41 @@ impl ClockHardware {
         const CFG: u32 = 0x0013_2128;
         const CNT: u32 = 0x0013_212c;
         let save = io.register(CFG)?;
-        io.write_register(CFG, 0x0100_0000)?;
-        let _ = io.register(CFG)?;
-        for _ in 0..50 {
-            unsafe { nv_rs_os_busy_us(20) };
-            if io.register(CNT)? == 0 {
-                break;
+        let raw: Result<u32, NvStatus> = (|| {
+            io.write_register(CFG, 0x0100_0000)?;
+            let _ = io.register(CFG)?;
+            for _ in 0..50 {
+                unsafe { nv_rs_os_busy_us(20) };
+                if io.register(CNT)? == 0 {
+                    break;
+                }
             }
-        }
-        io.write_register(CFG, 0x3011_6978)?;
-        let _ = io.register(CFG)?;
-        unsafe { nv_rs_os_busy_us(1200) };
-        let raw = io.register(CNT)?;
+            io.write_register(CFG, 0x3011_6978)?;
+            let _ = io.register(CFG)?;
+            unsafe { nv_rs_os_busy_us(1200) };
+            io.register(CNT)
+        })();
+        // The saved configuration goes back on every exit, a failed sample included.
         let _ = io.write_register(CFG, 0x0100_0000);
         let _ = io.register(CFG);
         let _ = io.write_register(CFG, save);
         let _ = io.register(CFG);
-        Ok(raw.saturating_mul(4))
+        Ok(raw?.saturating_mul(4))
+    }
+
+    /// Diagnostic only: a snapshot that cannot be read is noted and never fails, aborts
+    /// or latches the MCLK transition it describes. It is not read-only: the frequency
+    /// sample arms the `0x132128` counter and puts its configuration back.
+    #[inline(never)]
+    fn log_mclk_snapshot(io: &mut PmuIo<'_, '_>, tag: u32) {
+        io.note(0x4c47_01d0, tag);
+        if let Err(err) = Self::read_mclk_snapshot(io) {
+            io.note(0x4c47_01ee, err.0);
+        }
     }
 
     #[inline(never)]
-    fn log_mclk_snapshot(io: &mut PmuIo<'_, '_>, tag: u32) -> Result<(), NvStatus> {
-        io.note(0x4c47_01d0, tag);
+    fn read_mclk_snapshot(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
         let cnt = Self::read_mclk_counter_khz(io)?;
         io.note(0x4c47_01d1, cnt);
         let r24 = io.register(0x0013_2024)?;
@@ -1984,7 +1997,7 @@ impl ClockHardware {
             self.mclk_p0_active = true;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P0)?;
             Self::write_fbpa_050_all(io, true)?;
-            Self::log_mclk_snapshot(io, 0x0302)?;
+            Self::log_mclk_snapshot(io, 0x0302);
             // Verify per-FBP GDDR5X training status (0x900974 + fbp*0x4000 == 0 on active subpartitions;
             // Evidence class: original-driver mmiotrace observation L875199).
             for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
@@ -2034,7 +2047,7 @@ impl ClockHardware {
             Self::run_seq_words_in(seq_buf, io, transport, n3, 3)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
             Self::write_fbpa_050_all(io, true)?;
-            Self::log_mclk_snapshot(io, 0x0303)?;
+            Self::log_mclk_snapshot(io, 0x0303);
 
             // Phase D2: P5 (810 MHz) -> P8 (405 MHz) (0x137300 at L1083593).
             // Evidence class: original-driver mmiotrace observation
@@ -2049,7 +2062,7 @@ impl ClockHardware {
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             Self::write_fbpa_050_all(io, false)?;
             *mclk_p0_active = false;
-            Self::log_mclk_snapshot(io, 0x0304)?;
+            Self::log_mclk_snapshot(io, 0x0304);
             Ok(())
         })();
         if let Err(err) = res {
@@ -2097,11 +2110,12 @@ impl ClockHardware {
             1 => self.probe_mclk_seq(io, transport),
             // Gate 2 (Probe 2): FBIO shadow bank init + pattern RAM + SEQ1_init at 405 MHz.
             2 => self.init_mclk_once(io, transport)
-                .and_then(|()| Self::log_mclk_snapshot(io, 0x0201)),
+                .map(|()| Self::log_mclk_snapshot(io, 0x0201)),
             // Mode 3 activates P0 automatically during CUDA boost (ClockHardware::raise).
             3 => self.mclk_in_scope(io).and_then(|supported| {
                 if supported {
-                    Self::log_mclk_snapshot(io, 0x0300)
+                    Self::log_mclk_snapshot(io, 0x0300);
+                    Ok(())
                 } else {
                     Err(NvStatus::NOT_SUPPORTED)
                 }
@@ -2116,7 +2130,9 @@ impl ClockHardware {
         gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
     }
 
-    /// Gate 1 (Probe 1): state dump + no-op/FB_STOP PMU SEQ probe.
+    /// Gate 1 (Probe 1): state dump + no-op/FB_STOP PMU SEQ probe. It changes no memory
+    /// clock, but it is not read-only: the dump arms and restores the `0x132128` frequency
+    /// counter, and the second script pauses and resumes the framebuffer.
     #[inline(never)]
     fn probe_mclk_seq(
         &mut self,
@@ -2126,7 +2142,7 @@ impl ClockHardware {
         if !self.mclk_in_scope(io)? {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        Self::log_mclk_snapshot(io, 0x0100)?;
+        Self::log_mclk_snapshot(io, 0x0100);
         let b08 = io.register(0x009a_0b08)?;
         let b18 = io.register(0x009a_0b18)?;
         let r050 = io.register(0x0090_0050)?;
@@ -2142,7 +2158,8 @@ impl ClockHardware {
         self.run_seq_words(io, transport, n_exit, 16)?;
         let n_fb = self.write_seq_words(gp10x_mclk_p0::build_probe_fb_stop)?;
         self.run_seq_words(io, transport, n_fb, 17)?;
-        Self::log_mclk_snapshot(io, 0x0101)
+        Self::log_mclk_snapshot(io, 0x0101);
+        Ok(())
     }
 }
 
