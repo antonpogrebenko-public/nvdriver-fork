@@ -117,6 +117,7 @@ struct nv_rs_hwmon_slot {
     atomic_t gpu_util_pct;
     atomic_t mem_util_pct;
     atomic_t pstate;
+    atomic_t fan_pwm;
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
@@ -375,6 +376,15 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         if (attr == hwmon_in_input)
             return 0444;
         return 0;
+    case hwmon_pwm: {
+        const struct nv_rs_hwmon_slot *slot = drvdata;
+        if (attr == hwmon_pwm_input && slot && slot->dev && dev_is_pci(slot->dev)) {
+            struct pci_dev *pdev = to_pci_dev(slot->dev);
+            if (pdev->vendor == 0x10de && pdev->device == 0x1b06)
+                return 0444;
+        }
+        return 0;
+    }
     default:
         return 0;
     }
@@ -500,6 +510,15 @@ static int nv_rs_hwmon_read(struct device *dev,
         if (attr == hwmon_in_input)
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_VOLT, val);
         return -EOPNOTSUPP;
+    case hwmon_pwm:
+        if (attr == hwmon_pwm_input) {
+            int pwm = atomic_read(&slot->fan_pwm);
+            if (pwm < 0)
+                return -ENODATA;
+            *val = pwm;
+            return 0;
+        }
+        return -EOPNOTSUPP;
     default:
         return -EOPNOTSUPP;
     }
@@ -525,6 +544,7 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
                               HWMON_T_LABEL),
     HWMON_CHANNEL_INFO(power, HWMON_P_AVERAGE | HWMON_P_CAP),
     HWMON_CHANNEL_INFO(in, HWMON_I_INPUT),
+    HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT),
     NULL,
 };
 
@@ -690,6 +710,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     atomic_set(&slot->gpu_util_pct, 0);
     atomic_set(&slot->mem_util_pct, 0);
     atomic_set(&slot->pstate, 0);
+    atomic_set(&slot->fan_pwm, -1);
 
     slot->in_use = true;
     hwmon = hwmon_device_register_with_info(dev, "nvdriver", slot,
@@ -834,6 +855,19 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
                 return;
             }
+        }
+    }
+}
+
+void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
+{
+    int i;
+    int clamped = pwm < 0 ? -1 : (pwm > 255 ? 255 : pwm);
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
+            atomic_set(&slot->fan_pwm, clamped);
+            return;
         }
     }
 }
