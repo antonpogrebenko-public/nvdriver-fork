@@ -49,6 +49,7 @@ pub struct BoostClock {
 pub struct ClockPstates<'a> {
     records: &'a [[u8; PSTATE_BYTES]],
     boost_record: &'a [u8; BASE_CLOCK_RECORD_BYTES],
+    turbo_record: Option<&'a [u8; BASE_CLOCK_RECORD_BYTES]>,
     initial_id: u8,
 }
 
@@ -116,27 +117,35 @@ impl<'a> ClockPstates<'a> {
         }
 
         let base = table(rom, power, BASE_CLOCK_POINTER)?;
-        let &[0x20, header_len @ (BASE_CLOCK_HEADER_GP102 | BASE_CLOCK_HEADER_GP107), 1, count, 4, 10, boost_index, ..] =
+        // Byte 6 = base boost index, byte 7 = factory boost index on 16-byte GP102
+        // VPState 2.0 header (observed on GP102 only; Nouveau vpstate.c:52-72 is v1.0).
+        let &[0x20, header_len @ (BASE_CLOCK_HEADER_GP102 | BASE_CLOCK_HEADER_GP107), 1, count, 4, 10, boost_index, turbo_index, ..] =
             base
         else {
             return Err(NvStatus::NOT_SUPPORTED);
         };
-        let header_len = usize::from(header_len);
-        let last = header_len + usize::from(count) * BASE_CLOCK_RECORD_BYTES;
-        let boost_record = base
-            .get(header_len..last)
+        let header_bytes = usize::from(header_len);
+        let last = header_bytes + usize::from(count) * BASE_CLOCK_RECORD_BYTES;
+        let rows = base
+            .get(header_bytes..last)
             .ok_or_else(invalid)?
             .as_chunks::<BASE_CLOCK_RECORD_BYTES>()
-            .0
-            .get(usize::from(boost_index))
-            .ok_or_else(invalid)?;
+            .0;
+        let boost_record = rows.get(usize::from(boost_index)).ok_or_else(invalid)?;
         if levels & 1u16.checked_shl(u32::from(boost_record[0])).unwrap_or(0) == 0 {
             return Err(invalid());
         }
+        let turbo_record = if header_len == BASE_CLOCK_HEADER_GP102 && turbo_index != u8::MAX {
+            rows.get(usize::from(turbo_index))
+                .filter(|row| row[0] == boost_record[0])
+        } else {
+            None
+        };
 
         Ok(Self {
             records,
             boost_record,
+            turbo_record,
             initial_id: 0xf - initial_level,
         })
     }
@@ -181,17 +190,29 @@ impl<'a> ClockPstates<'a> {
         })
     }
 
-    /// Return the requested base clock in a slot of the selected boost row.
-    pub fn boost_clock(&self, clock_slot: usize) -> Option<BoostClock> {
+    fn decode_vpstate_slot(
+        record: &[u8; BASE_CLOCK_RECORD_BYTES],
+        clock_slot: usize,
+    ) -> Option<BoostClock> {
         if clock_slot >= BASE_CLOCK_SLOTS {
             return None;
         }
         let offset = 1 + clock_slot * BASE_CLOCK_SLOT_BYTES + 2;
-        let value = u16::from_le_bytes([self.boost_record[offset], self.boost_record[offset + 1]]);
+        let value = u16::from_le_bytes([record[offset], record[offset + 1]]);
         (value != 0).then_some(BoostClock {
-            pstate_id: 0xf - self.boost_record[0],
+            pstate_id: 0xf - record[0],
             frequency_mhz: u32::from(value) * 4,
         })
+    }
+
+    /// Return the requested base clock in a slot of the selected boost row.
+    pub fn boost_clock(&self, clock_slot: usize) -> Option<BoostClock> {
+        Self::decode_vpstate_slot(self.boost_record, clock_slot)
+    }
+
+    /// Return the VBIOS factory boost clock from the GP102 VPState 2.0 boost index, when present.
+    pub fn turbo_boost_clock(&self, clock_slot: usize) -> Option<BoostClock> {
+        Self::decode_vpstate_slot(self.turbo_record?, clock_slot)
     }
 }
 
@@ -265,5 +286,108 @@ mod tests {
             }),
         );
         assert_eq!(pstates.boost_clock(1), None);
+    }
+
+    #[test]
+    fn gp102_16_byte_vpstate_header_selects_factory_boost_clock() {
+        let make_rom = |header_len: u8, turbo_idx: u8, vp2_lvl: u8| {
+            let mut rom = std::vec![0u8; 0x1000];
+            let bit = 0x100usize;
+            rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+            rom[bit + 8] = 12;
+            rom[bit + 9] = 6;
+            rom[bit + 10] = 1;
+            let sum = rom[bit..bit + 11]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[bit + 11] = 0u8.wrapping_sub(sum);
+            let tok = bit + 12;
+            rom[tok] = b'P';
+            rom[tok + 1] = 2;
+            rom[tok + 2..tok + 4].copy_from_slice(&0x40u16.to_le_bytes());
+            rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+            rom[0x200..0x204].copy_from_slice(&0x0300u32.to_le_bytes());
+            rom[0x238..0x23c].copy_from_slice(&0x0500u32.to_le_bytes());
+
+            // PState 5.0: P8 (lvl 7) and P0 (lvl 15), initial_level = 7.
+            rom[0x300..0x30a].copy_from_slice(&[0x50, 10, 3, 2, 6, 9, 0, 7, 0, 5]);
+            let mut write_pstate = |slot: usize, lvl: u8, mhz: u16| {
+                let off = 0x30a + slot * PSTATE_BYTES;
+                rom[off] = lvl;
+                for d in 0..DOMAIN_SLOTS {
+                    let co = off + PSTATE_BASE_BYTES + d * CLOCK_BYTES;
+                    rom[co..co + 2].copy_from_slice(&mhz.to_le_bytes());
+                    let lim = u32::from(mhz) | (u32::from(mhz) << 14);
+                    rom[co + 2..co + 6].copy_from_slice(&lim.to_le_bytes());
+                }
+            };
+            write_pstate(0, 7, 1215);
+            write_pstate(1, 15, 3822);
+
+            // VPState 2.0 at 0x500: 3 records, base=0 (2960 MHz), turbo=turbo_idx.
+            let h = usize::from(header_len);
+            rom[0x500..0x508].copy_from_slice(&[0x20, header_len, 1, 3, 4, 10, 0, turbo_idx]);
+            for b in &mut rom[0x508..0x500 + h] {
+                *b = 0xff;
+            }
+            let mut write_vp = |idx: usize, lvl: u8, mhz_div4: u16| {
+                let off = 0x500 + h + idx * BASE_CLOCK_RECORD_BYTES;
+                rom[off] = lvl;
+                rom[off + 3..off + 5].copy_from_slice(&mhz_div4.to_le_bytes());
+            };
+            write_vp(0, 15, 2960 / 4);
+            write_vp(1, 15, 2960 / 4);
+            write_vp(2, vp2_lvl, 3164 / 4);
+            rom
+        };
+
+        let rom102 = make_rom(0x10, 2, 15);
+        let ps = ClockPstates::from_rom(&rom102).unwrap();
+        assert_eq!(ps.initial_id(), 8);
+        assert_eq!(ps.highest_target(), 1);
+        assert_eq!(
+            ps.boost_clock(0),
+            Some(BoostClock {
+                pstate_id: 0,
+                frequency_mhz: 2960,
+            })
+        );
+        assert_eq!(
+            ps.turbo_boost_clock(0),
+            Some(BoostClock {
+                pstate_id: 0,
+                frequency_mhz: 3164,
+            })
+        );
+
+        // 18-byte GP107 header leaves turbo_boost_clock disabled.
+        let rom107 = make_rom(0x12, 2, 15);
+        let ps107 = ClockPstates::from_rom(&rom107).unwrap();
+        assert_eq!(ps107.boost_clock(0).unwrap().frequency_mhz, 2960);
+        assert_eq!(ps107.turbo_boost_clock(0), None);
+
+        // 0xff sentinel, mismatched P-state, or out-of-range turbo index falls back to None.
+        let rom_none = make_rom(0x10, 0xff, 15);
+        assert_eq!(
+            ClockPstates::from_rom(&rom_none)
+                .unwrap()
+                .turbo_boost_clock(0),
+            None
+        );
+        let rom_mismatch = make_rom(0x10, 2, 7);
+        assert_eq!(
+            ClockPstates::from_rom(&rom_mismatch)
+                .unwrap()
+                .turbo_boost_clock(0),
+            None
+        );
+        let rom_oob = make_rom(0x10, 9, 15);
+        assert_eq!(
+            ClockPstates::from_rom(&rom_oob)
+                .unwrap()
+                .turbo_boost_clock(0),
+            None
+        );
     }
 }

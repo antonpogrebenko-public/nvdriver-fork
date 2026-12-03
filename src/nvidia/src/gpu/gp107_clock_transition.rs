@@ -184,7 +184,10 @@ pub fn boost_operating_point(
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
-    let boost = pstates.boost_clock(0).ok_or(NvStatus::NOT_SUPPORTED)?;
+    let boost = pstates
+        .turbo_boost_clock(0)
+        .or_else(|| pstates.boost_clock(0))
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
     let active = pstates
         .state_by_id(boost.pstate_id)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
