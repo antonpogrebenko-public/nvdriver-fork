@@ -6616,3 +6616,74 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .collect();
     assert_eq!(ids, vec![0, 1]);
 }
+
+#[test]
+fn gp102_device_parent_copy_channel_preempts_its_implicit_tsg_before_removal() {
+    use crate::rmapi::providers::class_db::DisplayFuse;
+    use crate::rmapi::providers::kernel_ce::CeMapping;
+
+    for scheduled in [false, true] {
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        facts.swept = true;
+        facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+        facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x130, 2, 0xa1]).unwrap());
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        let client = world.client;
+        world.populate(client);
+        world.engine.ce2_runlist = Some(5);
+        let mut params = ChannelParams::workload(0, NOTIFIER, 0);
+        params.space = SPACE;
+        params.userd = 0;
+        params.userd_offset = 0;
+        assert_eq!(
+            world
+                .alloc(DEVICE, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+                .0,
+            0
+        );
+        assert_eq!(
+            world
+                .alloc(
+                    CH0,
+                    0x5c00_0030,
+                    channel::CLASS_COPY_PASCAL_A,
+                    &copy_params(0, 2)
+                )
+                .0,
+            0
+        );
+        let info = world
+            .node
+            .classes
+            .channels
+            .channel_info(client, CH0)
+            .unwrap();
+        let (id, group) = (info.id, info.group_id);
+        world.engine.take();
+        if scheduled {
+            assert_eq!(
+                world
+                    .control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0])
+                    .0,
+                0
+            );
+            let ops = world.engine.take();
+            assert!(ops.iter().any(|op| op.starts_with("runlist-group ")));
+            assert!(ops.iter().any(|op| op.starts_with("runlist-channel ")));
+        }
+        assert_eq!(world.free(CH0), 0);
+        let ops = world.engine.take();
+        let first = |name: &str| ops.iter().position(|op| op == name);
+        let preempt = first(&format!("preempt group={group:x} wait=1 timeout=None"))
+            .expect("implicit TSG preempt");
+        assert!(first(&format!("disable ch={id:x}")).unwrap() < preempt);
+        assert!(preempt < first(&format!("unbind ch={id:x}")).unwrap());
+        if scheduled {
+            assert!(preempt < first("runlist-submit rl=5").unwrap());
+        } else {
+            assert!(first("runlist-submit rl=5").is_none());
+        }
+    }
+}
