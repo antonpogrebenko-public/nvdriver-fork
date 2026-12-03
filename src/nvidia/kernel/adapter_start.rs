@@ -2559,11 +2559,11 @@ fn try_gp107_runtime_clock(
     unsafe extern "C" {
         fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
     }
-    if !unsafe { nv_rs_gp107_pmu_runtime_clock_control() } {
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 && !unsafe { nv_rs_gp107_pmu_runtime_clock_control() } {
         return Ok(false);
     }
     let pci = lease.pci_token();
-    let (firmware, board) = match gp107_firmware::prepare_runtime_clock(lease, shadow) {
+    let (firmware, board) = match gp107_firmware::prepare_runtime_clock(lease, shadow, profile.id) {
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
@@ -2645,7 +2645,7 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+    if matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
         && try_gp107_runtime_clock(lease, profile, &graphics, shadow, fb_bytes)?
     {
         return Ok(true);
