@@ -1495,6 +1495,33 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        let packet = self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        self.raised = false;
+        let fll = self.fll.bytes();
+        let vid = &self.vid;
+        let baseline = self.baseline;
+        let mut ctx = (io, transport, packet);
+        gp107_clock_transition::restore_clock_and_voltage(
+            &mut ctx, &mut self.clock_changed, &mut self.voltage_changed,
+            |(io, transport, packet)| {
+                BoardGroups::request_fll(io, transport, baseline, false, packet)?;
+                BoardGroups::verify_fll(io, fll, baseline.clocks, true)?;
+                io.note(0x4c47_01ae, 1);
+                Ok(())
+            },
+            |(io, transport, packet)| {
+                let target = baseline.rail.target_uv;
+                let duty = vid.expected_duty(target)?;
+                BoardGroups::set_logic_voltage(io, transport, baseline.rail, packet)?;
+                BoardGroups::verify_voltage(io, transport, vid, duty, target)?;
+                io.note(0x4c47_01a8, duty);
+                Ok(())
+            },
+        )
+    }
+
+    #[inline(never)]
     fn restore(
         &mut self,
         io: &mut PmuIo<'_, '_>,
@@ -1503,6 +1530,7 @@ impl ClockHardware {
         if !self.voltage_changed && !self.clock_changed {
             return Ok(());
         }
+        if self.gp102 { return self.restore_gp102(io, transport); }
         self.raised = false;
         if transport.has_failed() {
             io.note(0x4c47_01be, INVALID_STATE.0);
