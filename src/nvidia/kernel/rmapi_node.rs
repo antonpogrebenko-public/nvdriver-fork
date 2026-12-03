@@ -2500,6 +2500,23 @@ pub(crate) unsafe fn activate_runtime(
     Ok(())
 }
 
+/// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
+            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
+            return;
+        }
+        let pci = (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(ptr::null_mut(), |e| e.pci);
+        if !pci.is_null() {
+            update_live_telemetry(pci, 0, None, None, None);
+        }
+    }
+}
+
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2549,16 +2566,8 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let v = rd(reg);
-            if (v >> 20) == 0xbad || v == u32::MAX {
-                return None;
-            }
-            let ndiv = (v >> 4) & 0x1ff;
-            if (40..=300).contains(&ndiv) {
-                Some(ndiv * 7_500)
-            } else {
-                None
-            }
+            let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
+            nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
         };
         if let Some(khz) = read_nafll_khz(0x13_2a58) {
             f.live_gpc_khz = khz;

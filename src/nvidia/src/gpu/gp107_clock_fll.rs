@@ -37,6 +37,26 @@ impl FllScale {
     }
 }
 
+/// Decode a raw NAFLL request/status word (`+0x58`) into 1x clock kHz.
+/// GP10x (`boot0_arch == 0x130 && boot0_impl != 0`) uses 405 MHz / 16 (2x)
+/// -> 405 MHz / 32 per ndiv step (live GP102/GP107 VBIOS FLL tables;
+/// `nvgpu@1ae0167 bios.h:96-114`); GP100/GV100 retain 7.5 MHz per step.
+pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
+    if (raw_reg >> 20) == 0xbad || raw_reg == u32::MAX {
+        return None;
+    }
+    let ndiv = (raw_reg >> 4) & 0x1ff;
+    if !(40..=300).contains(&ndiv) {
+        return None;
+    }
+    let boot_id = super::chip_arch::BootId::decode(boot0, 0);
+    if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0x0 {
+        Some((ndiv * 405_000) / 32)
+    } else {
+        Some(ndiv * 7_500)
+    }
+}
+
 pub fn frequency_scale(
     group: &[u8],
     domain: u32,
@@ -243,5 +263,25 @@ mod tests {
             let scale = frequency_scale(&actual, mask, Some(id)).unwrap();
             assert_eq!(scale.coefficient_mhz(coefficient), mhz);
         }
+    }
+
+    #[test]
+    fn decode_nafll_khz_scales_gp10x_and_preserves_gp100_gv100() {
+        let gp102_boot0 = 0x1320_00a1;
+        let gp107_boot0 = 0x1370_00a1;
+        let gp100_boot0 = 0x1300_00a1;
+        let gv100_boot0 = 0x1400_00a1;
+
+        assert_eq!(decode_nafll_khz(gp102_boot0, 48 << 4), Some(607_500));
+        assert_eq!(decode_nafll_khz(gp102_boot0, 118 << 4), Some(1_493_437));
+        assert_eq!(decode_nafll_khz(gp102_boot0, 125 << 4), Some(1_582_031));
+        assert_eq!(decode_nafll_khz(gp107_boot0, 96 << 4), Some(1_215_000));
+        assert_eq!(decode_nafll_khz(gp100_boot0, 100 << 4), Some(750_000));
+        assert_eq!(decode_nafll_khz(gv100_boot0, 100 << 4), Some(750_000));
+
+        assert_eq!(decode_nafll_khz(gp102_boot0, 39 << 4), None);
+        assert_eq!(decode_nafll_khz(gp102_boot0, 301 << 4), None);
+        assert_eq!(decode_nafll_khz(gp102_boot0, 0xbadf_1100), None);
+        assert_eq!(decode_nafll_khz(gp102_boot0, u32::MAX), None);
     }
 }

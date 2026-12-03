@@ -428,6 +428,10 @@ pub extern "C" fn nv_rs_ga10x_hwmon_poll(
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
+        if !ga10x::is_ga10x(gpu_id) {
+            rmapi_node::poll_legacy_hwmon_locked(gpu_id);
+            return -19;
+        }
         ga10x::hwmon_poll(gpu_id, out)
     }
     #[cfg(nv_rs_edu_guest)]
