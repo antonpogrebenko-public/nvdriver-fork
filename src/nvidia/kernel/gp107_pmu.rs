@@ -254,6 +254,10 @@ struct ClockHardware {
     mclk_p0_active: bool,
     mclk_restore_failed: bool,
     mclk_active_subp0: u8,
+    /// Set immediately before the first FBPA/FBIO/SEQ write of an MCLK operation.
+    mclk_touched: bool,
+    mclk_scope_checked: bool,
+    mclk_supported: bool,
 }
 
 struct ClockGroup {
@@ -1434,6 +1438,9 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_active_subp0).write(0);
+            core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -1467,11 +1474,11 @@ impl ClockHardware {
             return Err(gp107_boost::RESET_REQUIRED);
         }
         self.restore(io, transport)?;
-        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] = self
-            .packet
-            .bytes_mut()
-            .try_into()
-            .map_err(|_| INVALID_STATE)?;
+        // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
+        // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
+        let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3 && self.mclk_in_scope(io)?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
         let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp102)?;
         if self.vid.expected_duty(actual_uv)? != duty
@@ -1515,7 +1522,9 @@ impl ClockHardware {
                 .map_err(|_| gp107_boost::RESET_REQUIRED)?;
             return Err(error);
         }
-        if self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3 {
+        if mclk_p0 {
+            // An untouched failure leaves `mclk_restore_failed` clear, so this restore
+            // lowers the core clocks and the rail again; a touched one refuses to.
             if let Err(error) = self.raise_mclk_p0(io, transport) {
                 let _ = self.restore(io, transport);
                 return Err(error);
@@ -1856,6 +1865,22 @@ impl ClockHardware {
         Ok(())
     }
 
+    /// Scope of the MCLK switch, cached after the first conclusive answer. `Ok(false)` is a
+    /// board outside the observed scope; nothing has been written and nothing is latched.
+    #[inline(never)]
+    fn mclk_in_scope(&mut self, io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
+        if !self.mclk_scope_checked {
+            let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_strap0(io))?;
+            match scope {
+                Some(active_subp0) => self.mclk_active_subp0 = active_subp0,
+                None => io.note(0x4c47_01df, NvStatus::NOT_SUPPORTED.0 | 0x2000_0000),
+            }
+            self.mclk_supported = scope.is_some();
+            self.mclk_scope_checked = true;
+        }
+        Ok(self.mclk_supported)
+    }
+
     #[inline(never)]
     fn init_mclk_once(
         &mut self,
@@ -1868,8 +1893,11 @@ impl ClockHardware {
         if self.mclk_init_done {
             return Ok(());
         }
-        let active_subp0 = Self::verify_gp102_strap0(io)?;
-        self.mclk_active_subp0 = active_subp0;
+        if !self.mclk_in_scope(io)? {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let active_subp0 = self.mclk_active_subp0;
+        self.mclk_touched = true;
         // Phase A: cold-boot THERM/FBPA CG/LTC init (L445543, L445584, L445593, L445626-445627)
         // and FBIO delay/shadow bank preload (L445633-445842).
         // Evidence class: original-driver mmiotrace observation
@@ -1906,9 +1934,11 @@ impl ClockHardware {
         if self.mclk_p0_active {
             return Ok(());
         }
+        self.mclk_touched = false;
         let res: Result<(), NvStatus> = (|| {
             self.init_mclk_once(io, transport)?;
             let active_subp0 = self.mclk_active_subp0;
+            self.mclk_touched = true;
             // Phase C: P8 (405 MHz) -> P0 (5508 MHz) (0x132000=0x98010000 at L874408, 0x137300 at L874465).
             // Evidence class: original-driver mmiotrace observation
             // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:873062-875620).
@@ -1953,10 +1983,11 @@ impl ClockHardware {
             Ok(())
         })();
         if let Err(err) = res {
-            self.mclk_restore_failed = true;
             io.note(0x4c47_01df, err.0);
         }
-        res
+        // Fail closed only when DRAM state may have changed: a refusal or read error before
+        // the first FBPA/FBIO/SEQ write leaves memory at P8 and the boost restorable.
+        gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
     }
 
     #[inline(never)]
@@ -2045,44 +2076,58 @@ impl ClockHardware {
         if self.mclk_restore_failed || transport.has_failed() {
             return Err(INVALID_STATE);
         }
+        self.mclk_touched = false;
         let res = match mode {
             0 => self.restore_mclk_p8(io, transport),
-            1 => {
-                // Gate 1 (Probe 1): read-only state dump + no-op/FB_STOP PMU SEQ probe.
-                let _ = Self::verify_gp102_strap0(io)?;
-                Self::log_mclk_snapshot(io, 0x0100)?;
-                let b08 = io.register(0x009a_0b08)?;
-                let b18 = io.register(0x009a_0b18)?;
-                let r050 = io.register(0x0090_0050)?;
-                let r9a00 = io.register(0x009a_0000)?;
-                let r9a280 = io.register(0x009a_0280)?;
-                io.note(0x4c47_01d9, b08);
-                io.note(0x4c47_01da, b18);
-                io.note(0x4c47_01db, r050);
-                io.note(0x4c47_01dd, r9a00);
-                io.note(0x4c47_01de, r9a280);
-                let n_exit = self.write_seq_words(gp10x_mclk_p0::build_probe_exit)?;
-                self.run_seq_words(io, transport, n_exit, 16)?;
-                let n_fb = self.write_seq_words(gp10x_mclk_p0::build_probe_fb_stop)?;
-                self.run_seq_words(io, transport, n_fb, 17)?;
-                Self::log_mclk_snapshot(io, 0x0101)
-            }
-            2 => {
-                // Gate 2 (Probe 2): FBIO shadow bank init + pattern RAM + SEQ1_init at 405 MHz.
-                self.init_mclk_once(io, transport)?;
-                Self::log_mclk_snapshot(io, 0x0201)
-            }
-            3 => {
-                // Mode 3 activates P0 automatically during CUDA boost (ClockHardware::raise).
-                let _ = Self::verify_gp102_strap0(io)?;
-                Self::log_mclk_snapshot(io, 0x0300)
-            }
+            1 => self.probe_mclk_seq(io, transport),
+            // Gate 2 (Probe 2): FBIO shadow bank init + pattern RAM + SEQ1_init at 405 MHz.
+            2 => self.init_mclk_once(io, transport)
+                .and_then(|()| Self::log_mclk_snapshot(io, 0x0201)),
+            // Mode 3 activates P0 automatically during CUDA boost (ClockHardware::raise).
+            3 => self.mclk_in_scope(io).and_then(|supported| {
+                if supported {
+                    Self::log_mclk_snapshot(io, 0x0300)
+                } else {
+                    Err(NvStatus::NOT_SUPPORTED)
+                }
+            }),
             _ => Err(NvStatus::INVALID_ARGUMENT),
         };
         if let Err(err) = res {
             io.note(0x4c47_01df, err.0 | (mode << 24));
         }
-        res
+        // Modes 1 and 2 write FBPA/FBIO state and run SEQ scripts: once they have, a failure
+        // leaves DRAM in an unknown state and must refuse every later transition too.
+        gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
+    }
+
+    /// Gate 1 (Probe 1): state dump + no-op/FB_STOP PMU SEQ probe.
+    #[inline(never)]
+    fn probe_mclk_seq(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if !self.mclk_in_scope(io)? {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Self::log_mclk_snapshot(io, 0x0100)?;
+        let b08 = io.register(0x009a_0b08)?;
+        let b18 = io.register(0x009a_0b18)?;
+        let r050 = io.register(0x0090_0050)?;
+        let r9a00 = io.register(0x009a_0000)?;
+        let r9a280 = io.register(0x009a_0280)?;
+        io.note(0x4c47_01d9, b08);
+        io.note(0x4c47_01da, b18);
+        io.note(0x4c47_01db, r050);
+        io.note(0x4c47_01dd, r9a00);
+        io.note(0x4c47_01de, r9a280);
+        let n_exit = self.write_seq_words(gp10x_mclk_p0::build_probe_exit)?;
+        self.mclk_touched = true;
+        self.run_seq_words(io, transport, n_exit, 16)?;
+        let n_fb = self.write_seq_words(gp10x_mclk_p0::build_probe_fb_stop)?;
+        self.run_seq_words(io, transport, n_fb, 17)?;
+        Self::log_mclk_snapshot(io, 0x0101)
     }
 }
 

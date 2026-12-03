@@ -947,6 +947,35 @@ pub fn build_seq4_p5_to_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
     b.finish()
 }
 
+/// Latches the fail-closed MCLK state only for a failure that follows a hardware write.
+///
+/// `touched` is set immediately before the first FBPA/FBIO/SEQ write of an MCLK operation.
+/// A failure before that point (scope refusal, register read error, script that does not
+/// fit) leaves DRAM exactly as it was, so the core clocks and the logic rail can still be
+/// restored; a failure after it leaves DRAM frequency unknown and must refuse them.
+pub fn settle_mclk_operation<T>(
+    touched: bool,
+    mclk_restore_failed: &mut bool,
+    result: Result<T, NvStatus>,
+) -> Result<T, NvStatus> {
+    if touched && result.is_err() {
+        *mclk_restore_failed = true;
+    }
+    result
+}
+
+/// Turns the scope check into "switch MCLK with this `active_subp0`" or "leave MCLK alone".
+///
+/// `NOT_SUPPORTED` is the scope guard refusing the board: it is not a failure of the boost.
+/// Any other error is a register access failure and is returned as such.
+pub fn mclk_scope_decision(scope: Result<u8, NvStatus>) -> Result<Option<u8>, NvStatus> {
+    match scope {
+        Ok(active_subp0) => Ok(Some(active_subp0)),
+        Err(status) if status == NvStatus::NOT_SUPPORTED => Ok(None),
+        Err(status) => Err(status),
+    }
+}
+
 pub struct RestoreFlags<'a> {
     pub mclk_restore_failed: &'a mut bool,
     pub mclk_p0_active: bool,
@@ -1271,6 +1300,71 @@ mod tests {
             u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
             1380
         );
+    }
+
+    #[test]
+    fn scope_refusal_skips_mclk_and_other_errors_propagate() {
+        assert_eq!(mclk_scope_decision(Ok(0x3e)), Ok(Some(0x3e)));
+        assert_eq!(mclk_scope_decision(Err(NvStatus::NOT_SUPPORTED)), Ok(None));
+        assert_eq!(
+            mclk_scope_decision(Err(NvStatus(0x40))),
+            Err(NvStatus(0x40))
+        );
+    }
+
+    #[test]
+    fn untouched_failure_does_not_latch_and_touched_failure_does() {
+        let mut failed = false;
+        assert_eq!(
+            settle_mclk_operation::<()>(false, &mut failed, Err(NvStatus::NOT_SUPPORTED)),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(!failed);
+        assert_eq!(settle_mclk_operation(true, &mut failed, Ok(7)), Ok(7));
+        assert!(!failed);
+        assert_eq!(
+            settle_mclk_operation::<()>(true, &mut failed, Err(NvStatus(0x65))),
+            Err(NvStatus(0x65))
+        );
+        assert!(failed);
+        // The latch is sticky: a later success or untouched failure does not clear it.
+        assert_eq!(settle_mclk_operation(false, &mut failed, Ok(())), Ok(()));
+        assert!(failed);
+    }
+
+    /// The boost path: scope refusal before the rail moves, then a restore that must run.
+    #[test]
+    fn refused_board_keeps_core_and_voltage_restorable() {
+        let mut failed = false;
+        let scope = mclk_scope_decision(Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(scope, Ok(None));
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let mut raised = true;
+        let mut calls = 0u32;
+        let res = restore_mclk_clock_and_voltage(
+            &mut calls,
+            false,
+            RestoreFlags {
+                mclk_restore_failed: &mut failed,
+                mclk_p0_active: false,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |_| Err(NvStatus(0x65)),
+            |calls| {
+                *calls += 1;
+                Ok(())
+            },
+            |calls| {
+                *calls += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(calls, 2);
+        assert!(!failed && !clock_changed && !voltage_changed && !raised);
     }
 
     #[test]

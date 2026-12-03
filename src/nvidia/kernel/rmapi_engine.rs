@@ -9038,7 +9038,7 @@ impl LiveEngine {
 
     #[inline(never)]
     fn log_gr_interrupt_state(&mut self, pending: u32) {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(LegacyChipId::Gp102)) || pending & !0x10 == 0 {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) || pending & !0x10 == 0 {
             return;
         }
         let now = self.read_ptimer_ns();
@@ -9086,7 +9086,7 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return;
         }
-        if matches!(self.arch_mode, EngineArchMode::Pascal(LegacyChipId::Gp102)) {
+        if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) {
             self.log_gr_interrupt_state(self.rd32(0x40_0100));
         }
         let fifo = self.rd32(0x2100);
