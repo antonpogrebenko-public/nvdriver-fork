@@ -1765,18 +1765,25 @@ impl ClockHardware {
         io.note(0x4c47_01ea, st_pack);
     }
 
+    /// Scope guard of the MCLK switch: reads only. The decision itself is
+    /// `gp10x_mclk_p0::gp102_strap0_scope`, which host tests cover.
     #[inline(never)]
     fn verify_gp102_strap0(io: &mut PmuIo<'_, '_>) -> Result<u8, NvStatus> {
-        let boot0 = io.register(0x0000_0000)?;
-        let chip = (boot0 >> 20) & 0x1ff;
-        let strap = (io.register(0x0010_1000)? & 0x3c) >> 2;
-        let fbps = io.register(0x0002_2438)?;
-        if chip != 0x132 || strap != 0 || fbps != gp10x_mclk_p0::FBP_COUNT as u32 {
+        let probe = gp10x_mclk_p0::ScopeProbe {
+            boot0: io.register(0x0000_0000)?,
+            pci_id: io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?,
+            strap: io.register(0x0010_1000)?,
+            fbp_count: io.register(0x0002_2438)?,
+            fuse_subp0: io.register(0x0002_1c00)?,
+        };
+        let Some(active_subp0) = gp10x_mclk_p0::gp102_strap0_scope(&probe) else {
+            // The refused identity, so a log shows which term of the guard said no.
+            io.note(0x4c47_01eb, probe.pci_id);
+            io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
+            io.note(0x4c47_01ed, probe.fuse_subp0);
             return Err(NvStatus::NOT_SUPPORTED);
-        }
-        let fuse_subp0 = io.register(0x0002_1c00)?;
-        let active_subp0 = (!(fuse_subp0 as u8)) & 0x3f;
-        io.note(0x4c47_01d3, u32::from(active_subp0) | ((fuse_subp0 & 0xff) << 8));
+        };
+        io.note(0x4c47_01d3, u32::from(active_subp0) | ((probe.fuse_subp0 & 0xff) << 8));
         Ok(active_subp0)
     }
 
@@ -1871,9 +1878,8 @@ impl ClockHardware {
     fn mclk_in_scope(&mut self, io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
         if !self.mclk_scope_checked {
             let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_strap0(io))?;
-            match scope {
-                Some(active_subp0) => self.mclk_active_subp0 = active_subp0,
-                None => io.note(0x4c47_01df, NvStatus::NOT_SUPPORTED.0 | 0x2000_0000),
+            if let Some(active_subp0) = scope {
+                self.mclk_active_subp0 = active_subp0;
             }
             self.mclk_supported = scope.is_some();
             self.mclk_scope_checked = true;

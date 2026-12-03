@@ -24,6 +24,8 @@ pub const SEQ_MAX_WORDS: usize = SEQ_MAX_BYTES / 4;
 
 pub const PMU_UNIT_SEQ: u8 = 0x02;
 pub const FBP_COUNT: usize = 6;
+/// One bit per FBP.
+pub const FBP_MASK: u8 = (1 << FBP_COUNT) - 1;
 pub const FBP_STRIDE: u32 = 0x4000;
 pub const FBPA_050_BASE: u32 = 0x0090_0050;
 pub const PATTERN_ENTRIES: usize = 96;
@@ -947,6 +949,63 @@ pub fn build_seq4_p5_to_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
     b.finish()
 }
 
+/// BAR0 mirror of the PCI configuration space (word 0 = device ID << 16 | vendor ID).
+///
+/// Evidence class: open sources (Linux `v6.8` Nouveau `nvkm/subdev/pci/nv40.c`
+/// `nv40_pci_rd32()` = `nvkm_rd32(device, 0x088000 + addr)`, used by
+/// `nvkm/subdev/pci/gp100.c` `gp100_pci_func`).
+pub const PCI_CONFIG_MIRROR: u32 = 0x0008_8000;
+
+/// PCI ID word of the GTX 1080 Ti (`10de:1b06`), the only device the scripts were observed on.
+pub const PCI_ID_GTX_1080_TI: u32 = 0x1b06_10de;
+
+/// Raw register values the scope guard decides on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeProbe {
+    /// `0x000000` `NV_PMC_BOOT_0`.
+    pub boot0: u32,
+    /// `PCI_CONFIG_MIRROR` word 0.
+    pub pci_id: u32,
+    /// `0x101000`; the RAM configuration strap is bits 5:2 (Nouveau `nvkm_fb_bios_memtype()`).
+    pub strap: u32,
+    /// `0x022438` FBP count.
+    pub fbp_count: u32,
+    /// `0x021c00`; a set bit in 5:0 is an FBP whose subpartition 0 is fused off.
+    pub fuse_subp0: u32,
+}
+
+/// Scope guard of the MCLK switch: `Some(active_subp0)` only for a GTX 1080 Ti
+/// (`10de:1b06`, GP102, six FBPs) with RAM strap 0 and a usable subpartition fuse word.
+///
+/// The device ID is what excludes the other GP102 boards, among them the GDDR5 ones
+/// (Tesla P40 `10de:1b38`): the open sources give no memory-type register to test.
+/// Nouveau derives the type from the VBIOS `M0203` table indexed by the same strap
+/// (`nvkm_fb_bios_memtype()`), so no positive GDDR5X register check is made here.
+///
+/// The fuse word is refused when it reads as a failed BAR0 access (`0xbadf....`, all
+/// ones) or when it leaves no FBP with an active subpartition 0. Its bits above 5 are
+/// not interpreted.
+pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
+    let chip = (probe.boot0 >> 20) & 0x1ff;
+    let strap = (probe.strap & 0x3c) >> 2;
+    if chip != 0x132
+        || probe.pci_id != PCI_ID_GTX_1080_TI
+        || strap != 0
+        || probe.fbp_count != FBP_COUNT as u32
+    {
+        return None;
+    }
+    let fuse = probe.fuse_subp0;
+    if fuse == u32::MAX || (fuse >> 20) == 0xbad {
+        return None;
+    }
+    let active_subp0 = !(fuse as u8) & FBP_MASK;
+    if active_subp0 == 0 {
+        return None;
+    }
+    Some(active_subp0)
+}
+
 /// Latches the fail-closed MCLK state only for a failure that follows a hardware write.
 ///
 /// `touched` is set immediately before the first FBPA/FBIO/SEQ write of an MCLK operation.
@@ -1300,6 +1359,93 @@ mod tests {
             u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
             1380
         );
+    }
+
+    /// Synthetic in-scope probe (GP102, `10de:1b06`, strap 0, FBP0 subpartition 0 fused off).
+    const IN_SCOPE: ScopeProbe = ScopeProbe {
+        boot0: 0x1320_00a1,
+        pci_id: PCI_ID_GTX_1080_TI,
+        strap: 0x0000_0000,
+        fbp_count: 6,
+        fuse_subp0: 0x0000_0001,
+    };
+
+    #[test]
+    fn scope_guard_accepts_only_gtx_1080_ti_strap0() {
+        assert_eq!(gp102_strap0_scope(&IN_SCOPE), Some(0x3e));
+        // Bits of 0x101000 outside the RAM strap do not matter.
+        let other_straps = ScopeProbe {
+            strap: 0xffff_ffc3,
+            ..IN_SCOPE
+        };
+        assert_eq!(gp102_strap0_scope(&other_straps), Some(0x3e));
+        for refused in [
+            // Tesla P40 (GP102, GDDR5), TITAN X, TITAN Xp, Quadro P6000: same chip, other device.
+            ScopeProbe {
+                pci_id: 0x1b38_10de,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                pci_id: 0x1b00_10de,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                pci_id: 0x1b02_10de,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                pci_id: 0x1b30_10de,
+                ..IN_SCOPE
+            },
+            // A failed read of the configuration mirror.
+            ScopeProbe {
+                pci_id: 0xbadf_1100,
+                ..IN_SCOPE
+            },
+            // GP104 and GP107 chips.
+            ScopeProbe {
+                boot0: 0x1340_00a1,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                boot0: 0x1370_00a1,
+                ..IN_SCOPE
+            },
+            // Another RAM strap.
+            ScopeProbe {
+                strap: 0x0000_0004,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                fbp_count: 4,
+                ..IN_SCOPE
+            },
+        ] {
+            assert_eq!(gp102_strap0_scope(&refused), None, "{refused:x?}");
+        }
+    }
+
+    #[test]
+    fn scope_guard_refuses_unusable_subpartition_fuse_word() {
+        for fuse in [0xffff_ffff, 0xbadf_5040, 0x0000_003f, 0x0000_00ff] {
+            let probe = ScopeProbe {
+                fuse_subp0: fuse,
+                ..IN_SCOPE
+            };
+            assert_eq!(gp102_strap0_scope(&probe), None, "{fuse:#x}");
+        }
+        // Every subpartition present, and bits above the six FBPs, are accepted as read.
+        for (fuse, active) in [
+            (0x0000_0000, 0x3f),
+            (0x0000_0020, 0x1f),
+            (0x0000_0041, 0x3e),
+        ] {
+            let probe = ScopeProbe {
+                fuse_subp0: fuse,
+                ..IN_SCOPE
+            };
+            assert_eq!(gp102_strap0_scope(&probe), Some(active), "{fuse:#x}");
+        }
     }
 
     #[test]
