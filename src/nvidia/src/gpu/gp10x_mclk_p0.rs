@@ -185,15 +185,19 @@ pub const fn pattern_word_for_byte(pat_b: u8) -> u32 {
     }
 }
 
-/// Builds the 10 BAR0 register writes for GDDR5X training pattern RAM entry `index`.
+/// Builds the 10 BAR0 register writes for GDDR5X training pattern RAM entry `index`,
+/// or `None` for an index outside the `PATTERN_ENTRIES` entries.
 ///
 /// Evidence class: original-driver mmiotrace observation
 /// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:865636-866595`).
-pub const fn pattern_ram_writes(index: usize) -> [(u32, u32); 10] {
+pub const fn pattern_ram_writes(index: usize) -> Option<[(u32, u32); 10]> {
+    if index >= PATTERN_ENTRIES {
+        return None;
+    }
     let idx_val = (index as u32) << 8;
     let pat_b = TRAINING_PATTERN_BYTES[index] as u32;
     let pat_w = pattern_word_for_byte(TRAINING_PATTERN_BYTES[index]);
-    [
+    Some([
         (0x009a_0968, idx_val),
         (0x009a_0920, pat_b),
         (0x009a_0918, pat_w),
@@ -204,7 +208,20 @@ pub const fn pattern_ram_writes(index: usize) -> [(u32, u32); 10] {
         (0x009a_091c, pat_w),
         (0x009a_0924, pat_b | 0x100),
         (0x009a_091c, pat_w),
-    ]
+    ])
+}
+
+/// Bits of `0x900974 + fbp*0x4000` that must read 0 once GDDR5X training has passed:
+/// `0x0f` for an FBP with both subpartitions, `0x0c` when its subpartition 0 is fused off.
+///
+/// Evidence class: original-driver mmiotrace observation
+/// (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:875199`).
+pub const fn training_status_mask(active_subp0: u8, fbp: usize) -> u32 {
+    if fbp < FBP_COUNT && (active_subp0 >> fbp) & 1 != 0 {
+        0x0f
+    } else {
+        0x0c
+    }
 }
 
 /// Updates per-FBP `0x900050 + fbp*0x4000` speed bits (`0x4400` safe/P8, `0x5000` P5/P0).
@@ -376,11 +393,7 @@ impl<'a> SeqBuilder<'a> {
     fn poll_training_status(&mut self, active_subp0: u8, timeout_ns: u32) {
         for fbp in 0..FBP_COUNT {
             let status_reg = 0x0090_0974 + (fbp as u32) * FBP_STRIDE;
-            let mask = if (active_subp0 & (1 << fbp)) != 0 {
-                0x0f
-            } else {
-                0x0c
-            };
+            let mask = training_status_mask(active_subp0, fbp);
             if fbp == 0 {
                 self.poll_bitmask(status_reg, mask, 0, timeout_ns);
             } else {
@@ -1148,7 +1161,7 @@ mod tests {
 
     #[test]
     fn pattern_ram_writes_match_first_and_last_trace_entries() {
-        let w0 = pattern_ram_writes(0);
+        let w0 = pattern_ram_writes(0).unwrap();
         assert_eq!(
             w0,
             [
@@ -1164,7 +1177,9 @@ mod tests {
                 (0x009a_091c, 0xffff_ffff),
             ]
         );
-        let w95 = pattern_ram_writes(95);
+        let w95 = pattern_ram_writes(95).unwrap();
+        assert_eq!(pattern_ram_writes(PATTERN_ENTRIES), None);
+        assert_eq!(pattern_ram_writes(usize::MAX), None);
         assert_eq!(w95[0], (0x009a_0968, 0x0000_5f00));
         assert_eq!(w95[1], (0x009a_0920, 0x0000_0005));
         assert_eq!(w95[2], (0x009a_0918, 0x5555_5555));
@@ -1452,6 +1467,19 @@ mod tests {
             };
             assert_eq!(gp102_strap0_scope(&probe), Some(active), "{fuse:#x}");
         }
+    }
+
+    #[test]
+    fn training_status_mask_follows_active_subpartitions() {
+        for fbp in 0..FBP_COUNT {
+            let expected = if fbp == 0 { 0x0c } else { 0x0f };
+            assert_eq!(training_status_mask(0x3e, fbp), expected);
+            assert_eq!(training_status_mask(0x3f, fbp), 0x0f);
+            assert_eq!(training_status_mask(0x00, fbp), 0x0c);
+        }
+        // Out of range FBP indexes neither shift out of range nor claim a subpartition.
+        assert_eq!(training_status_mask(0xff, FBP_COUNT), 0x0c);
+        assert_eq!(training_status_mask(0xff, usize::MAX), 0x0c);
     }
 
     #[test]

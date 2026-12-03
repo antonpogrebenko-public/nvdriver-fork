@@ -104,6 +104,19 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
+/// `(note, register)` pairs of the error-only MCLK restore fault snapshot.
+static MCLK_RESTORE_FAULT_REGISTERS: [(u32, u32); 9] = [
+    (0x4c47_01e1, 0x0040_0700),
+    (0x4c47_01e2, 0x0040_0100),
+    (0x4c47_01e3, 0x0040_0110),
+    (0x4c47_01e4, 0x0000_2100),
+    (0x4c47_01e5, 0x0000_259c),
+    (0x4c47_01e6, 0x0010_0e60),
+    (0x4c47_01e7, 0x0010_a100),
+    (0x4c47_01e8, 0x0010_a04c),
+    (0x4c47_01e9, 0x0010_a008),
+];
+
 const GATING_REGISTERS: [u32; 4] = [
     pmu_ls_start::GATING_FIRST[0].0,
     pmu_ls_start::GATING_FIRST[1].0,
@@ -1763,17 +1776,7 @@ impl ClockHardware {
     #[inline(never)]
     fn log_mclk_restore_fault(io: &mut PmuIo<'_, '_>) {
         io.note(0x4c47_01e0, 0xdead);
-        for (note, reg) in [
-            (0x4c47_01e1, 0x0040_0700),
-            (0x4c47_01e2, 0x0040_0100),
-            (0x4c47_01e3, 0x0040_0110),
-            (0x4c47_01e4, 0x0000_2100),
-            (0x4c47_01e5, 0x0000_259c),
-            (0x4c47_01e6, 0x0010_0e60),
-            (0x4c47_01e7, 0x0010_a100),
-            (0x4c47_01e8, 0x0010_a04c),
-            (0x4c47_01e9, 0x0010_a008),
-        ] {
+        for &(note, reg) in &MCLK_RESTORE_FAULT_REGISTERS {
             if let Ok(v) = io.register(reg) {
                 io.note(note, v);
             }
@@ -1816,7 +1819,12 @@ impl ClockHardware {
     ) -> Result<usize, NvStatus> {
         let bytes = seq_buf.bytes_mut();
         let words_cap = bytes.len() / 4;
-        // Safety: ImageBuffer is a page-aligned kernel allocation (4-byte aligned).
+        if !bytes.as_ptr().cast::<u32>().is_aligned() {
+            return Err(INVALID_STATE);
+        }
+        // Safety: the pointer is aligned for u32 (checked above; ImageBuffer is a page-aligned
+        // kernel allocation), `words_cap * 4` bytes lie inside the exclusively borrowed buffer,
+        // and every bit pattern is a valid u32.
         let words = unsafe {
             core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<u32>(), words_cap)
         };
@@ -1938,7 +1946,7 @@ impl ClockHardware {
         Self::write_fbpa_050_all(io, false)?;
         Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
         for idx in 0..gp10x_mclk_p0::PATTERN_ENTRIES {
-            let writes = gp10x_mclk_p0::pattern_ram_writes(idx);
+            let writes = gp10x_mclk_p0::pattern_ram_writes(idx).ok_or(INVALID_STATE)?;
             Self::write_pairs(io, &writes)?;
         }
         io.write_register(0x0013_7300, 0x2000_0103)?;
@@ -1995,19 +2003,22 @@ impl ClockHardware {
             })?;
             self.run_seq_words(io, transport, n2, 2)?;
             self.mclk_p0_active = true;
-            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P0)?;
-            Self::write_fbpa_050_all(io, true)?;
-            Self::log_mclk_snapshot(io, 0x0302);
-            // Verify per-FBP GDDR5X training status (0x900974 + fbp*0x4000 == 0 on active subpartitions;
-            // Evidence class: original-driver mmiotrace observation L875199).
+            // Verify per-FBP GDDR5X training status straight after SEQ2, before any further
+            // write (0x900974 + fbp*0x4000 == 0 on active subpartitions; Evidence class:
+            // original-driver mmiotrace observation L875199, ahead of the host post-writes
+            // at L875609-875610).
             for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
-                let mask = if (active_subp0 & (1 << fbp)) != 0 { 0x0f } else { 0x0c };
+                let mask = gp10x_mclk_p0::training_status_mask(active_subp0, fbp);
                 let st = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
                 if st & mask != 0 {
                     io.note(0x4c47_01df, 0x4000_0000 | ((fbp as u32) << 8) | (st & 0xff));
+                    Self::log_mclk_snapshot(io, 0x0302);
                     return Err(INVALID_STATE);
                 }
             }
+            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P0)?;
+            Self::write_fbpa_050_all(io, true)?;
+            Self::log_mclk_snapshot(io, 0x0302);
             Ok(())
         })();
         if let Err(err) = res {

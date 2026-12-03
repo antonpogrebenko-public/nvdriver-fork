@@ -867,6 +867,16 @@ impl GoldenShadow {
     }
 }
 
+/// Registers sampled by `LiveEngine::log_gr_interrupt_state` before any acknowledgement.
+static GR_DIAG_REGISTERS: [u32; 34] = [
+    0x400100, 0x400108, 0x400110, 0x400118, 0x400700, 0x400704, 0x400708,
+    0x409b00, 0x409c18, 0x409400,
+    0x409800, 0x409804, 0x409808, 0x40980c, 0x409810, 0x409814, 0x409818, 0x40981c,
+    0x2100, 0x254c, 0x259c, 0x25a0, 0x2640, 0x100e60,
+    0x10a100, 0x10a008, 0x10a010, 0x10a01c,
+    0x10a4a0, 0x10a4a4, 0x10a4b0, 0x10a4b4, 0x10a4c8, 0x10a4cc,
+];
+
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
@@ -9064,14 +9074,7 @@ impl LiveEngine {
         self.gr_diag_seen |= pending;
         unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0200, pending) };
         // Read before either FIFO or GR acknowledgement; raw offsets identify each sample.
-        for reg in [
-            0x400100, 0x400108, 0x400110, 0x400118, 0x400700, 0x400704, 0x400708,
-            0x409b00, 0x409c18, 0x409400,
-            0x409800, 0x409804, 0x409808, 0x40980c, 0x409810, 0x409814, 0x409818, 0x40981c,
-            0x2100, 0x254c, 0x259c, 0x25a0, 0x2640, 0x100e60,
-            0x10a100, 0x10a008, 0x10a010, 0x10a01c,
-            0x10a4a0, 0x10a4a4, 0x10a4b0, 0x10a4b4, 0x10a4c8, 0x10a4cc,
-        ] {
+        for &reg in &GR_DIAG_REGISTERS {
             let value = self.rd32(u64::from(reg));
             unsafe { nv_rs_bringup_note(self.pci, reg, value) };
         }
