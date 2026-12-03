@@ -83,12 +83,12 @@ impl Drop for ImageBuffer {
 }
 
 /// Linux-firmware directory of the Pascal chip being brought up
-/// (GP104 = nvidia/gp104, GP106 = nvidia/gp106, GP107 = nvidia/gp107; same file names).
+/// (GP102 = nvidia/gp102, GP104 = nvidia/gp104, GP106 = nvidia/gp106, GP107 = nvidia/gp107; same file names).
 static CHIP_DIR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(7);
 
 pub(crate) fn set_chip_dir(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    let dir = match id { ChipId::Gp104 => 4, ChipId::Gp106 => 6, _ => 7 };
+    let dir = match id { ChipId::Gp102 => 2, ChipId::Gp104 => 4, ChipId::Gp106 => 6, _ => 7 };
     CHIP_DIR.store(dir, core::sync::atomic::Ordering::Relaxed);
 }
 
@@ -99,6 +99,7 @@ pub(crate) fn chip_dir() -> u32 {
 macro_rules! gp107_file {
     ($name:literal) => {
         match crate::gp107_firmware::chip_dir() {
+            2 => concat!("nvidia/gp102/", $name, ".bin\0").as_bytes(),
             4 => concat!("nvidia/gp104/", $name, ".bin\0").as_bytes(),
             6 => concat!("nvidia/gp106/", $name, ".bin\0").as_bytes(),
             _ => concat!("nvidia/gp107/", $name, ".bin\0").as_bytes(),
@@ -555,12 +556,12 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0xf4, 0),
     (0xf8, 0),
 ];
-const CONTEXT_LIMIT: usize = 0x180000; // original + clone of a GP104 main image (0xb8b00 measured on a GTX 1070)
+const CONTEXT_LIMIT: usize = 0x2c0000; // original + clone of a GP102 main image (0x146500 measured on a GTX 1080 Ti; GP104 0xb8b00)
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
 const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
 const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;
 const INSTANCE_BYTES: usize = 6 * PAGE as usize;
-const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + 2 * PAGE as usize; // 3 leaf page tables: the GP104/GP106 context area and golden buffer
+const GRAPHICS_INSTANCE_BYTES: usize = INSTANCE_BYTES + 4 * PAGE as usize; // 5 leaf page tables: the GP102 context area and golden buffer
 const MMU_BUFFER_BYTES: usize = 0x20000;
 const USERD_CHANNELS: u32 = 4096;
 const USERD_POOL_BYTES: usize = USERD_CHANNELS as usize * USERD_STRIDE as usize;
@@ -907,7 +908,7 @@ fn instance_image(
     let offset = virtual_base % REGION;
     let leaves = (offset + bytes as u64).div_ceil(REGION);
     if (instance | data | virtual_base) & (PAGE - 1) != 0
-        || virtual_base >= 0x20000000 || bytes == 0 || leaves > 3
+        || virtual_base >= 0x20000000 || bytes == 0 || leaves > 5
         || virtual_base / REGION + leaves > 256
         || image.len() != (5 + leaves as usize) * PAGE as usize
     {

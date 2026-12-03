@@ -1764,6 +1764,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner->pci = pci;
     /* These chips share signed-runtime retirement; PMU clocks remain GP107-only. */
     switch ((info->boot0 >> 20) & 0x1ff) {
+    case 0x132:
     case 0x134:
     case 0x136:
     case 0x137:

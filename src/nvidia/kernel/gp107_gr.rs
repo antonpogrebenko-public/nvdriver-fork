@@ -117,6 +117,9 @@ impl NonContextInit {
 
 // Per-chip graphics context parameters (Nouveau gf100_grctx_func / gf100_gr_func):
 // GP107 = ctxgp107.c + gp107.c; GP104 and GP106 = ctxgp104.c + gp104.c (Nouveau drives GP106 with gp104_gr).
+// GP102 = ctxgp102.c:98-125 + gp102.c:123-125 (Linux v6.8): the GP104 numbers, and the one chip here
+// with the r408840 hook (ctxgp102.c:32-37), which gf100_grctx_generate_main runs right after r419a3c
+// (ctxgf100.c:1423-1426).
 #[derive(Clone, Copy)]
 struct ChipGr {
     gpc_nr: u32,      // func->gpc_nr (max GPCs; layout stride of 0x405ba0 table)
@@ -127,13 +130,15 @@ struct ChipGr {
     beta: u32,        // grctx->attrib_nr
     gfxp: u32,        // grctx->gfxp_nr
     token_limit: u32, // grctx->bundle_token_limit
+    r408840: bool,    // grctx->r408840 present
 }
 
-const GP107_GR: ChipGr = ChipGr { gpc_nr: 2, tpc_nr: 3, ppc_nr: 1, alpha: 0x800, alpha_max: 0xc00, beta: 0x540, gfxp: 0xe94, token_limit: 0x300 };
-const GP104_GR: ChipGr = ChipGr { gpc_nr: 6, tpc_nr: 5, ppc_nr: 3, alpha: 0x800, alpha_max: 0xc00, beta: 0x320, gfxp: 0xba8, token_limit: 0x900 };
+const GP107_GR: ChipGr = ChipGr { gpc_nr: 2, tpc_nr: 3, ppc_nr: 1, alpha: 0x800, alpha_max: 0xc00, beta: 0x540, gfxp: 0xe94, token_limit: 0x300, r408840: false };
+const GP104_GR: ChipGr = ChipGr { gpc_nr: 6, tpc_nr: 5, ppc_nr: 3, alpha: 0x800, alpha_max: 0xc00, beta: 0x320, gfxp: 0xba8, token_limit: 0x900, r408840: false };
+const GP102_GR: ChipGr = ChipGr { r408840: true, ..GP104_GR };
 
 fn chip_gr() -> ChipGr {
-    match crate::gp107_firmware::chip_dir() { 4 | 6 => GP104_GR, _ => GP107_GR }
+    match crate::gp107_firmware::chip_dir() { 2 => GP102_GR, 4 | 6 => GP104_GR, _ => GP107_GR }
 }
 
 const MAX_PPCS: usize = MAX_PES_PER_GPC;
@@ -141,9 +146,10 @@ const ATTR_RECORD_BYTES: u32 = 32;
 pub(crate) const BUNDLE_BYTES: u32 = 0x3000;
 pub(crate) const PAGEPOOL_BYTES: u32 = 0x20000;
 /// Bundle + pagepool + attribute buffer, measured: GP107 0x162000; 10-TPC GP106 0x22ac00; 15-TPC GP104
-/// (GTX 1070) 0x32ea00. One size for all chips keeps the scratch layout fixed, and the whole mapping
-/// (context area + this) must stay within the 3 leaf page tables instance_image builds (6 MiB).
-pub(crate) const GOLDEN_BUFFER_BYTES: usize = 0x340000;
+/// (GTX 1070) 0x32ea00; 28-TPC GP102 (GTX 1080 Ti) 0x60a400. One size for all chips keeps the scratch
+/// layout fixed, and the whole mapping (context area + this) must stay within the 5 leaf page tables
+/// instance_image builds (10 MiB).
+pub(crate) const GOLDEN_BUFFER_BYTES: usize = 0x610000;
 const IDLE_TIMEOUT: u32 = 0x404154;
 
 struct GoldenInit {
@@ -231,6 +237,10 @@ impl GoldenInit {
         }
         let value = super::gp107_firmware::read_pri_status(guard, 0x419a3c)?;
         guard.write(0x419a3c, value & !0x14)?;
+        if chip_gr().r408840 {
+            let value = guard.read(0x408840)?;
+            guard.write(0x408840, value & !3)?;
+        }
         wait_graphics(guard, GR_STATUS, 1)?;
 
         let pipe_count = topology.num_tpc_per_gpc()[0];
