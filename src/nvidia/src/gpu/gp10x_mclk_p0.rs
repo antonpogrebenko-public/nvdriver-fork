@@ -1045,8 +1045,11 @@ pub struct RestoreFlags<'a> {
 
 /// Fail-closed restore ordering for GP102 MCLK, core FLL clocks, and logic-rail voltage.
 ///
-/// If a prior MCLK transition failed or the PMU transport is already poisoned, latches
-/// `mclk_restore_failed` and returns `INVALID_STATE` without touching hardware.
+/// If a prior MCLK transition failed, returns `INVALID_STATE` without touching hardware.
+/// If DRAM is at P0 and the PMU transport is already poisoned, the SEQ scripts cannot run:
+/// latches `mclk_restore_failed` and returns `INVALID_STATE` likewise. With DRAM at P8 a
+/// poisoned transport is not an MCLK matter and the core clock and voltage restore is
+/// attempted exactly as without this module.
 /// Otherwise restores MCLK first; if MCLK restore fails, latches `mclk_restore_failed`
 /// and refuses to lower core clocks or logic voltage while DRAM frequency is unknown.
 pub fn restore_mclk_clock_and_voltage<Ctx, RestoreMclk, RestoreClock, RestoreVoltage>(
@@ -1062,7 +1065,10 @@ where
     RestoreClock: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
     RestoreVoltage: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
 {
-    if *flags.mclk_restore_failed || transport_failed {
+    if *flags.mclk_restore_failed {
+        return Err(NvStatus(0x40));
+    }
+    if transport_failed && flags.mclk_p0_active {
         *flags.mclk_restore_failed = true;
         return Err(NvStatus(0x40));
     }
@@ -1618,6 +1624,59 @@ mod tests {
         assert_eq!(res, Err(NvStatus(0x40)));
         assert!(failed);
         assert!(!touched);
+    }
+
+    /// With DRAM at P8 a poisoned transport must not latch or pre-empt the restore attempts.
+    #[test]
+    fn poisoned_transport_with_mclk_at_p8_keeps_the_plain_restore() {
+        let mut failed = false;
+        let mut raised = true;
+        let mut calls = 0u32;
+
+        let mut clock_changed = false;
+        let mut voltage_changed = false;
+        let idle = restore_mclk_clock_and_voltage(
+            &mut calls,
+            true,
+            RestoreFlags {
+                mclk_restore_failed: &mut failed,
+                mclk_p0_active: false,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |_| Err(NvStatus(0x65)),
+            |_| Err(NvStatus(0x65)),
+            |_| Err(NvStatus(0x65)),
+        );
+        assert_eq!(idle, Ok(()));
+        assert!(!failed && raised);
+
+        clock_changed = true;
+        voltage_changed = true;
+        let res = restore_mclk_clock_and_voltage(
+            &mut calls,
+            true,
+            RestoreFlags {
+                mclk_restore_failed: &mut failed,
+                mclk_p0_active: false,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |_| Ok(()),
+            |calls| {
+                *calls += 1;
+                Err(NvStatus(0x40))
+            },
+            |calls| {
+                *calls += 1;
+                Err(NvStatus(0x40))
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert_eq!(calls, 2);
+        assert!(!failed && !raised && clock_changed && voltage_changed);
     }
 
     #[test]

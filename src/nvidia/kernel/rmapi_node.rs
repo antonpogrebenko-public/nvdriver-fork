@@ -2532,6 +2532,7 @@ pub(crate) unsafe fn update_live_telemetry(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_gp10x_mclk_p0() -> u32;
         }
         if pci.is_null() {
             return;
@@ -2601,7 +2602,8 @@ pub(crate) unsafe fn update_live_telemetry(
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
                     nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
                 }
-                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de => {
+                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de && nv_rs_gp10x_mclk_p0() != 0 => {
+                    // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
                     let mux_f0 = rd(0x13_73f0);
                     let ref_coeff = rd(0x13_2024);
                     let ref_sdm = rd(0x13_2034);

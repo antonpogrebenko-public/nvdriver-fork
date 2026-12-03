@@ -9036,9 +9036,18 @@ impl LiveEngine {
         )
     }
 
+    /// The pre-acknowledgement GR fault capture is a GP10x MCLK bring-up diagnostic:
+    /// Pascal engines only, and only while the `gp10x_mclk_p0` parameter is non-zero.
+    fn gr_diag_enabled(&self) -> bool {
+        unsafe extern "C" {
+            fn nv_rs_gp10x_mclk_p0() -> u32;
+        }
+        matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) && unsafe { nv_rs_gp10x_mclk_p0() } != 0
+    }
+
     #[inline(never)]
     fn log_gr_interrupt_state(&mut self, pending: u32) {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) || pending & !0x10 == 0 {
+        if pending & !0x10 == 0 || !self.gr_diag_enabled() {
             return;
         }
         let now = self.read_ptimer_ns();
@@ -9086,8 +9095,9 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return;
         }
-        if matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp102)) {
-            self.log_gr_interrupt_state(self.rd32(0x40_0100));
+        if self.gr_diag_enabled() {
+            let pending = self.rd32(0x40_0100);
+            self.log_gr_interrupt_state(pending);
         }
         let fifo = self.rd32(0x2100);
         if fifo == u32::MAX {

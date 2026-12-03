@@ -1195,29 +1195,38 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        let hardware = &mut clock.data().hardware;
-        if let Err(status) = hardware.restore_with_retries(&mut io, &mut self.transport) {
-            if !self.transport.has_failed() && !self.transport.has_unretired_reply() {
-                return Err(errno(status));
+        if !clock.data().hardware.gp102 {
+            let hardware = &mut clock.data().hardware;
+            if let Err(status) = hardware.restore_with_retries(&mut io, &mut self.transport) {
+                if !self.transport.has_failed() && !self.transport.has_unretired_reply() {
+                    return Err(errno(status));
+                }
+                // A lost reply may follow a completed transition. Confirm the
+                // FLL requests and regulator without issuing another PMU command.
+                BoardGroups::verify_fll(&mut io, hardware.fll.bytes(), hardware.baseline.clocks, false)
+                    .map_err(errno)?;
+                let uv = hardware.baseline.rail.target_uv;
+                let duty = hardware.vid.expected_duty(uv).map_err(errno)?;
+                if BoardGroups::read_vid(&mut io, &hardware.vid).map_err(errno)? != (duty, uv) {
+                    return Err(errno(INVALID_STATE));
+                }
+                self.reset_on_stop = true;
+                return Ok(());
             }
-            // A lost reply may follow a completed transition. Confirm the
-            // FLL requests and regulator without issuing another PMU command.
-            BoardGroups::verify_fll(&mut io, hardware.fll.bytes(), hardware.baseline.clocks, hardware.gp102)
-                .map_err(errno)?;
-            let uv = hardware.baseline.rail.target_uv;
-            let duty = hardware.vid.expected_duty(uv).map_err(errno)?;
-            if BoardGroups::read_vid(&mut io, &hardware.vid).map_err(errno)? != (duty, uv) {
-                return Err(errno(INVALID_STATE));
+            if BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).is_err() {
+                // The clock and regulator rollback succeeded. Disable VFE by
+                // resetting the Falcon if firmware rejects or loses the request.
+                self.reset_on_stop = true;
             }
-            self.reset_on_stop = true;
             return Ok(());
         }
-        if BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).is_err() {
-            // The clock and regulator rollback succeeded. Disable VFE by
-            // resetting the Falcon if firmware rejects or loses the request.
-            self.reset_on_stop = true;
+        let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
+        if clock.data().hardware.mclk_restore_failed {
+            // DRAM frequency is unknown: leave VFE running with the clocks and the rail.
+            return restored.and(Err(INVALID_STATE)).map_err(errno);
         }
-        Ok(())
+        let disabled = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false);
+        restored.and(disabled).map_err(errno)
     }
 
     pub(super) fn failed_at_default_clocks(&self, clock: &mut RuntimeClock) -> bool {
@@ -1255,7 +1264,9 @@ impl Session {
             hardware: &mut clock.hardware,
         };
         if let Some([client, handle, flags, duration, destroy]) = request {
-            if policy.hardware.gp102 && (destroy != 0 || flags == gp107_boost::CLEAR_CUDA) {
+            if policy.hardware.gp102 && (destroy != 0 || flags == gp107_boost::CLEAR_CUDA)
+                && unsafe { nv_rs_gp10x_mclk_p0() } != 0
+            {
                 policy.io.note(0x4c47_0201, destroy);
                 policy.io.note(0x4c47_0202, client);
                 policy.io.note(0x4c47_0203, handle);
@@ -1369,7 +1380,7 @@ impl Session {
 impl RuntimeClock {
     pub(super) fn destroy(&mut self, client: u32, handle: u32, pci: *mut c_void) -> Result<(), NvStatus> {
         let clock = self.data();
-        if clock.hardware.gp102 {
+        if clock.hardware.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } != 0 {
             unsafe {
                 nv_rs_bringup_note(pci, 0x4c47_0201, 1);
                 nv_rs_bringup_note(pci, 0x4c47_0202, client);
@@ -1461,12 +1472,10 @@ impl Drop for RuntimeClock {
 }
 
 impl ClockHardware {
-    fn raise(
-        &mut self,
-        io: &mut PmuIo<'_, '_>,
-        transport: &mut pmu_fbq::Transport,
-    ) -> Result<(), NvStatus> {
-        if self.gp102 && (self.mclk_restore_failed || transport.has_failed()) { return Err(INVALID_STATE); }
+    fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed {
+            return Err(INVALID_STATE);
+        }
         if self.raised {
             return Ok(());
         }
