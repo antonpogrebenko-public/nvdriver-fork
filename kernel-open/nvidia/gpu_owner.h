@@ -63,6 +63,7 @@ u32 nv_rs_gp10x_mclk_p0(void);
 u32 nv_rs_gp10x_mclk_p0_gen(void);
 void nv_rs_gp10x_mclk_latch_log(struct nv_rs_pci *pci);
 u32 nv_rs_gp10x_fan_pmu(void);
+u32 nv_rs_gp10x_thermal_trip_c(void);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);

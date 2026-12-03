@@ -103,6 +103,7 @@ unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_gp10x_mclk_latch_log(pci: *mut core::ffi::c_void);
     fn nv_rs_gp10x_fan_pmu() -> u32;
+    fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
@@ -273,6 +274,8 @@ struct ClockHardware {
     mclk_touched: bool,
     mclk_scope_checked: bool,
     mclk_supported: bool,
+    thermal_guard: gp10x_mclk_p0::ThermalGuard,
+    thermal_last_sample_ns: u64,
 }
 
 struct ClockGroup {
@@ -1418,6 +1421,7 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        if clock.hardware.gp102 { clock.hardware.service_thermal_guard(&mut io, &mut self.transport); }
         if request.is_none() && clock.hardware.has_pending_rollback() {
             return clock.hardware.retry_rollback(&mut io, &mut self.transport);
         }
@@ -1641,6 +1645,8 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
+            core::ptr::addr_of_mut!((*hardware).thermal_guard).write(gp10x_mclk_p0::ThermalGuard::new());
+            core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -1674,7 +1680,7 @@ impl ClockHardware {
     }
 
     fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        if self.mclk_restore_failed {
+        if self.mclk_restore_failed || self.thermal_guard.is_latched() {
             return Err(INVALID_STATE);
         }
         if self.raised {
@@ -1686,7 +1692,9 @@ impl ClockHardware {
         self.restore(io, transport)?;
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
-        let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3 && self.mclk_in_scope(io)?;
+        let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3
+            && !self.thermal_guard.p0_denied()
+            && self.mclk_in_scope(io)?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
@@ -2406,13 +2414,65 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    #[inline(never)]
+    fn service_thermal_guard(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) {
+        let active = unsafe { nv_rs_gp10x_mclk_p0() } != 0
+            || self.mclk_p0_active
+            || self.thermal_guard.p0_denied();
+        if !active
+            || self.thermal_guard.is_latched()
+            || self.mclk_restore_failed
+            || transport.has_failed()
+        {
+            return;
+        }
+        let now = io.clock.monotonic_ns();
+        if self.thermal_last_sample_ns != 0
+            && now.wrapping_sub(self.thermal_last_sample_ns)
+                < gp10x_mclk_p0::THERMAL_SAMPLE_INTERVAL_NS
+        {
+            return;
+        }
+        self.thermal_last_sample_ns = now;
+        let temp_c = io
+            .register(gp10x_mclk_p0::GP100_THERM_SENSOR_REG)
+            .ok()
+            .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
+        let trip_override_c = unsafe { nv_rs_gp10x_thermal_trip_c() };
+        match self
+            .thermal_guard
+            .step(temp_c, self.mclk_p0_active, trip_override_c)
+        {
+            gp10x_mclk_p0::ThermalAction::None => {}
+            gp10x_mclk_p0::ThermalAction::StepDownMclkP8 => {
+                io.note(0x4c47_0240, temp_c.unwrap_or(0));
+                if let Err(err) = self.restore_mclk_p8(io, transport) {
+                    io.note(0x4c47_0243, err.0);
+                }
+            }
+            gp10x_mclk_p0::ThermalAction::HardLatch => {
+                io.note(0x4c47_0242, temp_c.unwrap_or(0xffff));
+                if let Err(err) = self.restore(io, transport) {
+                    io.note(0x4c47_0244, err.0);
+                }
+            }
+            gp10x_mclk_p0::ThermalAction::CooldownCleared => {
+                io.note(0x4c47_0241, temp_c.unwrap_or(0));
+            }
+        }
+    }
+
     fn service_mclk_p0(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
         mode: u32,
     ) -> Result<(), NvStatus> {
-        if self.mclk_restore_failed || transport.has_failed() {
+        if self.mclk_restore_failed || self.thermal_guard.is_latched() || transport.has_failed() {
             return Err(INVALID_STATE);
         }
         self.mclk_touched = false;

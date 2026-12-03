@@ -1576,6 +1576,139 @@ where
     }
 }
 
+/// Pascal GPU diode temperature register (`gp100_temp_get`, Nouveau `gp100.c:33-42`).
+pub const GP100_THERM_SENSOR_REG: u32 = 0x0002_0460;
+const GP100_THERM_VALID_BIT: u32 = 0x2000_0000;
+const GP100_THERM_TEMP_MASK: u32 = 0x0001_fff8;
+
+/// VBIOS BIT P+0x50 thermal policy limits (cross-checked against traced THERM class 0x24
+/// payload at `mmiotrace.txt` L778169: 0x5400=84 C, 0x5a00=90 C, 0x5b00=91 C).
+pub const THERMAL_COOLDOWN_DEFAULT_C: u32 = 84;
+pub const THERMAL_STEPDOWN_DEFAULT_C: u32 = 90;
+pub const THERMAL_HARD_LATCH_C: u32 = 91;
+pub const THERMAL_STEPDOWN_SAMPLES: u32 = 3;
+pub const THERMAL_COOLDOWN_SAMPLES: u32 = 30;
+pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// Decodes `0x020460` integer temperature in degrees C (`None` on bus error, cleared valid bit,
+/// or out-of-range value).
+pub fn decode_gp100_temp_c(raw: u32) -> Option<u32> {
+    if (raw >> 20) == 0xbad || raw == u32::MAX || (raw & GP100_THERM_VALID_BIT) == 0 {
+        return None;
+    }
+    let temp_c = (raw & GP100_THERM_TEMP_MASK) >> 8;
+    if (1..=125).contains(&temp_c) {
+        Some(temp_c)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThermalAction {
+    None,
+    StepDownMclkP8,
+    HardLatch,
+    CooldownCleared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThermalGuard {
+    over_limit_streak: u32,
+    cooldown_streak: u32,
+    p0_denied: bool,
+    latched: bool,
+}
+
+impl Default for ThermalGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThermalGuard {
+    pub const fn new() -> Self {
+        Self {
+            over_limit_streak: 0,
+            cooldown_streak: 0,
+            p0_denied: false,
+            latched: false,
+        }
+    }
+
+    pub const fn is_latched(&self) -> bool {
+        self.latched
+    }
+
+    pub const fn p0_denied(&self) -> bool {
+        self.p0_denied || self.latched
+    }
+
+    pub const fn thresholds(trip_override_c: u32) -> (u32, u32) {
+        if trip_override_c == 0 {
+            (THERMAL_STEPDOWN_DEFAULT_C, THERMAL_COOLDOWN_DEFAULT_C)
+        } else {
+            (trip_override_c, trip_override_c.saturating_sub(6))
+        }
+    }
+
+    /// Evaluates one 1-second thermal sample.
+    ///
+    /// - `None` (invalid sensor) or `>= 91 C` on 1 sample: hard-latches until reload.
+    /// - `>= stepdown_c` for 3 consecutive samples while `mclk_p0_active`: requests P0 -> P8
+    ///   step-down and denies P0 until 30 consecutive samples at `<= cooldown_c`.
+    pub fn step(
+        &mut self,
+        temp_c: Option<u32>,
+        mclk_p0_active: bool,
+        trip_override_c: u32,
+    ) -> ThermalAction {
+        if self.latched {
+            return ThermalAction::None;
+        }
+        let Some(c) = temp_c else {
+            self.latched = true;
+            self.p0_denied = true;
+            self.over_limit_streak = 0;
+            self.cooldown_streak = 0;
+            return ThermalAction::HardLatch;
+        };
+        if c >= THERMAL_HARD_LATCH_C {
+            self.latched = true;
+            self.p0_denied = true;
+            self.over_limit_streak = 0;
+            self.cooldown_streak = 0;
+            return ThermalAction::HardLatch;
+        }
+        let (stepdown_c, cooldown_c) = Self::thresholds(trip_override_c);
+        if self.p0_denied {
+            if c <= cooldown_c {
+                self.cooldown_streak = self.cooldown_streak.saturating_add(1);
+                if self.cooldown_streak >= THERMAL_COOLDOWN_SAMPLES {
+                    self.p0_denied = false;
+                    self.cooldown_streak = 0;
+                    return ThermalAction::CooldownCleared;
+                }
+            } else {
+                self.cooldown_streak = 0;
+            }
+            return ThermalAction::None;
+        }
+        if mclk_p0_active && c >= stepdown_c {
+            self.over_limit_streak = self.over_limit_streak.saturating_add(1);
+            if self.over_limit_streak >= THERMAL_STEPDOWN_SAMPLES {
+                self.over_limit_streak = 0;
+                self.cooldown_streak = 0;
+                self.p0_denied = true;
+                return ThermalAction::StepDownMclkP8;
+            }
+        } else {
+            self.over_limit_streak = 0;
+        }
+        ThermalAction::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3151,5 +3284,92 @@ mod tests {
         );
         assert_eq!(stop, Ok(TeardownStop::Detach));
         assert_eq!(&events[..n], &["vfe"]);
+    }
+
+    #[test]
+    fn decode_gp100_temp_valid_and_invalid() {
+        assert_eq!(decode_gp100_temp_c(0x2000_2ce8), Some(44));
+        assert_eq!(decode_gp100_temp_c(0x2000_5a00), Some(90));
+        assert_eq!(decode_gp100_temp_c(0x2000_5b00), Some(91));
+        assert_eq!(decode_gp100_temp_c(0x0000_2ce8), None); // valid bit clear
+        assert_eq!(decode_gp100_temp_c(0xbadf_0000), None);
+        assert_eq!(decode_gp100_temp_c(u32::MAX), None);
+        assert_eq!(decode_gp100_temp_c(0x2000_0000), None); // 0 C out of range
+        assert_eq!(decode_gp100_temp_c(0x2000_8000), None); // 128 C out of range
+    }
+
+    #[test]
+    fn thermal_guard_soft_stepdown_and_30s_cooldown_hysteresis() {
+        let mut g = ThermalGuard::new();
+        // Does not trip when MCLK is not at P0.
+        for _ in 0..5 {
+            assert_eq!(g.step(Some(90), false, 0), ThermalAction::None);
+        }
+        assert!(!g.p0_denied());
+
+        // Streak resets if a sample drops below 90 C before 3 consecutive samples.
+        assert_eq!(g.step(Some(90), true, 0), ThermalAction::None);
+        assert_eq!(g.step(Some(90), true, 0), ThermalAction::None);
+        assert_eq!(g.step(Some(89), true, 0), ThermalAction::None);
+        assert_eq!(g.step(Some(90), true, 0), ThermalAction::None);
+        assert_eq!(g.step(Some(90), true, 0), ThermalAction::None);
+        assert_eq!(g.step(Some(90), true, 0), ThermalAction::StepDownMclkP8);
+        assert!(g.p0_denied());
+        assert!(!g.is_latched());
+
+        // Cooldown requires 30 consecutive samples at <= 84 C; 85 C resets streak.
+        for _ in 0..29 {
+            assert_eq!(g.step(Some(84), false, 0), ThermalAction::None);
+        }
+        assert_eq!(g.step(Some(85), false, 0), ThermalAction::None);
+        assert!(g.p0_denied());
+        for _ in 0..29 {
+            assert_eq!(g.step(Some(84), false, 0), ThermalAction::None);
+        }
+        assert_eq!(g.step(Some(84), false, 0), ThermalAction::CooldownCleared);
+        assert!(!g.p0_denied());
+    }
+
+    #[test]
+    fn thermal_guard_hard_latch_at_91c_and_invalid_sensor() {
+        let mut g1 = ThermalGuard::new();
+        assert_eq!(g1.step(Some(91), false, 0), ThermalAction::HardLatch);
+        assert!(g1.is_latched());
+        assert!(g1.p0_denied());
+        // Never clears after cooldown.
+        for _ in 0..60 {
+            assert_eq!(g1.step(Some(40), false, 0), ThermalAction::None);
+        }
+        assert!(g1.is_latched());
+        assert!(g1.p0_denied());
+
+        let mut g2 = ThermalGuard::new();
+        assert_eq!(g2.step(None, true, 0), ThermalAction::HardLatch);
+        assert!(g2.is_latched());
+        assert!(g2.p0_denied());
+        assert_eq!(g2.step(Some(40), false, 0), ThermalAction::None);
+    }
+
+    #[test]
+    fn thermal_guard_test_override_lowers_soft_trip_only() {
+        let mut g = ThermalGuard::new();
+        assert_eq!(ThermalGuard::thresholds(0), (90, 84));
+        assert_eq!(ThermalGuard::thresholds(60), (60, 54));
+
+        assert_eq!(g.step(Some(60), true, 60), ThermalAction::None);
+        assert_eq!(g.step(Some(60), true, 60), ThermalAction::None);
+        assert_eq!(g.step(Some(60), true, 60), ThermalAction::StepDownMclkP8);
+        assert!(g.p0_denied() && !g.is_latched());
+
+        // Clearing override back to 0 allows recovery at <= 84 C after 30 s.
+        for _ in 0..29 {
+            assert_eq!(g.step(Some(60), false, 0), ThermalAction::None);
+        }
+        assert_eq!(g.step(Some(60), false, 0), ThermalAction::CooldownCleared);
+        assert!(!g.p0_denied());
+
+        // 91 C hard latch still fires immediately under override.
+        assert_eq!(g.step(Some(91), true, 60), ThermalAction::HardLatch);
+        assert!(g.is_latched());
     }
 }
