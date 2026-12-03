@@ -676,13 +676,6 @@ impl BoardGroups {
         Self::verify_fll(io, fll, point.clocks, true)
     }
 
-    fn set_verified_voltage(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, vid: &gp107_voltage::ThermalVid, rail: LogicRail, packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES]) -> Result<u32, NvStatus> {
-        let duty = vid.expected_duty(rail.target_uv)?;
-        Self::set_logic_voltage(io, transport, rail, packet)?;
-        Self::verify_voltage(io, transport, vid, duty, rail.target_uv)?;
-        Ok(duty)
-    }
-
     #[inline(never)]
     fn request_fll(
         io: &mut PmuIo<'_, '_>,
@@ -1233,10 +1226,19 @@ impl Session {
             }
             return Ok(());
         }
+        let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
         if clock.data().hardware.mclk_restore_failed {
-            // DRAM frequency is unknown: leave VFE running with the clocks and the rail.
-            return restored.and(Err(INVALID_STATE)).map_err(errno);
+            // Nothing after this lowers the rail: without a last resort the next owner of
+            // the GPU inherits boost voltage and possibly DRAM at P0.
+            let outcome = clock.data().hardware
+                .teardown_last_resort(&mut io, &mut self.transport, latched_before);
+            io.note(0x4c47_01f0, outcome.note());
+            if outcome != gp10x_mclk_p0::TeardownOutcome::Restored {
+                // DRAM is not shown at P8: leave VFE running with the clocks and the rail.
+                return restored.and(Err(INVALID_STATE)).map_err(errno);
+            }
+            return BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno);
         }
         let disabled = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false);
         restored.and(disabled).map_err(errno)
@@ -1708,6 +1710,78 @@ impl ClockHardware {
 }
 
 impl ClockHardware {
+    /// Teardown with `mclk_restore_failed` latched; see `gp10x_mclk_p0::teardown_last_resort`.
+    ///
+    /// The P0 -> P8 scripts are replayed only when DRAM was left at P0 by a failure that
+    /// predates this teardown: `restore()` has just run them if the latch is new, and a
+    /// latch without `mclk_p0_active` means SEQ2 never completed, a state SEQ3 was never
+    /// observed from. In every case the rail moves only on a positive P8 readback.
+    #[inline(never)]
+    fn teardown_last_resort(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        latched_before: bool,
+    ) -> gp10x_mclk_p0::TeardownOutcome {
+        let transport_failed = transport.has_failed();
+        let retry_mclk = latched_before && self.mclk_p0_active;
+        let fll = self.fll.bytes();
+        let vid = &self.vid;
+        let baseline = self.baseline;
+        let active_subp0 = self.mclk_active_subp0;
+        let Some(seq_buf) = self.seq_buf.as_mut() else { return gp10x_mclk_p0::TeardownOutcome::MclkRestoreFailed(INVALID_STATE); };
+        let packet_buf = &mut self.packet;
+        let mclk_active_flag = &mut self.mclk_p0_active;
+        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag);
+        gp10x_mclk_p0::teardown_last_resort(
+            &mut ctx,
+            gp10x_mclk_p0::TeardownFlags {
+                transport_failed,
+                retry_mclk,
+                clock_changed: &mut self.clock_changed,
+                voltage_changed: &mut self.voltage_changed,
+            },
+            |(io, transport, seq_buf, _, mclk_active_flag)| {
+                Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
+            },
+            |(io, _, _, _, _)| {
+                let (Ok(mux_f0), Ok(ref_coeff), Ok(ref_sdm)) = (
+                    io.register(0x0013_73f0),
+                    io.register(0x0013_2024),
+                    io.register(0x0013_2034),
+                ) else {
+                    return false;
+                };
+                io.note(0x4c47_01f1, mux_f0);
+                io.note(0x4c47_01f2, ref_coeff);
+                gp10x_mclk_p0::mclk_reads_p8(mux_f0, ref_coeff, ref_sdm)
+            },
+            |(io, transport, _, packet_buf, _)| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                io.note(0x4c47_01ae, 1);
+                Ok(())
+            },
+            |(io, transport, _, packet_buf, _)| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                // The teardown flags already track the rail; this restore keeps its own record.
+                let mut voltage_set = false;
+                let duty = BoardGroups::set_verified_voltage(
+                    io,
+                    transport,
+                    vid,
+                    baseline.rail,
+                    packet,
+                    &mut voltage_set,
+                )?;
+                io.note(0x4c47_01a8, duty);
+                Ok(())
+            },
+        )
+    }
+
     #[inline(never)]
     fn read_mclk_counter_khz(io: &mut PmuIo<'_, '_>) -> Result<u32, NvStatus> {
         // nvgpu gp106/clk_gp106.c@1ae0167:146-225 (dramdiv4_rec_clk1 * 4)
