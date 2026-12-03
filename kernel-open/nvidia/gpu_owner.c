@@ -214,6 +214,30 @@ u32 nv_rs_v100_hbm_ndiv_gen(void)
     smp_rmb();
     return gen;
 }
+static unsigned int gp10x_mclk_p0 = 0;
+static atomic_t gp10x_mclk_p0_gen = ATOMIC_INIT(0);
+static int gp10x_mclk_p0_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_uint(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_mclk_p0_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_mclk_p0_ops = {
+    .set = gp10x_mclk_p0_set,
+    .get = param_get_uint,
+};
+module_param_cb(gp10x_mclk_p0, &gp10x_mclk_p0_ops, &gp10x_mclk_p0, 0644);
+MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=SEQ probe readback only, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost)");
+u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
+u32 nv_rs_gp10x_mclk_p0_gen(void)
+{
+    u32 gen = (u32)atomic_read(&gp10x_mclk_p0_gen);
+    smp_rmb();
+    return gen;
+}
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
