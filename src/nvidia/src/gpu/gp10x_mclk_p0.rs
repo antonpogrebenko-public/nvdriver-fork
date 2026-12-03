@@ -16,6 +16,8 @@
 //!   Cycle 4 lines 3893668-4098763). No NVIDIA binary or firmware was
 //!   disassembled or decompiled.
 
+use nv_rs_abi::NvStatus;
+
 pub const SEQ_SURFACE_OFFSET: u32 = 0x0020_6f60;
 pub const SEQ_MAX_BYTES: usize = 0x0020_7a00 - SEQ_SURFACE_OFFSET as usize;
 pub const SEQ_MAX_WORDS: usize = SEQ_MAX_BYTES / 4;
@@ -945,6 +947,60 @@ pub fn build_seq4_p5_to_p8(active_subp0: u8, out: &mut [u32]) -> Option<usize> {
     b.finish()
 }
 
+pub struct RestoreFlags<'a> {
+    pub mclk_restore_failed: &'a mut bool,
+    pub mclk_p0_active: bool,
+    pub clock_changed: &'a mut bool,
+    pub voltage_changed: &'a mut bool,
+    pub raised: &'a mut bool,
+}
+
+/// Fail-closed restore ordering for GP102 MCLK, core FLL clocks, and logic-rail voltage.
+///
+/// If a prior MCLK transition failed or the PMU transport is already poisoned, latches
+/// `mclk_restore_failed` and returns `INVALID_STATE` without touching hardware.
+/// Otherwise restores MCLK first; if MCLK restore fails, latches `mclk_restore_failed`
+/// and refuses to lower core clocks or logic voltage while DRAM frequency is unknown.
+pub fn restore_mclk_clock_and_voltage<Ctx, RestoreMclk, RestoreClock, RestoreVoltage>(
+    ctx: &mut Ctx,
+    transport_failed: bool,
+    flags: RestoreFlags<'_>,
+    restore_mclk: RestoreMclk,
+    restore_clock: RestoreClock,
+    restore_voltage: RestoreVoltage,
+) -> Result<(), NvStatus>
+where
+    RestoreMclk: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
+    RestoreClock: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
+    RestoreVoltage: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
+{
+    if *flags.mclk_restore_failed || transport_failed {
+        *flags.mclk_restore_failed = true;
+        return Err(NvStatus(0x40));
+    }
+    if !flags.mclk_p0_active && !*flags.voltage_changed && !*flags.clock_changed {
+        return Ok(());
+    }
+    *flags.raised = false;
+    if flags.mclk_p0_active {
+        if let Err(err) = restore_mclk(ctx) {
+            *flags.mclk_restore_failed = true;
+            return Err(err);
+        }
+    }
+    if *flags.voltage_changed || *flags.clock_changed {
+        super::gp107_clock_transition::restore_clock_and_voltage(
+            ctx,
+            flags.clock_changed,
+            flags.voltage_changed,
+            restore_clock,
+            restore_voltage,
+        )
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1215,5 +1271,151 @@ mod tests {
             u32::from_le_bytes(rpc[0x18..0x1c].try_into().unwrap()),
             1380
         );
+    }
+
+    #[test]
+    fn restore_fail_closed_latches_and_skips_core_and_voltage() {
+        let mut events = [""; 8];
+        let mut n = 0usize;
+        let mut failed = false;
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let mut raised = true;
+
+        let res = restore_mclk_clock_and_voltage(
+            &mut (&mut events, &mut n),
+            false,
+            RestoreFlags {
+                mclk_restore_failed: &mut failed,
+                mclk_p0_active: true,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |(ev, len)| {
+                ev[**len] = "mclk";
+                **len += 1;
+                Err(NvStatus(0x65))
+            },
+            |(ev, len)| {
+                ev[**len] = "core";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "voltage";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x65)));
+        assert!(failed);
+        assert!(clock_changed && voltage_changed);
+        assert_eq!(&events[..n], &["mclk"]);
+
+        for _ in 0..3 {
+            let replay = restore_mclk_clock_and_voltage(
+                &mut (&mut events, &mut n),
+                false,
+                RestoreFlags {
+                    mclk_restore_failed: &mut failed,
+                    mclk_p0_active: true,
+                    clock_changed: &mut clock_changed,
+                    voltage_changed: &mut voltage_changed,
+                    raised: &mut raised,
+                },
+                |(ev, len)| {
+                    ev[**len] = "mclk";
+                    **len += 1;
+                    Ok(())
+                },
+                |(ev, len)| {
+                    ev[**len] = "core";
+                    **len += 1;
+                    Ok(())
+                },
+                |(ev, len)| {
+                    ev[**len] = "voltage";
+                    **len += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(replay, Err(NvStatus(0x40)));
+        }
+        assert_eq!(&events[..n], &["mclk"]);
+    }
+
+    #[test]
+    fn restore_refuses_when_transport_poisoned() {
+        let mut touched = false;
+        let mut failed = false;
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let mut raised = true;
+        let res = restore_mclk_clock_and_voltage(
+            &mut touched,
+            true,
+            RestoreFlags {
+                mclk_restore_failed: &mut failed,
+                mclk_p0_active: true,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |t| {
+                *t = true;
+                Ok(())
+            },
+            |t| {
+                *t = true;
+                Ok(())
+            },
+            |t| {
+                *t = true;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(NvStatus(0x40)));
+        assert!(failed);
+        assert!(!touched);
+    }
+
+    #[test]
+    fn restore_success_orders_mclk_core_then_voltage() {
+        let mut events = [""; 4];
+        let mut n = 0usize;
+        let mut failed = false;
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let mut raised = true;
+        let res = restore_mclk_clock_and_voltage(
+            &mut (&mut events, &mut n),
+            false,
+            RestoreFlags {
+                mclk_restore_failed: &mut failed,
+                mclk_p0_active: true,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |(ev, len)| {
+                ev[**len] = "mclk";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "core";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len)| {
+                ev[**len] = "voltage";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert!(!failed && !clock_changed && !voltage_changed && !raised);
+        assert_eq!(&events[..n], &["mclk", "core", "voltage"]);
     }
 }
