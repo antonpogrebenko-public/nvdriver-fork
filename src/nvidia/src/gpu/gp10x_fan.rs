@@ -7,6 +7,7 @@
 //!   - class 0x17 fan policy surface + RPC: L779850-L780353 (offset `0x11060`, len `0x0e10`, scratch `0x70`)
 //!   - unit 0x12 fn 0x01 arg 1 load RPC: L780420-L780690 (LPQ)
 //!   - unit 0x12 fn 0x01 arg 0 unload RPC: L1110730-L1110995 (LPQ))
+//!
 //! Cross-checked against VBIOS `86.02.39.00.90` BIT P+0x58 (Fan Cooler) and P+0x5c (Fan Policy).
 
 use nv_rs_abi::NvStatus;
@@ -141,8 +142,8 @@ const SHA256_K: [u32; 64] = [
 #[inline(never)]
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 16];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for (i, &k) in SHA256_K.iter().enumerate() {
@@ -203,15 +204,10 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
         0x1f83_d9ab,
         0x5be0_cd19,
     ];
-    let mut chunks = data.chunks_exact(64);
-    for block in &mut chunks {
-        let mut arr = [0u8; 64];
-        for (dst, &src) in arr.iter_mut().zip(block) {
-            *dst = core::hint::black_box(src);
-        }
-        sha256_compress(&mut state, &arr);
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
     }
-    let rem = chunks.remainder();
     let mut tail = [0u8; 64];
     for (dst, &src) in tail[..rem.len()].iter_mut().zip(rem) {
         *dst = core::hint::black_box(src);
