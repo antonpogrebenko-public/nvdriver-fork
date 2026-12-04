@@ -338,7 +338,7 @@ impl Topology {
         };
         for gpc in 0..gpcs {
             let tpc_config = super::gp107_firmware::read_pri_status(guard, gpc_register(gpc, 0x2608))?;
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_00b2 + gpc as u32, tpc_config) };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0 + gpc as u32, tpc_config) };
             let tpcs = tpc_config & 0xff;
             if !(1..=chip.tpc_nr.min(MAX_TPCS_PER_GPC)).contains(&tpcs) {
                 return Err(-19);
