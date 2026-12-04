@@ -94,6 +94,7 @@ void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
 void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
                            u8 class_id, u32 surface_offset, const u8 *data, size_t len);
 u32 nv_rs_gp10x_thermal_trip_c(void);
+u32 nv_rs_gp10x_boost3(void);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);
@@ -150,6 +151,7 @@ u32 nv_rs_runtime_request_clock(struct nv_rs_pci *pci, u32 client, u32 handle,
                                 u32 flags, u32 duration, bool destroy);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast);
 int nv_rs_runtime_park(struct nv_rs_pci *pci);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
 int nv_rs_runtime_publish_ready(struct nv_rs_pci *pci);

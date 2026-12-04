@@ -80,6 +80,7 @@ struct nv_rs_gpu_owner {
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
+    bool runtime_fast_tick;
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
@@ -284,6 +285,10 @@ static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
 MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; 30..90 accepted, e.g. 60 for idle testing; any other value is ignored and the default applies). After a trip, memory P0 is denied until the die has cooled for 30 s and then returns at the next boost acquisition, not during the running one");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
+static unsigned int gp10x_boost3 = 0;
+module_param(gp10x_boost3, uint, 0444);
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
+u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
@@ -1033,6 +1038,13 @@ bool nv_rs_runtime_clock_mmio_allowed(struct nv_rs_pci *pci)
            !READ_ONCE(owner->runtime_abandon) && !READ_ONCE(owner->runtime_stop_req);
 }
 
+void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (owner)
+        WRITE_ONCE(owner->runtime_fast_tick, fast);
+}
+
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1043,7 +1055,7 @@ bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
     mutex_lock(&owner->runtime_clock_lock);
     if (owner->runtime_clock_available && !READ_ONCE(owner->runtime_stop_req) &&
         time_after_eq(jiffies, owner->runtime_clock_tick)) {
-        owner->runtime_clock_tick = jiffies + msecs_to_jiffies(1000);
+        owner->runtime_clock_tick = jiffies + msecs_to_jiffies(READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000);
         due = true;
     }
     mutex_unlock(&owner->runtime_clock_lock);
@@ -1335,6 +1347,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    WRITE_ONCE(owner->runtime_fast_tick, false);
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -1424,6 +1437,7 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
     smp_store_release(&owner->runtime_stopping, true);
     smp_store_release(&owner->runtime_started, false);
     owner->runtime_clock_available = false;
+    WRITE_ONCE(owner->runtime_fast_tick, false);
     WRITE_ONCE(owner->runtime_stop_req, true);
     if (owner->runtime_clock_pending) {
         /* A request already taken by the worker still completes there. */

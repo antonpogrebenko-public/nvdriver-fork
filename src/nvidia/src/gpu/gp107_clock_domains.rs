@@ -187,6 +187,15 @@ impl<'a> ClockDomains<'a> {
 
     /// Write the class 0x01 packet to caller-provided storage.
     pub fn serialize_group(&self, out: &mut [u8]) -> Result<(), NvStatus> {
+        self.serialize_group_with_gpc_delta(out, 0)
+    }
+
+    /// Write the class 0x01 packet with an optional VBIOS factory OC offset (kHz) on domain 0 (GPC2CLK).
+    pub fn serialize_group_with_gpc_delta(
+        &self,
+        out: &mut [u8],
+        gpc_factory_delta_khz: i32,
+    ) -> Result<(), NvStatus> {
         if out.len() != GROUP_BYTES {
             return Err(invalid());
         }
@@ -266,6 +275,15 @@ impl<'a> ClockDomains<'a> {
                 row[0x0d] = groups[index];
                 // Two signed 16-bit factory overclock delta limits.
                 let limits = u32::from_le_bytes([record[3], record[4], record[5], record[6]]);
+                if index == 0 && gpc_factory_delta_khz != 0 {
+                    let min_khz = i32::from(i16::from_le_bytes([record[3], record[4]])) * 1000;
+                    let max_khz = i32::from(i16::from_le_bytes([record[5], record[6]])) * 1000;
+                    if !(min_khz..=max_khz).contains(&gpc_factory_delta_khz) {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
+                    // Observed in stock GP102 mmiotrace CLK_01 dom0+0x24 = 0x000251c0 (+152,000 kHz).
+                    write_u32(row, 0x24, gpc_factory_delta_khz as u32);
+                }
                 write_u32(row, 0x28, limits);
                 write_u32(row, 0x5c, slave_masks[index]);
             }
@@ -294,5 +312,61 @@ mod tests {
         for (offset, (actual, stock)) in output.into_iter().zip(capture).enumerate() {
             assert_eq!(actual, stock, "CLK class 0x01 offset {offset:#x}");
         }
+    }
+
+    #[test]
+    fn gpc_factory_delta_writes_dom0_offset_and_checks_bounds() {
+        let mut rom = std::vec![0u8; 0x400];
+        let bit = 0x100usize;
+        rom[bit..bit + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit + 6..bit + 8].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = 0u8.wrapping_sub(sum);
+        let tok = bit + 12;
+        rom[tok] = b'C';
+        rom[tok + 1] = 2;
+        rom[tok + 2..tok + 4].copy_from_slice(&0x10u16.to_le_bytes());
+        rom[tok + 4..tok + 6].copy_from_slice(&0x0200u16.to_le_bytes());
+        rom[0x208..0x20c].copy_from_slice(&0x0300u32.to_le_bytes());
+        rom[0x300..0x307].copy_from_slice(&[0x10, 7, 9, 9, 2, 0xe8, 0x03]);
+        for (i, u) in EXPECTED_USAGE.into_iter().enumerate() {
+            let o = 0x307 + i * 9;
+            rom[o] = u;
+            if i == 0 {
+                rom[o + 3..o + 5].copy_from_slice(&(-400i16).to_le_bytes());
+                rom[o + 5..o + 7].copy_from_slice(&(2400i16).to_le_bytes());
+            }
+        }
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut out = std::vec![0u8; GROUP_BYTES];
+        domains
+            .serialize_group_with_gpc_delta(&mut out, 152_000)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(
+                out[HEADER_BYTES + 0x24..HEADER_BYTES + 0x28]
+                    .try_into()
+                    .unwrap()
+            ),
+            152_000
+        );
+        domains.serialize_group(&mut out).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(
+                out[HEADER_BYTES + 0x24..HEADER_BYTES + 0x28]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            domains.serialize_group_with_gpc_delta(&mut out, 3_000_000),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
     }
 }
