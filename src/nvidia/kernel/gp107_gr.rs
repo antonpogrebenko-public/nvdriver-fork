@@ -2,6 +2,8 @@
 //! Register sequence and firmware layout references: Linux v6.8 Nouveau
 //! nvkm/engine/gr/{gf100,gf117,gk104,gk20a,gm107,gm200,gp100,gp102,gp107}.c.
 use core::ffi::c_void;
+use nv_rs_core::{gp10x_firmware_file, gpu::legacy_hal::chip::ChipId};
+use gp10x_gr_buffers::{chip_gr, ChipGr, GP102_GR, GP104_GR, GP107_GR};
 
 use crate::{clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters};
 use nv_rs_core::gpu::pascal_sm_order::{
@@ -25,14 +27,15 @@ unsafe extern "C" {
 }
 
 pub(crate) struct NonContextInit {
+    chip: ChipId,
     registers: FirmwareBytes,
     golden: Option<GoldenInit>,
 }
 
 impl NonContextInit {
-    pub(crate) unsafe fn request(pci: *mut c_void, with_golden: bool) -> Result<Self, i32> {
+    pub(crate) unsafe fn request(pci: *mut c_void, chip: ChipId, with_golden: bool) -> Result<Self, i32> {
         unsafe {
-            let data = FirmwareBytes::request(pci, crate::gp107_firmware::gp107_file!("gr/sw_nonctx"))?;
+            let data = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_nonctx"))?;
             let (rows, remainder) = data.bytes().as_chunks::<8>();
             if rows.is_empty() || rows.len() > 4096 || !remainder.is_empty() {
                 return Err(-22);
@@ -43,8 +46,9 @@ impl NonContextInit {
                     return Err(-22);
                 }
             }
-            let golden = with_golden.then(|| GoldenInit::request(pci)).transpose()?;
+            let golden = with_golden.then(|| GoldenInit::request(pci, chip)).transpose()?;
             Ok(Self {
+                chip,
                 registers: data,
                 golden,
             })
@@ -111,7 +115,7 @@ impl NonContextInit {
             }
             unsafe { nv_rs_os_schedule_tick() };
         }
-        let topology = Topology::read(guard)?;
+        let topology = Topology::read(guard, self.chip)?;
         topology.program_raster(guard)?;
         guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topology.initialize_exceptions(guard)?;
@@ -122,32 +126,6 @@ impl NonContextInit {
             gp10x_gr_buffers::golden_bytes(topology.attr_bytes()),
         ))
     }
-}
-
-// Per-chip graphics context parameters (Nouveau gf100_grctx_func / gf100_gr_func):
-// GP107 = ctxgp107.c + gp107.c; GP104 and GP106 = ctxgp104.c + gp104.c (Nouveau drives GP106 with gp104_gr).
-// GP102 = ctxgp102.c:98-125 + gp102.c:123-125 (Linux v6.8): the GP104 numbers, and the one chip here
-// with the r408840 hook (ctxgp102.c:32-37), which gf100_grctx_generate_main runs right after r419a3c
-// (ctxgf100.c:1423-1426).
-#[derive(Clone, Copy)]
-struct ChipGr {
-    gpc_nr: u32,      // func->gpc_nr (max GPCs; layout stride of 0x405ba0 table)
-    tpc_nr: u32,      // func->tpc_nr (max TPCs per GPC; stride of 0x4041c4 mask)
-    ppc_nr: usize,    // func->ppc_nr (max PPCs per GPC)
-    alpha: u32,       // grctx->alpha_nr
-    alpha_max: u32,   // grctx->alpha_nr_max
-    beta: u32,        // grctx->attrib_nr
-    gfxp: u32,        // grctx->gfxp_nr
-    token_limit: u32, // grctx->bundle_token_limit
-    r408840: bool,    // grctx->r408840 present
-}
-
-const GP107_GR: ChipGr = ChipGr { gpc_nr: 2, tpc_nr: 3, ppc_nr: 1, alpha: 0x800, alpha_max: 0xc00, beta: 0x540, gfxp: 0xe94, token_limit: 0x300, r408840: false };
-const GP104_GR: ChipGr = ChipGr { gpc_nr: 6, tpc_nr: 5, ppc_nr: 3, alpha: 0x800, alpha_max: 0xc00, beta: 0x320, gfxp: 0xba8, token_limit: 0x900, r408840: false };
-const GP102_GR: ChipGr = ChipGr { r408840: true, ..GP104_GR };
-
-fn chip_gr() -> ChipGr {
-    match crate::gp107_firmware::chip_dir() { 2 => GP102_GR, 4 | 6 => GP104_GR, _ => GP107_GR }
 }
 
 const MAX_PPCS: usize = MAX_PES_PER_GPC;
@@ -164,17 +142,18 @@ const _: () = assert!(maximum_golden_bytes(GP104_GR) <= GOLDEN_BUFFER_BYTES);
 const IDLE_TIMEOUT: u32 = 0x404154;
 
 struct GoldenInit {
+    chip: ChipId,
     context: FirmwareBytes,
     bundles: FirmwareBytes,
     methods: FirmwareBytes,
 }
 
 impl GoldenInit {
-    unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
+    unsafe fn request(pci: *mut c_void, chip: ChipId) -> Result<Self, i32> {
         unsafe {
-            let context = FirmwareBytes::request(pci, crate::gp107_firmware::gp107_file!("gr/sw_ctx"))?;
-            let bundles = FirmwareBytes::request(pci, crate::gp107_firmware::gp107_file!("gr/sw_bundle_init"))?;
-            let methods = FirmwareBytes::request(pci, crate::gp107_firmware::gp107_file!("gr/sw_method_init"))?;
+            let context = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_ctx"))?;
+            let bundles = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_bundle_init"))?;
+            let methods = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_method_init"))?;
             let (registers, remainder) = context.bytes().as_chunks::<12>();
             if registers.is_empty() || registers.len() > 4096 || !remainder.is_empty() {
                 return Err(-22);
@@ -211,6 +190,7 @@ impl GoldenInit {
                 return Err(-22);
             }
             Ok(Self {
+                chip,
                 context,
                 bundles,
                 methods,
@@ -220,7 +200,7 @@ impl GoldenInit {
 
     #[inline(never)]
     fn program(&self, guard: &mut LockedGpuRegisters, buffer_base: u64) -> Result<(), i32> {
-        let topology = Topology::read(guard)?;
+        let topology = Topology::read(guard, self.chip)?;
         let (records, _) = self.context.bytes().as_chunks::<12>();
         for record in records {
             guard.write(word(&record[..4]), word(&record[8..]))?;
@@ -248,7 +228,7 @@ impl GoldenInit {
         }
         let value = super::gp107_firmware::read_pri_status(guard, 0x419a3c)?;
         guard.write(0x419a3c, value & !0x14)?;
-        if chip_gr().r408840 {
+        if chip_gr(self.chip).r408840 {
             let value = guard.read(0x408840)?;
             guard.write(0x408840, value & !3)?;
         }
@@ -321,6 +301,7 @@ fn set_bits(guard: &mut LockedGpuRegisters, register: u32, bits: u32) -> Result<
 /// Compact (~30 bytes) so it moves in registers: the kernel build forbids GOT-called memcpy/memset.
 #[derive(Clone, Copy)]
 struct Topology {
+    chip: ChipId,
     gpcs: u8,
     tpcs: [u8; MAX_GPCS],
     ppc_masks: [[u8; MAX_PPCS]; MAX_GPCS],
@@ -334,8 +315,8 @@ struct Topology {
 
 impl Topology {
     /// gf100_gr_oneinit: GPC/TPC/PPC discovery from hardware, then the screen tile map.
-    fn read(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
-        let chip = chip_gr();
+    fn read(guard: &mut LockedGpuRegisters, id: ChipId) -> Result<Self, i32> {
+        let chip = chip_gr(id);
         // These configuration registers pack fields. Nouveau's GP107
         // topology stores the TPC and ROP counts as eight-bit values.
         let gpc_config = super::gp107_firmware::read_pri_status(guard, 0x409604)?;
@@ -351,6 +332,7 @@ impl Topology {
             return Err(-19);
         }
         let mut t = Self {
+            chip: id,
             gpcs: gpcs as u8, tpcs: [0; MAX_GPCS], ppc_masks: [[0; MAX_PPCS]; MAX_GPCS], rops: rops as u8,
             tpc_total: 0, tpc_max: 0, ppc_tpc_min: 0, ppc_tpc_max: 0, row_offset: 1,
         };
@@ -476,7 +458,7 @@ impl Topology {
     fn pes_masks(&self) -> PesMasks {
         PesMasks {
             gpcs: self.gpcs,
-            ppc_nr: chip_gr().ppc_nr as u8,
+            ppc_nr: chip_gr(self.chip).ppc_nr as u8,
             masks: self.ppc_masks,
         }
     }
@@ -526,7 +508,7 @@ impl Topology {
 
     /// gp102_grctx_generate_attrib_cb_size
     fn attr_bytes(&self) -> u32 {
-        let c = chip_gr();
+        let c = chip_gr(self.chip);
         gp10x_gr_buffers::attribute_bytes(
             c.alpha_max, c.gfxp, u32::from(self.gpcs), c.ppc_nr as u32,
             u32::from(self.tpc_total), u32::from(self.ppc_tpc_max),
@@ -536,7 +518,7 @@ impl Topology {
     /// pagepool + bundle (gm107) + attrib_cb (gp100) + attrib (gp102) + unkn (gk104).
     #[inline(never)]
     fn program_context_buffers(&self, guard: &mut LockedGpuRegisters, base: u64) -> Result<(), i32> {
-        let c = chip_gr();
+        let c = chip_gr(self.chip);
         let attr_bytes = self.attr_bytes();
         let attr_offset = BUNDLE_BYTES + PAGEPOOL_BYTES;
         if base & 0xfff != 0 || (attr_offset + attr_bytes) as usize > GOLDEN_BUFFER_BYTES {
@@ -608,7 +590,7 @@ impl Topology {
     /// 0x405ba0 take the PES-aware TPC bit number.
     #[inline(never)]
     fn program_context_topology(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-        let c = chip_gr();
+        let c = chip_gr(self.chip);
         let pes = self.pes_masks();
         let order = pes.sm_order().ok_or(-19)?;
         if order.len() != usize::from(self.tpc_total) {
@@ -732,7 +714,7 @@ impl Topology {
         }
         // gk104 init_ppc_exceptions: every present PPC
         for gpc in 0..self.gpcs as usize {
-            for ppc in 0..chip_gr().ppc_nr {
+            for ppc in 0..chip_gr(self.chip).ppc_nr {
                 if self.ppc_masks[gpc][ppc] != 0 {
                     guard.write(gpc_register(gpc, 0x3038 + ppc as u32 * 0x200), 0xc000_0000)?;
                 }

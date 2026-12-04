@@ -82,31 +82,7 @@ impl Drop for ImageBuffer {
     }
 }
 
-/// Linux-firmware directory of the Pascal chip being brought up
-/// (GP102 = nvidia/gp102, GP104 = nvidia/gp104, GP106 = nvidia/gp106, GP107 = nvidia/gp107; same file names).
-static CHIP_DIR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(7);
-
-pub(crate) fn set_chip_dir(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) {
-    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    let dir = match id { ChipId::Gp102 => 2, ChipId::Gp104 => 4, ChipId::Gp106 => 6, _ => 7 };
-    CHIP_DIR.store(dir, core::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn chip_dir() -> u32 {
-    CHIP_DIR.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-macro_rules! gp107_file {
-    ($name:literal) => {
-        match crate::gp107_firmware::chip_dir() {
-            2 => concat!("nvidia/gp102/", $name, ".bin\0").as_bytes(),
-            4 => concat!("nvidia/gp104/", $name, ".bin\0").as_bytes(),
-            6 => concat!("nvidia/gp106/", $name, ".bin\0").as_bytes(),
-            _ => concat!("nvidia/gp107/", $name, ".bin\0").as_bytes(),
-        }
-    };
-}
-pub(crate) use gp107_file;
+use nv_rs_core::{gp10x_firmware_file, gpu::legacy_hal::chip::ChipId};
 
 struct Graphics {
     boot: FirmwareBytes,
@@ -298,16 +274,18 @@ impl PreparedFirmware {
 /// and an address space before starting SEC2 and must retain the prepared unload image.
 #[inline(never)]
 pub(crate) unsafe fn prepare(
+    chip: ChipId,
     pci: *mut c_void,
     shadow_address: u64,
     protected_address: u64,
     debug_device: bool,
 ) -> Result<PreparedFirmware, i32> {
-    unsafe { prepare_image(pci, shadow_address, protected_address, debug_device, None) }
+    unsafe { prepare_image(chip, pci, shadow_address, protected_address, debug_device, None) }
 }
 
 #[inline(never)]
 unsafe fn prepare_image(
+    chip: ChipId,
     pci: *mut c_void,
     shadow_address: u64,
     protected_address: u64,
@@ -318,19 +296,19 @@ unsafe fn prepare_image(
         let fecs = Graphics::request(
             pci,
             [
-                gp107_file!("gr/fecs_bl"),
-                gp107_file!("gr/fecs_inst"),
-                gp107_file!("gr/fecs_data"),
-                gp107_file!("gr/fecs_sig"),
+                gp10x_firmware_file!(chip, "gr/fecs_bl"),
+                gp10x_firmware_file!(chip, "gr/fecs_inst"),
+                gp10x_firmware_file!(chip, "gr/fecs_data"),
+                gp10x_firmware_file!(chip, "gr/fecs_sig"),
             ],
         )?;
         let gpccs = Graphics::request(
             pci,
             [
-                gp107_file!("gr/gpccs_bl"),
-                gp107_file!("gr/gpccs_inst"),
-                gp107_file!("gr/gpccs_data"),
-                gp107_file!("gr/gpccs_sig"),
+                gp10x_firmware_file!(chip, "gr/gpccs_bl"),
+                gp10x_firmware_file!(chip, "gr/gpccs_inst"),
+                gp10x_firmware_file!(chip, "gr/gpccs_data"),
+                gp10x_firmware_file!(chip, "gr/gpccs_sig"),
             ],
         )?;
         let (shadow, load_ucode) = if let Some(registers) = pmu {
@@ -345,9 +323,9 @@ unsafe fn prepare_image(
                 request_nvidia_acr(pci)?,
             )
         } else {
-            let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
-            let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
-            let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
+            let descriptor = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "sec2/desc-1"))?;
+            let image = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "sec2/image-1"))?;
+            let signature = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "sec2/sig-1"))?;
             let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize)?;
             let used = gp107_wpr::compose(
                 fecs.borrow(),
@@ -364,10 +342,10 @@ unsafe fn prepare_image(
             if used != REGION_BYTES {
                 return Err(-22);
             }
-            let load = FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?;
+            let load = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/ucode_load"))?;
             (shadow, LoadUcode::Linux(load))
         };
-        let load_boot = FirmwareBytes::request(pci, gp107_file!("acr/bl"))?;
+        let load_boot = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/bl"))?;
         let acr = load_ucode.parse(&load_boot)?;
         validate_acr_dma(&acr)?;
         let mut load = ImageBuffer::allocate(acr.image_size())?;
@@ -380,8 +358,8 @@ unsafe fn prepare_image(
         )
         .map_err(|_| -22)?;
 
-        let unload = FirmwareBytes::request(pci, gp107_file!("acr/ucode_unload"))?;
-        let unload_boot = FirmwareBytes::request(pci, gp107_file!("acr/unload_bl"))?;
+        let unload = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/ucode_unload"))?;
+        let unload_boot = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "acr/unload_bl"))?;
         let recovery = AcrFirmware::parse(unload.bytes(), unload_boot.bytes()).map_err(|_| -22)?;
         validate_acr_dma(&recovery)?;
         Ok(PreparedFirmware {
@@ -981,7 +959,7 @@ impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
 /// ACR cycle reads the WPR bounds. Nothing is touched when it is not locked. Unlike Nouveau,
 /// a locked region without the scrubber file is an error: the ACR cycle cannot run under it.
 #[inline(never)]
-pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease) -> Result<(), i32> {
+pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease, chip: ChipId) -> Result<(), i32> {
     use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
@@ -991,7 +969,7 @@ pub(crate) unsafe fn scrub_protected_video(lease: &GpuLease) -> Result<(), i32> 
         return Ok(());
     }
     drop(guard);
-    let blob = unsafe { FirmwareBytes::request(pci, gp107_file!("nvdec/scrubber"))? };
+    let blob = unsafe { FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "nvdec/scrubber"))? };
     let mut guard = unsafe { lease.lock_register_io()? };
     let mut io = ScrubIo { guard: &mut guard, error: -5 };
     let result = scrub::scrub(&mut io, blob.bytes());
@@ -2162,7 +2140,7 @@ pub(crate) fn prepare_runtime_clock(
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
     let board = unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses)? };
-    let firmware = unsafe { prepare_image(pci, shadow, protected, debug, Some(registers))? };
+    let firmware = unsafe { prepare_image(ChipId::Gp107, pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
