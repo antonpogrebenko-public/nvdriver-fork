@@ -1,0 +1,613 @@
+//! GP102 engine interrupts for the Pascal runtime on an MSI vector of the GPU's own.
+//!
+//! Adapted from dcr000's GP100 fix (`c32b2ccf`). Between `activate_legacy_runtime` and
+//! `deactivate_runtime_checked` in `adapter_start.rs` (`serve_gp107_runtime`, GP102 only):
+//! - allocates one MSI vector (`nv_rs_irq_prepare`);
+//! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and, with `gp102_events` bit 1,
+//!   GR's PMC stall bit (`0x160`);
+//! - top half clears non-stall sources, masks GR's stall bit and foreign enabled stall bits,
+//!   and re-arms MSI (`0x88704 = 0`);
+//! - IRQ thread runs `rmapi_node::service_gpu_interrupts` under a tried RM API node lock,
+//!   re-enables GR's stall bit once clear, and posts non-stall slots via
+//!   `nv_rs_rmapi_engine_events`.
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+
+use crate::ga10x_gsp;
+use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
+use nv_rs_core::gpu::gp102_nonstall::{self as ns, flags, mode, note, Bar0, Routing};
+
+unsafe extern "C" {
+    fn nv_rs_irq_prepare(
+        pci: *mut c_void,
+        allowed: u32,
+        max_vectors: u32,
+        ops: *const IrqCallbacks,
+        ctx: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
+    fn nv_rs_rmapi_engine_events_later();
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_gp102_events() -> u32;
+}
+
+const ENODEV: i32 = -19;
+const LOCK_TRIES: u32 = 2000;
+const MAX_GP102: usize = 8;
+
+struct Io(*mut c_void);
+
+impl Bar0 for Io {
+    fn rd(&mut self, offset: u32) -> u32 {
+        let mut v = u32::MAX;
+        unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut v) };
+        v
+    }
+    fn wr(&mut self, offset: u32, value: u32) {
+        unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
+    }
+}
+
+struct Entry {
+    pci: AtomicPtr<c_void>,
+    irq: AtomicPtr<c_void>,
+    gpu: AtomicU32,
+    routing: Routing,
+    owned_nonstall: u32,
+    owned_stall: u32,
+    nonstall: AtomicU32,
+    on: AtomicBool,
+    pending: AtomicU32,
+    stall_pending: AtomicBool,
+    stall_deferred: AtomicBool,
+    stall_parked: AtomicBool,
+    stall_off: AtomicBool,
+    stall_win_start: AtomicU64,
+    stall_win_count: AtomicU32,
+    tripped: AtomicBool,
+    trip_logged: AtomicBool,
+    first_logged: AtomicBool,
+    win_start: AtomicU64,
+    win_count: AtomicU32,
+    stuck: AtomicU32,
+    foreign: AtomicU32,
+    flags: AtomicU32,
+    seen: AtomicU32,
+    registered: AtomicU32,
+    irqs: AtomicU64,
+    posts: AtomicU64,
+    stall_serviced: AtomicU64,
+}
+
+struct Table([UnsafeCell<Entry>; MAX_GP102]);
+unsafe impl Sync for Table {}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
+    pci: AtomicPtr::new(core::ptr::null_mut()),
+    irq: AtomicPtr::new(core::ptr::null_mut()),
+    gpu: AtomicU32::new(0),
+    routing: Routing::NONE,
+    owned_nonstall: 0,
+    owned_stall: 0,
+    nonstall: AtomicU32::new(0),
+    on: AtomicBool::new(false),
+    pending: AtomicU32::new(0),
+    stall_pending: AtomicBool::new(false),
+    stall_deferred: AtomicBool::new(false),
+    stall_parked: AtomicBool::new(false),
+    stall_off: AtomicBool::new(false),
+    stall_win_start: AtomicU64::new(0),
+    stall_win_count: AtomicU32::new(0),
+    tripped: AtomicBool::new(false),
+    trip_logged: AtomicBool::new(false),
+    first_logged: AtomicBool::new(false),
+    win_start: AtomicU64::new(0),
+    win_count: AtomicU32::new(0),
+    stuck: AtomicU32::new(0),
+    foreign: AtomicU32::new(0),
+    flags: AtomicU32::new(0),
+    seen: AtomicU32::new(0),
+    registered: AtomicU32::new(0),
+    irqs: AtomicU64::new(0),
+    posts: AtomicU64::new(0),
+    stall_serviced: AtomicU64::new(0),
+});
+static GP102: Table = Table([EMPTY; MAX_GP102]);
+
+fn sat(v: u64) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+impl Entry {
+    fn pci(&self) -> *mut c_void {
+        self.pci.load(Ordering::Acquire)
+    }
+
+    fn clear_owned(&self, io: &mut Io) {
+        if self.owned_nonstall != 0 {
+            io.wr(ns::PMC_INTR_EN_CLEAR_NONSTALL, self.owned_nonstall);
+        }
+        if self.owned_stall != 0 {
+            io.wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall);
+        }
+    }
+
+    fn service_stall(&self) {
+        let gpu = self.gpu.load(Ordering::Acquire);
+        for _ in 0..ns::MAX_STALL_RETRIES {
+            if self.stall_off.load(Ordering::Acquire) || !self.on.load(Ordering::Acquire) {
+                return;
+            }
+            let (start, count, trip) = ns::stall_tick(
+                self.stall_win_start.load(Ordering::Relaxed),
+                self.stall_win_count.load(Ordering::Relaxed),
+                ga10x_gsp::now_ns(),
+            );
+            self.stall_win_start.store(start, Ordering::Relaxed);
+            self.stall_win_count.store(count, Ordering::Relaxed);
+            if trip {
+                self.stall_off.store(true, Ordering::Release);
+                self.stall_parked.store(true, Ordering::Release);
+                self.flags.fetch_or(flags::STALL_STORM, Ordering::Relaxed);
+                Io(self.pci()).wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall);
+                ga10x_gsp::error(
+                    self.pci(),
+                    b"gp102 events: GR stall service rate limit, off (GPU, limit, window ns, 0)\0",
+                    u64::from(gpu),
+                    u64::from(ns::STALL_LIMIT),
+                    ns::STORM_WINDOW_NS,
+                    0,
+                );
+                return;
+            }
+            let mut tries = 0u32;
+            loop {
+                if !self.on.load(Ordering::Acquire) {
+                    return;
+                }
+                if unsafe { nv_rs_rmapi_node_trylock() } != 0 {
+                    unsafe {
+                        crate::rmapi_node::service_gpu_interrupts(gpu);
+                        nv_rs_rmapi_node_unlock();
+                    }
+                    self.stall_serviced.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                tries += 1;
+                if tries > LOCK_TRIES {
+                    self.flags.fetch_or(flags::STALL_LOCK_BUSY, Ordering::Relaxed);
+                    self.stall_parked.store(true, Ordering::Release);
+                    self.stall_deferred.store(true, Ordering::Release);
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                    return;
+                }
+                ga10x_gsp::sleep_us(75);
+            }
+            self.stall_parked.store(true, Ordering::Release);
+            if self.rearm_stall() {
+                return;
+            }
+        }
+        self.flags.fetch_or(flags::STALL_PARKED, Ordering::Relaxed);
+    }
+
+    /// Re-enables a parked GR stall bit only once its PMC stall bit is clear.
+    /// Returns `true` when the bit is not left pending-parked.
+    fn rearm_stall(&self) -> bool {
+        if !self.stall_parked.load(Ordering::Acquire)
+            || self.stall_off.load(Ordering::Acquire)
+            || !self.on.load(Ordering::Acquire)
+            || self.tripped.load(Ordering::Acquire)
+            || self.owned_stall == 0
+        {
+            return true;
+        }
+        let mut io = Io(self.pci());
+        let pending = io.rd(ns::PMC_INTR_STALL);
+        if pending == u32::MAX || pending & self.owned_stall != 0 {
+            return false;
+        }
+        self.stall_parked.store(false, Ordering::Release);
+        io.wr(ns::PMC_INTR_EN_SET_STALL, self.owned_stall);
+        true
+    }
+
+    fn post(&self) {
+        let gpu = self.gpu.load(Ordering::Acquire);
+        let mut tries = 0u32;
+        loop {
+            let p = self.pending.swap(0, Ordering::AcqRel);
+            if p == 0 {
+                return;
+            }
+            let n = unsafe { nv_rs_rmapi_engine_events(gpu, p) };
+            if n >= 0 {
+                self.posts.fetch_add(1, Ordering::Relaxed);
+                self.registered.fetch_max(n as u32, Ordering::Relaxed);
+                if !self.first_logged.swap(true, Ordering::AcqRel) {
+                    ga10x_gsp::note(
+                        self.pci(),
+                        b"gp102 events: first post (GPU, slots, registered, interrupts)\0",
+                        u64::from(gpu),
+                        u64::from(p),
+                        n as u64,
+                        self.irqs.load(Ordering::Relaxed),
+                    );
+                }
+                continue;
+            }
+            self.pending.fetch_or(p, Ordering::AcqRel);
+            tries += 1;
+            if !self.on.load(Ordering::Acquire) {
+                return;
+            }
+            if tries > LOCK_TRIES {
+                self.flags.fetch_or(flags::POST_DEFERRED, Ordering::Relaxed);
+                unsafe { nv_rs_rmapi_engine_events_later() };
+                return;
+            }
+            ga10x_gsp::sleep_us(75);
+        }
+    }
+}
+
+unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
+    unsafe {
+        let e = &*ctx.cast::<Entry>();
+        e.on.store(false, Ordering::Release);
+        e.clear_owned(&mut Io(e.pci()));
+        0
+    }
+}
+
+unsafe extern "C" fn gp102_unmask(ctx: *mut c_void) -> i32 {
+    unsafe {
+        let e = &*ctx.cast::<Entry>();
+        let m = e.nonstall.load(Ordering::Acquire);
+        if e.tripped.load(Ordering::Acquire) || m | e.owned_stall == 0 {
+            return ENODEV;
+        }
+        e.on.store(true, Ordering::Release);
+        let mut io = Io(e.pci());
+        io.wr(ns::MSI_REARM, 0);
+        if m != 0 {
+            io.wr(ns::PMC_INTR_EN_SET_NONSTALL, m);
+        }
+        if e.owned_stall != 0
+            && !e.stall_parked.load(Ordering::Acquire)
+            && !e.stall_off.load(Ordering::Acquire)
+        {
+            io.wr(ns::PMC_INTR_EN_SET_STALL, e.owned_stall);
+        }
+        0
+    }
+}
+
+unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
+    unsafe {
+        let e = &*ctx.cast::<Entry>();
+        let pci = e.pci();
+        if pci.is_null() {
+            return NONE;
+        }
+        let mut io = Io(pci);
+        e.irqs.fetch_add(1, Ordering::Relaxed);
+        let (start, count, trip) = ns::storm_tick(
+            e.win_start.load(Ordering::Relaxed),
+            e.win_count.load(Ordering::Relaxed),
+            ga10x_gsp::now_ns(),
+        );
+        e.win_start.store(start, Ordering::Relaxed);
+        e.win_count.store(count, Ordering::Relaxed);
+        if trip && !e.tripped.swap(true, Ordering::AcqRel) {
+            e.clear_owned(&mut io);
+            e.nonstall.store(0, Ordering::Release);
+            e.flags.fetch_or(flags::TRIPPED, Ordering::Relaxed);
+        }
+        let (nonstall, stall) = if e.tripped.load(Ordering::Acquire) {
+            (0, 0)
+        } else if e.stall_off.load(Ordering::Acquire) {
+            (e.nonstall.load(Ordering::Acquire), 0)
+        } else {
+            (e.nonstall.load(Ordering::Acquire), e.owned_stall)
+        };
+        let t = ns::top(&mut io, &e.routing, nonstall, stall);
+        if t.stuck != 0 {
+            e.nonstall.fetch_and(!t.stuck, Ordering::AcqRel);
+            e.stuck.fetch_or(t.stuck, Ordering::Relaxed);
+        }
+        if t.foreign != 0 {
+            e.foreign.fetch_or(t.foreign, Ordering::Relaxed);
+        }
+        if t.slots != 0 {
+            e.pending.fetch_or(t.slots, Ordering::AcqRel);
+            e.seen.fetch_or(t.slots, Ordering::Relaxed);
+        }
+        if t.stall {
+            e.stall_pending.store(true, Ordering::Release);
+        }
+        io.wr(ns::MSI_REARM, 0);
+        let log_trip = e.tripped.load(Ordering::Acquire) && !e.trip_logged.load(Ordering::Acquire);
+        if t.slots != 0 || t.stall || log_trip {
+            WAKE_THREAD
+        } else if t.claimed {
+            HANDLED
+        } else {
+            NONE
+        }
+    }
+}
+
+unsafe extern "C" fn gp102_thread(ctx: *mut c_void, _vector: u32) {
+    unsafe {
+        let e = &*ctx.cast::<Entry>();
+        if e.tripped.load(Ordering::Acquire) {
+            if !e.trip_logged.swap(true, Ordering::AcqRel) {
+                ga10x_gsp::error(
+                    e.pci(),
+                    b"gp102 events: storm guard tripped, all off (GPU, interrupts, limit, window ns)\0",
+                    u64::from(e.gpu.load(Ordering::Relaxed)),
+                    e.irqs.load(Ordering::Relaxed),
+                    u64::from(ns::STORM_LIMIT),
+                    ns::STORM_WINDOW_NS,
+                );
+            }
+            return;
+        }
+        if e.stall_pending.swap(false, Ordering::AcqRel) {
+            e.service_stall();
+        }
+        if e.on.load(Ordering::Acquire) {
+            e.post();
+        }
+        if !e.rearm_stall() {
+            e.flags.fetch_or(flags::STALL_PARKED, Ordering::Relaxed);
+        }
+    }
+}
+
+static GP102_OPS: IrqCallbacks = IrqCallbacks {
+    mask: gp102_mask,
+    unmask: gp102_unmask,
+    top: gp102_top,
+    thread: gp102_thread,
+};
+
+fn find(pci: *mut c_void) -> Option<&'static mut Entry> {
+    GP102
+        .0
+        .iter()
+        .map(|cell| unsafe { &mut *cell.get() })
+        .find(|e| e.pci.load(Ordering::Acquire) == pci)
+}
+
+fn claim(pci: *mut c_void) -> Option<&'static mut Entry> {
+    for cell in GP102.0.iter() {
+        let e = unsafe { &mut *cell.get() };
+        if e.pci
+            .compare_exchange(
+                core::ptr::null_mut(),
+                pci,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Some(e);
+        }
+    }
+    None
+}
+
+fn reset(e: &mut Entry) {
+    e.irq.store(core::ptr::null_mut(), Ordering::Relaxed);
+    e.gpu.store(0, Ordering::Relaxed);
+    e.routing = Routing::NONE;
+    e.owned_nonstall = 0;
+    e.owned_stall = 0;
+    e.nonstall.store(0, Ordering::Relaxed);
+    e.on.store(false, Ordering::Relaxed);
+    e.pending.store(0, Ordering::Relaxed);
+    e.stall_pending.store(false, Ordering::Relaxed);
+    e.stall_deferred.store(false, Ordering::Relaxed);
+    e.stall_parked.store(false, Ordering::Relaxed);
+    e.stall_off.store(false, Ordering::Relaxed);
+    e.stall_win_start.store(0, Ordering::Relaxed);
+    e.stall_win_count.store(0, Ordering::Relaxed);
+    e.tripped.store(false, Ordering::Relaxed);
+    e.trip_logged.store(false, Ordering::Relaxed);
+    e.first_logged.store(false, Ordering::Relaxed);
+    e.win_start.store(0, Ordering::Relaxed);
+    e.win_count.store(0, Ordering::Relaxed);
+    e.stuck.store(0, Ordering::Relaxed);
+    e.foreign.store(0, Ordering::Relaxed);
+    e.flags.store(0, Ordering::Relaxed);
+    e.seen.store(0, Ordering::Relaxed);
+    e.registered.store(0, Ordering::Relaxed);
+    e.irqs.store(0, Ordering::Relaxed);
+    e.posts.store(0, Ordering::Relaxed);
+    e.stall_serviced.store(0, Ordering::Relaxed);
+}
+
+fn release(e: &mut Entry) {
+    reset(e);
+    e.pci.store(core::ptr::null_mut(), Ordering::Release);
+}
+
+fn errno_note(rc: i32) -> u32 {
+    0x8000_0000 | rc.unsigned_abs()
+}
+
+#[inline(never)]
+pub(crate) fn start(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let want = unsafe { nv_rs_gp102_events() };
+    if want & (mode::NONSTALL | mode::GR_STALL) == 0 {
+        unsafe { nv_rs_bringup_note(pci, note::START, 1) };
+        return;
+    }
+    let gpu = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu == u32::MAX {
+        unsafe { nv_rs_bringup_note(pci, note::START, errno_note(ENODEV)) };
+        return;
+    }
+    if find(pci).is_some() {
+        return;
+    }
+    let Some(e) = claim(pci) else {
+        unsafe { nv_rs_bringup_note(pci, note::START, 3) };
+        return;
+    };
+    reset(e);
+    e.gpu.store(gpu, Ordering::Release);
+    let mut io = Io(pci);
+    e.routing = Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), ns::GP102_CE_PRESENT);
+    e.owned_nonstall = if want & mode::NONSTALL != 0 {
+        e.routing.nonstall_mask()
+    } else {
+        0
+    };
+    e.owned_stall = if want & mode::GR_STALL != 0 {
+        e.routing.gr_stall_mask()
+    } else {
+        0
+    };
+    e.nonstall.store(e.owned_nonstall, Ordering::Release);
+    let ce = [0u32, 1, 2, 3].map(|i| io.rd(ns::CE_INTR_ENABLE + ns::CE_STRIDE * i));
+    let en0 = io.rd(ns::PMC_INTR_EN_STALL);
+    unsafe {
+        nv_rs_bringup_note(pci, note::NONSTALL_MASK, e.owned_nonstall);
+        nv_rs_bringup_note(pci, note::STALL_MASK, e.owned_stall);
+        nv_rs_bringup_note(pci, note::EN_STALL_BEFORE, en0);
+        nv_rs_bringup_note(pci, note::EN_NONSTALL_BEFORE, io.rd(ns::PMC_INTR_EN_NONSTALL));
+        nv_rs_bringup_note(
+            pci,
+            note::SOURCE_ENABLES,
+            ns::pack_source_enables(io.rd(ns::GR_NONSTALL_ENABLE), ce),
+        );
+    }
+    if e.owned_nonstall | e.owned_stall == 0 {
+        unsafe { nv_rs_bringup_note(pci, note::START, 2) };
+        release(e);
+        return;
+    }
+    let mut irq = core::ptr::null_mut();
+    let ctx = (e as *mut Entry).cast::<c_void>();
+    let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GP102_OPS, ctx, &mut irq) };
+    if rc != 0 || irq.is_null() {
+        let rc = if rc != 0 { rc } else { ENODEV };
+        unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
+        release(e);
+        return;
+    }
+    e.irq.store(irq, Ordering::Release);
+    let rc = unsafe { nv_rs_irq_arm(irq) };
+    if rc != 0 {
+        e.irq.store(core::ptr::null_mut(), Ordering::Release);
+        let closed = unsafe { nv_rs_irq_close(irq) };
+        e.clear_owned(&mut io);
+        unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
+        if closed == 0 {
+            release(e);
+        }
+        return;
+    }
+    unsafe { nv_rs_bringup_note(pci, note::START, 0) };
+    ga10x_gsp::note(
+        pci,
+        b"gp102 events: on (GPU, non-stall mask, GR stall mask, PMC_INTR_EN(0) before)\0",
+        u64::from(gpu),
+        u64::from(e.owned_nonstall),
+        u64::from(e.owned_stall),
+        u64::from(en0),
+    );
+}
+
+#[inline(never)]
+pub(crate) fn stop(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    let Some(e) = find(pci) else {
+        return;
+    };
+    e.on.store(false, Ordering::Release);
+    let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    let closed = if irq.is_null() {
+        0
+    } else {
+        unsafe { nv_rs_irq_close(irq) }
+    };
+    let mut io = Io(pci);
+    e.clear_owned(&mut io);
+    let mut fl = e.flags.load(Ordering::Relaxed);
+    if e.stall_parked.load(Ordering::Relaxed) {
+        fl |= flags::STALL_PARKED;
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, note::IRQS, sat(e.irqs.load(Ordering::Relaxed)));
+        nv_rs_bringup_note(pci, note::POSTS, sat(e.posts.load(Ordering::Relaxed)));
+        nv_rs_bringup_note(
+            pci,
+            note::SEEN,
+            ns::pack_seen(e.seen.load(Ordering::Relaxed), e.registered.load(Ordering::Relaxed)),
+        );
+        nv_rs_bringup_note(
+            pci,
+            note::STALL_SERVICED,
+            sat(e.stall_serviced.load(Ordering::Relaxed)),
+        );
+        nv_rs_bringup_note(pci, note::FLAGS, fl);
+        nv_rs_bringup_note(pci, note::STUCK, e.stuck.load(Ordering::Relaxed));
+        nv_rs_bringup_note(pci, note::FOREIGN, e.foreign.load(Ordering::Relaxed));
+        nv_rs_bringup_note(pci, note::EN_NONSTALL_AFTER, io.rd(ns::PMC_INTR_EN_NONSTALL));
+        nv_rs_bringup_note(pci, note::EN_STALL_AFTER, io.rd(ns::PMC_INTR_EN_STALL));
+    }
+    ga10x_gsp::note(
+        pci,
+        b"gp102 events: off (close rc, interrupts, posts, GR stall services)\0",
+        closed as u64,
+        e.irqs.load(Ordering::Relaxed),
+        e.posts.load(Ordering::Relaxed),
+        e.stall_serviced.load(Ordering::Relaxed),
+    );
+    if closed == 0 {
+        release(e);
+    }
+}
+
+/// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
+pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
+    for cell in GP102.0.iter() {
+        let e = unsafe { &*cell.get() };
+        if e.pci().is_null() || !e.on.load(Ordering::Acquire) {
+            continue;
+        }
+        let gpu = e.gpu.load(Ordering::Acquire);
+        if e.stall_deferred.swap(false, Ordering::AcqRel)
+            && !e.tripped.load(Ordering::Acquire)
+            && !e.stall_off.load(Ordering::Acquire)
+        {
+            unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
+            e.stall_serviced.fetch_add(1, Ordering::Relaxed);
+        }
+        let p = e.pending.swap(0, Ordering::AcqRel);
+        if p != 0 {
+            post_now(gpu, p);
+            e.posts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}

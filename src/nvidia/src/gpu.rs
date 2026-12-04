@@ -80,6 +80,7 @@ pub mod gm107_clock;
 pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_inforom;
+pub mod gp102_nonstall;
 pub mod gp106_acr;
 pub mod gp106_acr_verify;
 pub mod gp106_early;

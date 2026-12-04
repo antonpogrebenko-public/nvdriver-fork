@@ -101,6 +101,7 @@ bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
 bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
 bool nv_rs_gp107_pmu_runtime_clock_control(void);
 void nv_rs_runtime_stop_from_worker(struct nv_rs_pci *pci);
+unsigned int nv_rs_gp102_events(void);
 void nv_rs_runtime_set_clock_available(struct nv_rs_pci *pci, bool available);
 bool nv_rs_runtime_clock_mmio_allowed(struct nv_rs_pci *pci);
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci);
