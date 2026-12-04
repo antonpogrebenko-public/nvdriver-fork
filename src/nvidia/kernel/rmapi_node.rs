@@ -2685,7 +2685,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06;
+        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de;
         let read_nafll_khz = |reg: u64| -> Option<u32> {
             let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
             nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
