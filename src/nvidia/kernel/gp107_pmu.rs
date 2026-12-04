@@ -1496,7 +1496,7 @@ impl ClockHardware {
 
     #[inline(never)]
     fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        let packet = self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] = self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         self.raised = false;
         let fll = self.fll.bytes();
         let vid = &self.vid;

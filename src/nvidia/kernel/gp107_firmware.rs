@@ -2537,7 +2537,7 @@ impl ActiveAcrCycle {
         fb_bytes: u64,
         encoder_bytes: usize,
         owner_lease: GpuLease,
-        pmu_baseline: Option<[u32; 10]>,
+        pmu_baseline: Option<pmu::ClockState>,
     ) -> Result<(), Gp107ClockRunError> {
         let staged = core::mem::ManuallyDrop::new(Self::prepare(
             firmware,
