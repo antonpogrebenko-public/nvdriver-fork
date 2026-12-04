@@ -9,6 +9,8 @@ use nv_rs_core::gpu::pascal_sm_order::{
     MAX_TPCS_PER_GPC,
 };
 use nv_rs_core::rmapi::gpu::GrFloorsweeping;
+use nv_rs_core::gpu::gp10x_gr_buffers;
+pub(crate) use gp10x_gr_buffers::{BUNDLE_BYTES, PAGEPOOL_BYTES};
 
 const FIFO_ACCESS: u32 = 0x400500;
 const FIFO_ACCESS_ENABLE: u32 = 0x0001_0001;
@@ -63,7 +65,7 @@ impl NonContextInit {
     pub(crate) fn initialize(
         &self,
         guard: &mut LockedGpuRegisters,
-    ) -> Result<(GrFloorsweeping, PesMasks), i32> {
+    ) -> Result<(GrFloorsweeping, PesMasks, usize), i32> {
         let fifo_access = super::gp107_firmware::read_pri_status(guard, FIFO_ACCESS)?;
         guard.write(FIFO_ACCESS, fifo_access & !FIFO_ACCESS_ENABLE)?;
         let result = self.program(guard);
@@ -73,7 +75,10 @@ impl NonContextInit {
         result
     }
 
-    fn program(&self, guard: &mut LockedGpuRegisters) -> Result<(GrFloorsweeping, PesMasks), i32> {
+    fn program(
+        &self,
+        guard: &mut LockedGpuRegisters,
+    ) -> Result<(GrFloorsweeping, PesMasks, usize), i32> {
         let fb_mmu = super::gp107_firmware::read_pri_status(guard, HUB_MMU_CONTROL)?;
         guard.write(GPC_MMU_CONTROL, fb_mmu & 0xf000_1fff)?;
         guard.write(0x418890, 0)?;
@@ -111,7 +116,11 @@ impl NonContextInit {
         guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topology.initialize_exceptions(guard)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_004d, rows.len() as u32) };
-        Ok((topology.floorsweeping(), topology.pes_masks()))
+        Ok((
+            topology.floorsweeping(),
+            topology.pes_masks(),
+            gp10x_gr_buffers::golden_bytes(topology.attr_bytes()),
+        ))
     }
 }
 
@@ -142,14 +151,16 @@ fn chip_gr() -> ChipGr {
 }
 
 const MAX_PPCS: usize = MAX_PES_PER_GPC;
-const ATTR_RECORD_BYTES: u32 = 32;
-pub(crate) const BUNDLE_BYTES: u32 = 0x3000;
-pub(crate) const PAGEPOOL_BYTES: u32 = 0x20000;
-/// Bundle + pagepool + attribute buffer, measured: GP107 0x162000; 10-TPC GP106 0x22ac00; 15-TPC GP104
-/// (GTX 1070) 0x32ea00; 28-TPC GP102 (GTX 1080 Ti) 0x60a400. One size for all chips keeps the scratch
-/// layout fixed, and the whole mapping (context area + this) must stay within the 5 leaf page tables
-/// instance_image builds (10 MiB).
-pub(crate) const GOLDEN_BUFFER_BYTES: usize = 0x610000;
+// Reserve before GR initialization using the largest topology the reader accepts.
+const fn maximum_golden_bytes(chip: ChipGr) -> usize {
+    gp10x_gr_buffers::golden_bytes(gp10x_gr_buffers::attribute_bytes(
+        chip.alpha_max, chip.gfxp, chip.gpc_nr, chip.ppc_nr as u32,
+        chip.gpc_nr * chip.tpc_nr, chip.tpc_nr,
+    ))
+}
+pub(crate) const GOLDEN_BUFFER_BYTES: usize = maximum_golden_bytes(GP102_GR);
+const _: () = assert!(maximum_golden_bytes(GP107_GR) <= GOLDEN_BUFFER_BYTES);
+const _: () = assert!(maximum_golden_bytes(GP104_GR) <= GOLDEN_BUFFER_BYTES);
 const IDLE_TIMEOUT: u32 = 0x404154;
 
 struct GoldenInit {
@@ -516,9 +527,10 @@ impl Topology {
     /// gp102_grctx_generate_attrib_cb_size
     fn attr_bytes(&self) -> u32 {
         let c = chip_gr();
-        let size = c.alpha_max * u32::from(self.tpc_total)
-            + u32::from(self.gpcs) * c.gfxp * c.ppc_nr as u32 * u32::from(self.ppc_tpc_max);
-        (size * ATTR_RECORD_BYTES).next_multiple_of(128)
+        gp10x_gr_buffers::attribute_bytes(
+            c.alpha_max, c.gfxp, u32::from(self.gpcs), c.ppc_nr as u32,
+            u32::from(self.tpc_total), u32::from(self.ppc_tpc_max),
+        )
     }
 
     /// pagepool + bundle (gm107) + attrib_cb (gp100) + attrib (gp102) + unkn (gk104).
