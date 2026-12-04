@@ -105,6 +105,7 @@ pub mod gp107_clock_vfe;
 pub mod gp107_clock_vin;
 pub mod gp107_pmu_init;
 pub mod gp107_sec2;
+pub mod gp107_userd;
 pub mod gp107_voltage;
 pub mod gp107_wpr;
 pub mod gp10x_gr_buffers;
