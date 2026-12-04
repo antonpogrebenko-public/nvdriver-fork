@@ -1057,6 +1057,12 @@ fn wpr_bounds_with_restore(
             let selector = 2 + 2 * offset as u32;
             *lo = wpr_address(select_wpr(guard, selector)?);
             *hi = wpr_address(select_wpr(guard, selector + 1)?);
+            // Stock RM treats an inverted range as disabled. Normalize it so
+            // the VBIOS and ACR unload can use different disabled bounds.
+            if *hi < *lo {
+                *lo = 0;
+                *hi = 0;
+            }
         }
         Ok(bounds)
     })();
