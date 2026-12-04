@@ -240,7 +240,7 @@ u32 nv_rs_gp10x_mclk_p0_gen(void)
 }
 static unsigned int gp10x_fan_pmu = 0;
 module_param(gp10x_fan_pmu, uint, 0644);
-MODULE_PARM_DESC(gp10x_fan_pmu, "Enable GP102 PMU fan curve control via unit 0x12 (0=off, 1=enabled)");
+MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12)");
 u32 nv_rs_gp10x_fan_pmu(void) { return READ_ONCE(gp10x_fan_pmu); }
 static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
@@ -1674,6 +1674,33 @@ void nv_rs_open_trace(const char *where)
     if (!READ_ONCE(open_trace))
         return;
     pr_info("nvidia_rs: open-trace: %s\n", where);
+}
+void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
+                           u8 class_id, u32 surface_offset, const u8 *data, size_t len)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    size_t nonzero_len = len;
+    size_t off;
+
+    if (!dev || !data)
+        return;
+
+    while (nonzero_len > 0 && data[nonzero_len - 1] == 0)
+        nonzero_len--;
+
+    dev_info(dev,
+             "gp10x_fan dry-run (unit 0x12 skipped): pci=0x%08x pwm_cfg0=0x%08x therm_ref=0x%08x class=0x%02x surface=0x%06x bytes=0x%zx nonzero=0x%zx\n",
+             pci_id, pwm_cfg0, therm_ref, class_id, surface_offset, len, nonzero_len);
+
+    for (off = 0; off < nonzero_len; off += 16) {
+        size_t chunk = (len - off < 16) ? (len - off) : 16;
+        dev_info(dev, "gp10x_fan 0x%02x +%04zx: %*ph\n",
+                 class_id, off, (int)chunk, data + off);
+    }
+    if (off < len) {
+        dev_info(dev, "gp10x_fan 0x%02x +%04zx..+%04zx: all zero\n",
+                 class_id, off, len);
+    }
 }
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {

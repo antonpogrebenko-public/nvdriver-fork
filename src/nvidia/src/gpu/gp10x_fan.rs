@@ -32,6 +32,13 @@ pub const POLICY_SCRATCH_BYTES: usize = POLICY_OBJECT_BYTES;
 pub const PWM_CONFIG_REG: u32 = 0x0010_eb10;
 pub const EXPECTED_PWM_CONFIG: u32 = 0x1900_03e8;
 pub const PWM_PERIOD_MASK: u32 = 0x1fff;
+pub const PWM_CONFIG_FLAGS_MASK: u32 = !PWM_PERIOD_MASK;
+pub const EXPECTED_PWM_CONFIG_FLAGS: u32 = EXPECTED_PWM_CONFIG & PWM_CONFIG_FLAGS_MASK;
+/// Plausible live SCI fan PWM period bounds at 27 MHz XTAL: 540..=2700 (50 kHz..=10 kHz),
+/// bracketing the 21-28 kHz 4-wire PWM spec and both observed 1000 (27 kHz) and 1080 (25 kHz)
+/// periods while rejecting 0, coarse dividers, and saturated 0x1fff.
+pub const MIN_PWM_PERIOD: u32 = 540;
+pub const MAX_PWM_PERIOD: u32 = 2700;
 pub const THERM_REF_REG: u32 = 0x0002_04b0;
 pub const EXPECTED_THERM_REF: u32 = 0x0000_0060;
 
@@ -51,8 +58,28 @@ const POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM: u8 = 0x01;
 
 const DCB_GPIO_FUNC_FAN: u8 = 0x09;
 const PWM_SOURCE_SCI_FAN: u32 = 0x0a;
-const SCI_FAN_CLOCK_HZ: u32 = 27_000_000;
 const COOLER_SCALING_UNITY_SFXP4_12: u16 = 0x1000;
+
+/// Operating mode selected by the `gp10x_fan_pmu` module parameter:
+/// - `0`: off (do not touch PMU unit `0x12`)
+/// - `1`: parse VBIOS, build cooler/policy payloads, and upload/load via PMU unit `0x12`
+/// - `2`: dry-run (parse VBIOS, build and log both payloads in full hex; send nothing to unit `0x12`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FanPmuMode {
+    Off,
+    Enable,
+    DryRun,
+}
+
+impl FanPmuMode {
+    pub fn from_param(value: u32) -> Self {
+        match value {
+            1 => Self::Enable,
+            2 => Self::DryRun,
+            _ => Self::Off,
+        }
+    }
+}
 
 /// Diagnostic code emitted via `io.note(0x4c47_0220, reason as u32)` on clean refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,9 +144,17 @@ pub fn is_supported_device(pci_id: u32) -> bool {
     pci_id == PCI_ID_GTX_1080_TI
 }
 
+pub fn is_sane_pwm_period(pwm_period: u32) -> bool {
+    pwm_period != 0
+        && (pwm_period & !PWM_PERIOD_MASK) == 0
+        && (MIN_PWM_PERIOD..=MAX_PWM_PERIOD).contains(&pwm_period)
+}
+
 pub fn registers_match(pwm_cfg0: u32, therm_ref: u32) -> bool {
     let therm_bus_err = therm_ref == u32::MAX || (therm_ref & 0xfff0_0000) == 0xbad0_0000;
-    pwm_cfg0 == EXPECTED_PWM_CONFIG && !therm_bus_err && (1..=0xff).contains(&therm_ref)
+    let flags_ok = (pwm_cfg0 & PWM_CONFIG_FLAGS_MASK) == EXPECTED_PWM_CONFIG_FLAGS;
+    let period = pwm_cfg0 & PWM_PERIOD_MASK;
+    flags_ok && is_sane_pwm_period(period) && !therm_bus_err && (1..=0xff).contains(&therm_ref)
 }
 
 fn le16(bytes: &[u8], off: usize) -> u16 {
@@ -310,7 +345,7 @@ impl FanTables {
             || offset != 0
             || pwm_func != DCB_GPIO_FUNC_FAN
             || pwm_freq == 0
-            || SCI_FAN_CLOCK_HZ / pwm_freq != pwm_period
+            || !is_sane_pwm_period(pwm_period)
             || rpm_min > rpm_max
             || rpm_max == 0
             || flags1 != 0
@@ -728,6 +763,93 @@ mod tests {
         assert_eq!(le32(&policy, 0x50), 0x42ab);
     }
 
+    /// Exact Fan Cooler Table v1.0 bytes from ASUS GTX 1080 Ti (`1043:85f1`, VBIOS `86.02.39.00.54`).
+    const ASUS_VBIOS_COOLER_TABLE: [u8; 30] = [
+        0x10, 0x04, 0x1a, 0x01, 0x02, 0x00, 0x00, 0x64, 0x3d, 0x02, 0x00, 0x10, 0x00, 0x00, 0x09,
+        0xa8, 0x61, 0x00, 0x00, 0x00, 0x42, 0x0e, 0x85, 0x0b, 0x88, 0x13, 0x00, 0x64, 0x00, 0x00,
+    ];
+
+    /// Fan Policy Table v1.0 bytes from ASUS GTX 1080 Ti (`1043:85f1`, VBIOS `86.02.39.00.54`);
+    /// entry offsets `0x22..=0x2f` are the reported zero fan-stop bytes.
+    const ASUS_VBIOS_POLICY_TABLE: [u8; 58] = [
+        0x10, 0x05, 0x35, 0x01, 0x00, 0x01, 0x01, 0x00, 0xc8, 0x00, 0x42, 0x00, 0xbe, 0xff, 0x23,
+        0x2b, 0x0a, 0x01, 0x00, 0x02, 0x80, 0x00, 0x00, 0x24, 0x30, 0x00, 0xc0, 0x06, 0x00, 0x00,
+        0x00, 0x07, 0x52, 0x03, 0xc0, 0x08, 0xa4, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn asus_1080ti_vbios_fixture_parses_live_period_and_policy() {
+        let rom = build_synthetic_rom(
+            &ASUS_VBIOS_COOLER_TABLE,
+            &ASUS_VBIOS_POLICY_TABLE,
+            &OUR_GPIO_ENTRIES,
+        );
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+
+        assert_eq!(tables.cooler.pwm_period, 1000);
+        assert_eq!(tables.cooler.rpm_min, 0);
+        assert_eq!(tables.cooler.rpm_max, 3650);
+        assert_eq!(tables.cooler.tach_pin, 0x0d);
+        assert!(tables.cooler.pwm_inverted);
+
+        assert_eq!(tables.policy.pwm_low_pct, 0);
+        assert_eq!(tables.policy.pwm_mid_pct, 36);
+        assert_eq!(tables.policy.pwm_high_pct, 48);
+        assert_eq!(tables.policy.tj_low, 54 * 32);
+        assert_eq!(tables.policy.tj_mid, 56 * 32);
+        assert_eq!(tables.policy.tj_high, 70 * 32);
+        assert_eq!(tables.policy.rpm_low, 0);
+        assert_eq!(tables.policy.rpm_mid, 850);
+        assert_eq!(tables.policy.rpm_high, 1700);
+        assert_eq!(tables.policy.fan_stop_power_topology_idx, 0xff);
+
+        let mut cooler = std::vec![0xaa; COOLER_GROUP_BYTES];
+        tables.serialize_cooler(&mut cooler).unwrap();
+        assert_eq!(le32(&cooler, 0x20), 3650);
+        assert_eq!(le32(&cooler, 0x2c), 1000);
+        assert_eq!(le32(&cooler, 0x30), EXPECTED_THERM_REF);
+        assert_eq!(cooler[0x44], 1);
+        assert_eq!(le32(&cooler, 0x48), 0x0b85);
+
+        let mut policy = std::vec![0xaa; POLICY_GROUP_BYTES];
+        tables.serialize_policy(&mut policy).unwrap();
+        assert_eq!(le32(&policy, 0x38), 56 << 8);
+        assert_eq!(le32(&policy, 0x3c), pct_to_ufxp16_16(36));
+        assert_eq!(le32(&policy, 0x40), 850);
+        let pwm_mid = pct_to_ufxp16_16(36);
+        let pwm_high = pct_to_ufxp16_16(48);
+        let expected_pwm_slope0 = ((((u64::from(pwm_mid) << 8) + 256) / 512) as u32) << 8;
+        let expected_pwm_slope1 =
+            ((((u64::from(pwm_high - pwm_mid) << 8) + 1792) / 3584) as u32) << 8;
+        let expected_rpm_slope0 = (((850u64 << 16) + 256) / 512) as u32;
+        let expected_rpm_slope1 = (((850u64 << 16) + 1792) / 3584) as u32;
+        assert_eq!(le32(&policy, 0x44), expected_pwm_slope0);
+        assert_eq!(le32(&policy, 0x48), expected_rpm_slope0);
+        assert_eq!(le32(&policy, 0x4c), expected_pwm_slope1);
+        assert_eq!(le32(&policy, 0x50), expected_rpm_slope1);
+        assert_eq!(policy[0x70], 0xff);
+        assert!(policy[0x71..].iter().all(|&b| b == 0));
+
+        // Live period 1080 (25 kHz at 27 MHz) is preserved directly without inventing a period.
+        let tables_1080 = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG_FLAGS | 1080,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        assert_eq!(tables_1080.cooler.pwm_period, 1080);
+        tables_1080.serialize_cooler(&mut cooler).unwrap();
+        assert_eq!(le32(&cooler, 0x2c), 1080);
+    }
+
     #[test]
     fn structural_gates_refuse_unexpected_boards() {
         let base_rom = build_synthetic_rom(
@@ -745,14 +867,49 @@ mod tests {
             ),
             Err(FanRefusal::UnsupportedDevice)
         );
+        // Wrong upper PWM config flags, out-of-range live periods, or bus error refuse cleanly.
+        for bad_pwm_cfg0 in [
+            0x1800_03e8,
+            EXPECTED_PWM_CONFIG_FLAGS,
+            EXPECTED_PWM_CONFIG_FLAGS | (MIN_PWM_PERIOD - 1),
+            EXPECTED_PWM_CONFIG_FLAGS | (MAX_PWM_PERIOD + 1),
+            EXPECTED_PWM_CONFIG_FLAGS | PWM_PERIOD_MASK,
+            0xbadf_03e8,
+        ] {
+            assert_eq!(
+                FanTables::from_rom(
+                    &base_rom,
+                    PCI_ID_GTX_1080_TI,
+                    bad_pwm_cfg0,
+                    EXPECTED_THERM_REF
+                ),
+                Err(FanRefusal::RegisterMismatch),
+                "expected RegisterMismatch for pwm_cfg0={bad_pwm_cfg0:#x}"
+            );
+        }
+        assert!(!is_sane_pwm_period(0));
+        assert!(!is_sane_pwm_period(MIN_PWM_PERIOD - 1));
+        assert!(is_sane_pwm_period(MIN_PWM_PERIOD));
+        assert!(is_sane_pwm_period(1000));
+        assert!(is_sane_pwm_period(1080));
+        assert!(is_sane_pwm_period(MAX_PWM_PERIOD));
+        assert!(!is_sane_pwm_period(MAX_PWM_PERIOD + 1));
+        assert!(!is_sane_pwm_period(PWM_PERIOD_MASK));
+        assert!(!is_sane_pwm_period(PWM_PERIOD_MASK + 1));
+
+        // Zero table PWM frequency refuses cleanly in cooler parsing.
+        let mut zero_freq = OUR_VBIOS_COOLER_TABLE;
+        zero_freq[4 + 0x0b..4 + 0x0e].copy_from_slice(&[0, 0, 0]);
+        let rom_zero_freq =
+            build_synthetic_rom(&zero_freq, &OUR_VBIOS_POLICY_TABLE, &OUR_GPIO_ENTRIES);
         assert_eq!(
             FanTables::from_rom(
-                &base_rom,
+                &rom_zero_freq,
                 PCI_ID_GTX_1080_TI,
-                0x1900_03ea,
+                EXPECTED_PWM_CONFIG,
                 EXPECTED_THERM_REF
             ),
-            Err(FanRefusal::RegisterMismatch)
+            Err(FanRefusal::CoolerEntry)
         );
         assert_eq!(
             FanTables::from_rom(&base_rom, PCI_ID_GTX_1080_TI, EXPECTED_PWM_CONFIG, 0),
@@ -831,5 +988,14 @@ mod tests {
         assert_eq!(unload[1], UNIT_FAN);
         assert_eq!(unload[2], FUNC_LOAD);
         assert_eq!(unload[0x10], 0);
+    }
+
+    #[test]
+    fn fan_pmu_mode_decodes_param_values() {
+        assert_eq!(FanPmuMode::from_param(0), FanPmuMode::Off);
+        assert_eq!(FanPmuMode::from_param(1), FanPmuMode::Enable);
+        assert_eq!(FanPmuMode::from_param(2), FanPmuMode::DryRun);
+        assert_eq!(FanPmuMode::from_param(3), FanPmuMode::Off);
+        assert_eq!(FanPmuMode::from_param(u32::MAX), FanPmuMode::Off);
     }
 }

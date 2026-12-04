@@ -865,9 +865,12 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
     int clamped = pwm < 0 ? -1 : (pwm > 255 ? 255 : pwm);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
-        if (READ_ONCE(slot->in_use) && READ_ONCE(slot->gpu_id) == gpu_id) {
-            atomic_set(&slot->fan_pwm, clamped);
-            return;
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+                atomic_set(&slot->fan_pwm, clamped);
+                return;
+            }
         }
     }
 }
