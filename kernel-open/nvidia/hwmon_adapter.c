@@ -992,6 +992,40 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
     }
 }
 
+void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz)
+{
+    int i;
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                u32 mask;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                slot->mirror_seq++;
+                mask = (u32)atomic_read(&slot->valid_mask);
+                mask &= ~(NV_RS_HWMON_VALID_POWER | NV_RS_HWMON_VALID_VOLT);
+                atomic64_set(&slot->power_uw, (s64)power_mw * 1000LL);
+                atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
+                if (power_mw > 0)
+                    mask |= NV_RS_HWMON_VALID_POWER;
+                if (volt_uv >= 1000u)
+                    mask |= NV_RS_HWMON_VALID_VOLT;
+                if (gpc_mhz != U32_MAX) {
+                    atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
+                    mask &= ~NV_RS_HWMON_VALID_GPC_CLK;
+                    if (gpc_mhz > 0)
+                        mask |= NV_RS_HWMON_VALID_GPC_CLK;
+                }
+                atomic_set(&slot->valid_mask, (int)mask);
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
     int i;

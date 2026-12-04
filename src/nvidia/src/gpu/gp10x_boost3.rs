@@ -95,6 +95,12 @@ pub const MIN_THERMAL_TARGET_C: u32 = 65;
 pub const BOOST3_TICK_INTERVAL_NS: u64 = 200_000_000;
 /// Periodic PMU VFE `V_rel(T)` + VF curve refresh interval.
 pub const BOOST3_CURVE_REFRESH_NS: u64 = 1_000_000_000;
+/// Consecutive telemetry/RPC failures before latching at rated for the rest of the context.
+pub const BOOST3_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Total telemetry/RPC failures in a single context before latching at rated until context close.
+pub const BOOST3_MAX_SESSION_FAILURES: u32 = 5;
+/// Consecutive valid samples required to resume boosting after a transient failure.
+pub const BOOST3_RECOVERY_GOOD_SAMPLES: u32 = 2;
 
 pub const MAX_LADDER_POINTS: usize = 48;
 
@@ -123,6 +129,133 @@ impl Boost3Mode {
         } else {
             Self::Off
         }
+    }
+}
+
+/// Test-only fault injection selector (`gp10x_boost3_inject_fault` module param).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Boost3InjectFault {
+    Off = 0,
+    PowerRpcOnce = 1,
+    PowerRpcRepeat = 2,
+    PowerImplausible = 3,
+    TransitionNotSupportedOnce = 4,
+    PowerRpcAndTransitionNotSupportedOnce = 5,
+}
+
+impl Boost3InjectFault {
+    pub const fn from_param(value: u32) -> Self {
+        match value {
+            1 => Self::PowerRpcOnce,
+            2 => Self::PowerRpcRepeat,
+            3 => Self::PowerImplausible,
+            4 => Self::TransitionNotSupportedOnce,
+            5 => Self::PowerRpcAndTransitionNotSupportedOnce,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Fault classification recorded by the Boost 3.0 fail-closed policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Boost3FaultKind {
+    None = 0,
+    PowerRpcError = 1,
+    PowerImplausible = 2,
+    TempUnavailable = 3,
+    CurveRefreshError = 4,
+    TransitionError = 6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Boost3StepOutcome {
+    pub target_idx: usize,
+    pub fail_closed: bool,
+    pub latched: bool,
+    pub newly_latched: bool,
+    pub recovered: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailClosedOutcome {
+    AlreadyAtRated,
+    SteppedToRated,
+    SteppedToRatedTwoPhase(NvStatus),
+    RestoredToBaseline(NvStatus),
+    Failed { err: NvStatus, clocks_lowered: bool },
+}
+
+/// Execute the escalating fail-closed step-down sequence when power/thermal telemetry or a
+/// transition RPC fails while boosted above the rated operating point:
+/// 1. Normal transition to `rated` (descending clocks, then rated voltage).
+/// 2. Two-phase fallback: lower clocks to `rated.clocks` at `current.rail`, then lower rail to `rated.rail`.
+/// 3. Last resort: `restore_baseline` (safe P8 idle clocks/voltage, plus MCLK P8 if active).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_fail_closed_step_down<C, T, F, V, R, P>(
+    ctx: &mut C,
+    current: &mut OperatingPoint,
+    rated: OperatingPoint,
+    is_transport_failed: P,
+    mut transition: T,
+    mut set_fll_at_current_rail: F,
+    mut set_rated_voltage: V,
+    mut restore_baseline: R,
+) -> FailClosedOutcome
+where
+    P: Fn(&C) -> bool,
+    T: FnMut(&mut C, OperatingPoint) -> Result<(), NvStatus>,
+    F: FnMut(&mut C, OperatingPoint) -> Result<(), NvStatus>,
+    V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
+    R: FnMut(&mut C) -> Result<(), NvStatus>,
+{
+    if current.clocks.gpc_khz <= rated.clocks.gpc_khz
+        && current.rail.target_uv <= rated.rail.target_uv
+    {
+        return FailClosedOutcome::AlreadyAtRated;
+    }
+    if is_transport_failed(ctx) {
+        return FailClosedOutcome::Failed {
+            err: NvStatus(0x40),
+            clocks_lowered: false,
+        };
+    }
+    let first_err = match transition(ctx, rated) {
+        Ok(()) => {
+            *current = rated;
+            return FailClosedOutcome::SteppedToRated;
+        }
+        Err(err) => err,
+    };
+    if is_transport_failed(ctx) {
+        return FailClosedOutcome::Failed {
+            err: first_err,
+            clocks_lowered: false,
+        };
+    }
+
+    let mut clocks_lowered = false;
+    let clocks_at_cur_rail = OperatingPoint {
+        clocks: rated.clocks,
+        rail: current.rail,
+    };
+    if set_fll_at_current_rail(ctx, clocks_at_cur_rail).is_ok() {
+        current.clocks = rated.clocks;
+        clocks_lowered = true;
+        if !is_transport_failed(ctx) && set_rated_voltage(ctx, rated.rail).is_ok() {
+            current.rail = rated.rail;
+            return FailClosedOutcome::SteppedToRatedTwoPhase(first_err);
+        }
+    }
+
+    if !is_transport_failed(ctx) && restore_baseline(ctx).is_ok() {
+        return FailClosedOutcome::RestoredToBaseline(first_err);
+    }
+
+    FailClosedOutcome::Failed {
+        err: first_err,
+        clocks_lowered,
     }
 }
 
@@ -804,6 +937,11 @@ impl Boost3Ladder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boost3Governor {
     current_idx: usize,
+    consecutive_failures: u32,
+    session_failures: u32,
+    good_since_failure: u32,
+    in_recovery: bool,
+    latched_rated: bool,
 }
 
 impl Default for Boost3Governor {
@@ -814,37 +952,135 @@ impl Default for Boost3Governor {
 
 impl Boost3Governor {
     pub const fn new() -> Self {
-        Self { current_idx: 0 }
+        Self {
+            current_idx: 0,
+            consecutive_failures: 0,
+            session_failures: 0,
+            good_since_failure: 0,
+            in_recovery: false,
+            latched_rated: false,
+        }
     }
 
     pub const fn current_idx(&self) -> usize {
         self.current_idx
     }
 
-    pub fn reset(&mut self) {
-        self.current_idx = 0;
+    pub const fn is_latched(&self) -> bool {
+        self.latched_rated
     }
 
-    /// Advance one Boost 3.0 tick and return the target ladder index (`0` = rated boost).
+    pub const fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+
+    pub const fn session_failures(&self) -> u32 {
+        self.session_failures
+    }
+
+    pub fn reset(&mut self) {
+        self.current_idx = 0;
+        self.consecutive_failures = 0;
+        self.session_failures = 0;
+        self.good_since_failure = 0;
+        self.in_recovery = false;
+        self.latched_rated = false;
+    }
+
+    /// Record a clock/voltage transition RPC error and latch the current context at rated.
+    pub fn record_transition_failure(&mut self) {
+        self.current_idx = 0;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.session_failures = self.session_failures.saturating_add(1);
+        self.good_since_failure = 0;
+        self.in_recovery = true;
+        self.latched_rated = true;
+    }
+
+    /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(
+    pub fn step_checked(
         &mut self,
         temp_c: Option<u32>,
         power_mw: Option<u32>,
+        fault: Boost3FaultKind,
         ladder_len: usize,
         cap_idx: usize,
         rated_power_mw: u32,
         thermal_target_c: u32,
         thermal_denied: bool,
-    ) -> usize {
+    ) -> Boost3StepOutcome {
         if ladder_len <= 1 || thermal_denied {
             self.current_idx = 0;
-            return 0;
+            return Boost3StepOutcome {
+                target_idx: 0,
+                fail_closed: thermal_denied,
+                latched: self.latched_rated,
+                newly_latched: false,
+                recovered: false,
+            };
         }
+        if self.latched_rated {
+            self.current_idx = 0;
+            return Boost3StepOutcome {
+                target_idx: 0,
+                fail_closed: true,
+                latched: true,
+                newly_latched: false,
+                recovered: false,
+            };
+        }
+        let has_fault = fault != Boost3FaultKind::None || temp_c.is_none() || power_mw.is_none();
+        if has_fault {
+            self.current_idx = 0;
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.session_failures = self.session_failures.saturating_add(1);
+            self.good_since_failure = 0;
+            self.in_recovery = true;
+            let newly_latched = self.consecutive_failures >= BOOST3_MAX_CONSECUTIVE_FAILURES
+                || self.session_failures >= BOOST3_MAX_SESSION_FAILURES
+                || fault == Boost3FaultKind::TransitionError;
+            if newly_latched {
+                self.latched_rated = true;
+            }
+            return Boost3StepOutcome {
+                target_idx: 0,
+                fail_closed: true,
+                latched: self.latched_rated,
+                newly_latched,
+                recovered: false,
+            };
+        }
+
         let (Some(temp_c), Some(power_mw)) = (temp_c, power_mw) else {
             self.current_idx = 0;
-            return 0;
+            return Boost3StepOutcome {
+                target_idx: 0,
+                fail_closed: true,
+                latched: self.latched_rated,
+                newly_latched: false,
+                recovered: false,
+            };
         };
+
+        self.consecutive_failures = 0;
+        let mut recovered = false;
+        if self.in_recovery {
+            self.good_since_failure = self.good_since_failure.saturating_add(1);
+            if self.good_since_failure < BOOST3_RECOVERY_GOOD_SAMPLES {
+                self.current_idx = 0;
+                return Boost3StepOutcome {
+                    target_idx: 0,
+                    fail_closed: false,
+                    latched: false,
+                    newly_latched: false,
+                    recovered: false,
+                };
+            }
+            self.in_recovery = false;
+            recovered = true;
+        }
+
         let cap = cap_idx.min(ladder_len - 1);
         let cur = self.current_idx.min(ladder_len - 1);
 
@@ -877,7 +1113,38 @@ impl Boost3Governor {
         };
 
         self.current_idx = next;
-        next
+        Boost3StepOutcome {
+            target_idx: next,
+            fail_closed: false,
+            latched: false,
+            newly_latched: false,
+            recovered,
+        }
+    }
+
+    /// Advance one Boost 3.0 tick and return the target ladder index (`0` = rated boost).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        temp_c: Option<u32>,
+        power_mw: Option<u32>,
+        ladder_len: usize,
+        cap_idx: usize,
+        rated_power_mw: u32,
+        thermal_target_c: u32,
+        thermal_denied: bool,
+    ) -> usize {
+        self.step_checked(
+            temp_c,
+            power_mw,
+            Boost3FaultKind::None,
+            ladder_len,
+            cap_idx,
+            rated_power_mw,
+            thermal_target_c,
+            thermal_denied,
+        )
+        .target_idx
     }
 }
 
@@ -1000,11 +1267,421 @@ mod tests {
             6
         );
         assert_eq!(gov.step(Some(50), None, 25, 20, 250_000, 84, false), 0);
+        // Recovery requires BOOST3_RECOVERY_GOOD_SAMPLES consecutive valid readings before boosting again.
+        assert_eq!(
+            gov.step(Some(50), Some(120_000), 25, 20, 250_000, 84, false),
+            0
+        );
         assert_eq!(
             gov.step(Some(50), Some(120_000), 25, 20, 250_000, 84, false),
             6
         );
         assert_eq!(gov.step(None, Some(120_000), 25, 20, 250_000, 84, false), 0);
+    }
+
+    #[test]
+    fn governor_fail_closed_power_rpc_implausible_repeated_and_recovery() {
+        let mut gov = Boost3Governor::new();
+        // Ramp to boosted bin 12.
+        assert_eq!(
+            gov.step_checked(
+                Some(55),
+                Some(140_000),
+                Boost3FaultKind::None,
+                25,
+                20,
+                250_000,
+                84,
+                false
+            )
+            .target_idx,
+            6
+        );
+        assert_eq!(
+            gov.step_checked(
+                Some(55),
+                Some(140_000),
+                Boost3FaultKind::None,
+                25,
+                20,
+                250_000,
+                84,
+                false
+            )
+            .target_idx,
+            12
+        );
+
+        // Single PMGR RPC failure -> drops immediately to rated (0), not latched yet.
+        let r1 = gov.step_checked(
+            Some(55),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            25,
+            20,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(r1.target_idx, 0);
+        assert!(r1.fail_closed);
+        assert!(!r1.latched);
+        assert_eq!(gov.consecutive_failures(), 1);
+        assert_eq!(gov.session_failures(), 1);
+
+        // 1st valid reading holds rated while confirming recovery; 2nd resumes boosting.
+        let rec1 = gov.step_checked(
+            Some(55),
+            Some(140_000),
+            Boost3FaultKind::None,
+            25,
+            20,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(rec1.target_idx, 0);
+        assert!(!rec1.fail_closed);
+        assert!(!rec1.recovered);
+        let rec2 = gov.step_checked(
+            Some(55),
+            Some(140_000),
+            Boost3FaultKind::None,
+            25,
+            20,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(rec2.target_idx, 6);
+        assert!(rec2.recovered);
+        assert!(!rec2.latched);
+
+        // Implausible power reading (None) -> immediate drop to rated (0).
+        let imp = gov.step_checked(
+            Some(58),
+            None,
+            Boost3FaultKind::PowerImplausible,
+            25,
+            20,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(imp.target_idx, 0);
+        assert!(imp.fail_closed);
+        assert!(!imp.latched);
+
+        // Consecutive failures reach BOOST3_MAX_CONSECUTIVE_FAILURES -> latches context at rated.
+        let f2 = gov.step_checked(
+            Some(58),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            25,
+            20,
+            250_000,
+            84,
+            false,
+        );
+        assert!(!f2.latched);
+        let f3 = gov.step_checked(
+            Some(58),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            25,
+            20,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(f3.target_idx, 0);
+        assert!(f3.latched);
+        assert!(f3.newly_latched);
+        assert!(gov.is_latched());
+
+        // Even with subsequent valid readings, stays strictly rated until context close (reset).
+        for _ in 0..5 {
+            let held = gov.step_checked(
+                Some(50),
+                Some(120_000),
+                Boost3FaultKind::None,
+                25,
+                20,
+                250_000,
+                84,
+                false,
+            );
+            assert_eq!(held.target_idx, 0);
+            assert!(held.latched);
+            assert!(!held.newly_latched);
+        }
+
+        // Context close resets the per-context latch.
+        gov.reset();
+        assert!(!gov.is_latched());
+        assert_eq!(gov.session_failures(), 0);
+        assert_eq!(
+            gov.step_checked(
+                Some(50),
+                Some(120_000),
+                Boost3FaultKind::None,
+                25,
+                20,
+                250_000,
+                84,
+                false
+            )
+            .target_idx,
+            6
+        );
+    }
+
+    #[test]
+    fn governor_latches_on_flapping_session_failures_and_transition_error() {
+        let mut gov = Boost3Governor::new();
+        // Alternating fail / good / good never hits 3 consecutive, but hits BOOST3_MAX_SESSION_FAILURES (5).
+        for n in 1..=BOOST3_MAX_SESSION_FAILURES {
+            let out = gov.step_checked(
+                Some(55),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                25,
+                20,
+                250_000,
+                84,
+                false,
+            );
+            assert_eq!(out.target_idx, 0);
+            if n < BOOST3_MAX_SESSION_FAILURES {
+                assert!(!out.latched);
+                // One good reading resets consecutive_failures, holds rated.
+                let g = gov.step_checked(
+                    Some(55),
+                    Some(130_000),
+                    Boost3FaultKind::None,
+                    25,
+                    20,
+                    250_000,
+                    84,
+                    false,
+                );
+                assert_eq!(g.target_idx, 0);
+            } else {
+                assert!(out.latched);
+                assert!(out.newly_latched);
+            }
+        }
+        assert!(gov.is_latched());
+
+        // Transition error (e.g. RPC 0x56) immediately latches context at rated.
+        gov.reset();
+        assert_eq!(
+            gov.step(Some(50), Some(120_000), 25, 20, 250_000, 84, false),
+            6
+        );
+        gov.record_transition_failure();
+        assert!(gov.is_latched());
+        assert_eq!(gov.current_idx(), 0);
+        assert_eq!(
+            gov.step(Some(50), Some(120_000), 25, 20, 250_000, 84, false),
+            0
+        );
+    }
+
+    #[test]
+    fn fail_closed_step_down_handles_rpc_56_via_two_phase_and_restore_fallback() {
+        let rated = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_062_000,
+                sys_khz: 2_835_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 775_000,
+            },
+        };
+        let boosted = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_746_000,
+                xbar_khz: 3_620_000,
+                sys_khz: 3_360_000,
+            },
+            rail: LogicRail {
+                target_uv: 1_050_000,
+                minimum_uv: 775_000,
+            },
+        };
+
+        // 1. Direct transition to rated succeeds immediately.
+        let mut cur = boosted;
+        let mut log = std::vec::Vec::new();
+        let out = execute_fail_closed_step_down(
+            &mut log,
+            &mut cur,
+            rated,
+            |_| false,
+            |log, pt| {
+                log.push(("transition", pt.clocks.gpc_khz, pt.rail.target_uv));
+                Ok(())
+            },
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(out, FailClosedOutcome::SteppedToRated);
+        assert_eq!(cur, rated);
+        assert_eq!(log, std::vec![("transition", 3_164_000, 843_750)]);
+
+        // 2. Direct transition returns RPC 0x56 (gdevenyi's fault) -> two-phase fallback
+        // lowers clocks at current rail (1050 mV), then lowers rail to rated (843.75 mV).
+        let mut cur = boosted;
+        let mut log = std::vec::Vec::new();
+        let out = execute_fail_closed_step_down(
+            &mut log,
+            &mut cur,
+            rated,
+            |_| false,
+            |log, pt| {
+                log.push(("transition", pt.clocks.gpc_khz, pt.rail.target_uv));
+                Err(NvStatus::NOT_SUPPORTED) // 0x56
+            },
+            |log, pt| {
+                log.push(("fll_cur_rail", pt.clocks.gpc_khz, pt.rail.target_uv));
+                Ok(())
+            },
+            |log, rail| {
+                log.push(("volt_rated", 0, rail.target_uv));
+                Ok(())
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(
+            out,
+            FailClosedOutcome::SteppedToRatedTwoPhase(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(cur, rated);
+        assert_eq!(
+            log,
+            std::vec![
+                ("transition", 3_164_000, 843_750),
+                ("fll_cur_rail", 3_164_000, 1_050_000),
+                ("volt_rated", 0, 843_750),
+            ]
+        );
+
+        // 3. Both direct and two-phase rated transitions return 0x56 -> falls back to baseline restore.
+        let mut cur = boosted;
+        let mut log = std::vec::Vec::new();
+        let out = execute_fail_closed_step_down(
+            &mut log,
+            &mut cur,
+            rated,
+            |_| false,
+            |log, pt| {
+                log.push(("transition", pt.clocks.gpc_khz, pt.rail.target_uv));
+                Err(NvStatus::NOT_SUPPORTED)
+            },
+            |log, pt| {
+                log.push(("fll_cur_rail", pt.clocks.gpc_khz, pt.rail.target_uv));
+                Err(NvStatus::NOT_SUPPORTED)
+            },
+            |_, _| unreachable!(),
+            |log| {
+                log.push(("restore_baseline", 0, 0));
+                Ok(())
+            },
+        );
+        assert_eq!(
+            out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            log,
+            std::vec![
+                ("transition", 3_164_000, 843_750),
+                ("fll_cur_rail", 3_164_000, 1_050_000),
+                ("restore_baseline", 0, 0),
+            ]
+        );
+
+        // 4. Already at rated is a no-op.
+        let mut cur = rated;
+        let mut log: std::vec::Vec<&str> = std::vec::Vec::new();
+        let out = execute_fail_closed_step_down(
+            &mut log,
+            &mut cur,
+            rated,
+            |_| false,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(out, FailClosedOutcome::AlreadyAtRated);
+    }
+
+    #[test]
+    fn parse_pmgr_channel_status_rejects_implausible_values() {
+        let cfg = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm: [5, 5, 5],
+        };
+        let mut status = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
+        init_pmgr_channel_status_request(cfg, &mut status).unwrap();
+        // Zero power + zero voltage -> None.
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
+
+        // Valid bus voltage (12 V) but 0 W total -> None (below 5 W floor).
+        status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
+
+        // Implausibly high power (600 W) -> None.
+        status[0x10 + 0x0c..0x10 + 0x10].copy_from_slice(&600_000u32.to_le_bytes());
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
+
+        // Plausible power (150 W) but bogus bus voltage (3 V) -> None.
+        status[0x10 + 0x0c..0x10 + 0x10].copy_from_slice(&150_000u32.to_le_bytes());
+        status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&3_000_000u32.to_le_bytes());
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
+
+        // Valid bus voltage + plausible power -> Some(150_000).
+        status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(150_000));
+    }
+
+    #[test]
+    fn thermal_vid_live_decode_rejects_bus_errors_and_trigger() {
+        // GP102 typical PWM: period=160, base=450mV, scale=1000mV -> 6.25mV/step.
+        assert_eq!(
+            gp107_voltage::decode_vid_uv(160, 450_000, 1_000_000, 160, 64),
+            Some(850_000)
+        );
+        assert_eq!(
+            gp107_voltage::decode_vid_uv(160, 450_000, 1_000_000, 160, 96),
+            Some(1_050_000)
+        );
+        // Trigger bit still set -> None (unavailable).
+        assert_eq!(
+            gp107_voltage::decode_vid_uv(
+                160,
+                450_000,
+                1_000_000,
+                160,
+                gp107_voltage::VID_TRIGGER | 64
+            ),
+            None
+        );
+        // Bus error 0xbad* or 0xffff_ffff -> None.
+        assert_eq!(
+            gp107_voltage::decode_vid_uv(160, 450_000, 1_000_000, 0xbadf_1100, 64),
+            None
+        );
+        assert_eq!(
+            gp107_voltage::decode_vid_uv(160, 450_000, 1_000_000, 160, u32::MAX),
+            None
+        );
     }
 
     fn make_synthetic_gp102_rom(

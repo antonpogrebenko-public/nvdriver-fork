@@ -109,6 +109,10 @@ impl ThermalVid {
         self.base_uv + (u64::from(duty) * u64::from(self.scale_uv) / u64::from(self.period)) as u32
     }
 
+    pub const fn calibration(&self) -> (u32, u32, u32) {
+        (self.period, self.base_uv, self.scale_uv)
+    }
+
     /// Read the PWM command delivered to the regulator when its trigger
     /// has cleared. This is independent of the PMU's cached rail voltage.
     pub fn readback(&self, period: u32, duty: u32) -> Result<(u32, u32), NvStatus> {
@@ -124,6 +128,31 @@ impl ThermalVid {
         let duty = duty & VID_COUNT;
         Ok((duty, self.voltage_at_duty(duty)))
     }
+}
+
+/// Decode live PTHERM VID PWM registers (`0x20340`/`0x20344`) using cached calibration.
+pub fn decode_vid_uv(
+    period_cfg: u32,
+    base_uv: u32,
+    scale_uv: u32,
+    raw_period: u32,
+    raw_duty: u32,
+) -> Option<u32> {
+    let bus_error = |word: u32| word == u32::MAX || word & 0xfff0_0000 == 0xbad0_0000;
+    if period_cfg == 0
+        || period_cfg > VID_COUNT
+        || bus_error(raw_period)
+        || bus_error(raw_duty)
+        || raw_period & VID_COUNT != period_cfg
+        || raw_duty & VID_TRIGGER != 0
+        || raw_duty & VID_COUNT > period_cfg
+    {
+        return None;
+    }
+    let duty = raw_duty & VID_COUNT;
+    let voltage = (u64::from(duty) * u64::from(scale_uv) / u64::from(period_cfg)) as u32;
+    let uv = base_uv.checked_add(voltage)?;
+    (500_000..=1_200_000).contains(&uv).then_some(uv)
 }
 
 fn invalid() -> NvStatus {
