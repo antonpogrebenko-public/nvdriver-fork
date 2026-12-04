@@ -572,22 +572,22 @@ impl BoardGroups {
     fn try_load_fan(
         io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, rom: &[u8],
     ) -> Result<bool, NvStatus> {
-        if !gp10x_fan::is_supported_vbios(rom) {
-            io.note(0x4c47_0220, 1);
-            return Ok(false);
-        }
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
         let pwm_cfg0 = io.register(gp10x_fan::PWM_CONFIG_REG)?;
         let therm_ref = io.register(gp10x_fan::THERM_REF_REG)?;
-        if !gp10x_fan::registers_match(pwm_cfg0, therm_ref) {
-            io.note(0x4c47_0220, 2);
-            return Ok(false);
-        }
+        let tables = match gp10x_fan::FanTables::from_rom(rom, pci_id, pwm_cfg0, therm_ref) {
+            Ok(tables) => tables,
+            Err(reason) => {
+                io.note(0x4c47_0220, reason as u32);
+                return Ok(false);
+            }
+        };
         let mut cooler = ImageBuffer::allocate(gp10x_fan::COOLER_GROUP_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let mut policy = ImageBuffer::allocate(gp10x_fan::POLICY_GROUP_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
-        gp10x_fan::serialize_cooler(rom, cooler.bytes_mut())?;
-        gp10x_fan::serialize_policy(rom, policy.bytes_mut())?;
+        tables.serialize_cooler(cooler.bytes_mut())?;
+        tables.serialize_policy(policy.bytes_mut())?;
 
         if let Err(status) = Self::upload_group(
             io,
