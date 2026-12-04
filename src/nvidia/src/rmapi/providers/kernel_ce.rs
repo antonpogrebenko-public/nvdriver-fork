@@ -461,9 +461,38 @@ pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], encoder_ready: bool
     status::OK
 }
 
+// Stock 580.196.07 on 10de:1b06: https://github.com/nvdriver/nvdriver/issues/371.
+pub(crate) fn gtx_1080_ti_engines(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 10] = [1, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
+    for (word, &engine) in params[4..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(ENGINES.iter())
+    {
+        *word = core::hint::black_box(engine).to_le_bytes();
+    }
+    status::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gtx_1080_ti_engines_rejects_short_buffer_without_writes() {
+        let mut params = [0xa5; ENGINES_BYTES - 1];
+        assert_eq!(
+            gtx_1080_ti_engines(&mut params),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(params, [0xa5; ENGINES_BYTES - 1]);
+    }
+
     #[test]
     fn tegra194_keeps_the_legacy_video_engine_list() {
         let mut block = [0xa5; ENGINES_BYTES];

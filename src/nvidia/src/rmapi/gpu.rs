@@ -12338,6 +12338,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let arch = gpu.arch();
                 let four_copy_engines = gpu.swept && gpu.has_gp107_four_copy_engines();
                 let ready = gpu.gp107_copy_report_ready();
+                let gtx_1080_ti = gpu.swept
+                    && gpu.pci_device_id == 0x1b06_10de
+                    && matches!(gpu.arch(), [0x130, 2, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
@@ -12349,6 +12352,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                     let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
                     return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
+                }
+                if gtx_1080_ti {
+                    return kernel_ce::gtx_1080_ti_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),
