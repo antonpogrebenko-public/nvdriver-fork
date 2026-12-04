@@ -12339,6 +12339,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let gtx_1080_ti = gpu.swept
                     && gpu.pci_device_id == 0x1b06_10de
                     && matches!(gpu.arch(), [0x130, 2, _]);
+                let gtx_1070 = gpu.swept
+                    && gpu.pci_device_id == 0x1b81_10de
+                    && matches!(gpu.arch(), [0x130, 4, _]);
+                let p106_100 = gpu.swept
+                    && gpu.pci_device_id == 0x1c07_10de
+                    && matches!(gpu.arch(), [0x130, 6, _]);
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
@@ -12351,10 +12357,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
                     return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
                 }
-                // The recorded list stands in for the generic one, under the same condition:
+                // The recorded lists stand in for the generic one, under the same condition:
                 // without the display fuse neither is available.
-                if gtx_1080_ti && stage.is_some() {
+                if (gtx_1080_ti || gtx_1070) && stage.is_some() {
                     return kernel_ce::gtx_1080_ti_engines(params);
+                }
+                if p106_100 && stage.is_some() {
+                    return kernel_ce::p106_100_engines(params);
                 }
                 match stage {
                     Some(stage) => kernel_ce::engines_for_arch(arch, stage, params),

@@ -474,9 +474,36 @@ pub(crate) fn gtx_1080_ti_engines(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+// Stock 580.178.04 on a P106-100 (10de:1c07): no 0x13 or 0x1b, recorded with dcr000's
+// CE caps shim on nvdriver/nvdriver#358. The GTX 1070 (10de:1b81) returned the same list
+// as the GTX 1080 Ti above, so it uses `gtx_1080_ti_engines`.
+pub(crate) fn p106_100_engines(params: &mut [u8]) -> NvStatus {
+    const ENGINES: [u32; 7] = [1, 9, 10, 11, 12, 0x22, 0x26];
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
+    for (word, &engine) in params[4..]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(ENGINES.iter())
+    {
+        *word = core::hint::black_box(engine).to_le_bytes();
+    }
+    status::OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p106_100_engines_rejects_short_buffer_without_writes() {
+        let mut params = [0xa5; ENGINES_BYTES - 1];
+        assert_eq!(p106_100_engines(&mut params), status::INVALID_PARAM_STRUCT);
+        assert_eq!(params, [0xa5; ENGINES_BYTES - 1]);
+    }
 
     #[test]
     fn gtx_1080_ti_engines_rejects_short_buffer_without_writes() {
