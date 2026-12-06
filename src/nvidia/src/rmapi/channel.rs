@@ -4682,6 +4682,13 @@ impl<A: RmAlloc> Table<A> {
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
         let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
+        // The engine disabled the channel before it cleared the context pointer, whatever
+        // came of the preempt: a sibling's `stop_channel` must not re-enable it.
+        if let Some(evicted) = self.channels[ch_index].as_mut() {
+            evicted.enabled = false;
+            evicted.enable_staged = false;
+            evicted.restore_enable_pending = false;
+        }
         if result == status::OK {
             for slot in self.channels.iter_mut().flatten() {
                 if slot.client == target_client && slot.gpu == gpu_id && slot.group == group_handle
@@ -5846,12 +5853,26 @@ mod unit_tests {
                 .bound
         );
 
+        // The engine disables an evicted channel; the table must not keep it marked enabled,
+        // or a sibling's `stop_channel` re-enables it with its context pointer cleared.
+        for channel in table.channels.iter_mut().flatten() {
+            channel.enabled = true;
+            channel.enable_staged = true;
+        }
         let mut evict = [0u8; 20];
         put(&mut evict, 12, 0xc1d0_0001);
         put(&mut evict, 16, shared_chan_handle);
         assert_eq!(
             table.evict_ctx(&mut engine, 0xc1d0_0001, &evict),
             status::OK
+        );
+        let evicted = table.channel(0xc1d0_0001, shared_chan_handle).unwrap();
+        assert!(!evicted.enabled && !evicted.enable_staged);
+        assert!(
+            table
+                .channel(0xc1d0_0002, shared_chan_handle)
+                .unwrap()
+                .enabled
         );
         assert!(
             !table

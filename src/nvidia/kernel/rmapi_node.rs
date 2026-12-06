@@ -2059,6 +2059,10 @@ fn stop_retained_channel(
     use nv_rs_core::rmapi::status;
 
     if evict_main {
+        // `evict_ctx` disables the channel before it points NV_RAMIN_ENGINE_WFI_PTR at
+        // VA 0. The caller records a signed-runtime channel as stopped (disabled) or, when
+        // the stop is unconfirmed, as stop-pending; `stop_channel` re-enables neither when
+        // a sibling leaves the group.
         return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
     }
     let disabled = engine.disable(info.gpu, info.id);
