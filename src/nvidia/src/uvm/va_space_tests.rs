@@ -55,6 +55,9 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    /// No replayable-fault servicing (the Pascal runtime): `managed_gpu_faults_serviced`
+    /// answers false.
+    no_gpu_fault_service: bool,
 }
 
 struct MockTree {
@@ -393,6 +396,9 @@ impl Backend for Mock {
         self.log
             .push(format!("managed_unmap_gpu {token:x} {base:x} {length:x}"));
         Ok(())
+    }
+    fn managed_gpu_faults_serviced(&mut self, _token: u64) -> bool {
+        !self.no_gpu_fault_service
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
@@ -5684,4 +5690,147 @@ fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error(
     );
     let log_free = mock.taken();
     assert!(log_free.iter().any(|e| e == "quarantine_va_space 101 true"));
+}
+
+/// Without replayable-fault servicing nothing maps a managed page again after the GPU lost it,
+/// so `UVM_MIGRATE` to the CPU, `UVM_MIGRATE_RANGE_GROUP` to the CPU, a CPU-preferred
+/// non-migratable range group and `UVM_DISCARD` with unmap leave the GPU PTEs in place. The
+/// calls still succeed and still record the policy; mapping to the GPU is unchanged.
+#[test]
+fn managed_gpu_ptes_stay_without_gpu_fault_servicing() {
+    fn run(file: &mut File<32, 4>, mock: &mut Mock, cmd: u32, block: &mut [u8]) -> u32 {
+        assert_eq!(
+            file.ioctl(&ENV, mock, cmd, block, MmTarget::NotUvm)
+                .unwrap(),
+            0
+        );
+        let off = ioctl::route_of(cmd).unwrap().status;
+        u32::from_le_bytes(block[off..off + 4].try_into().unwrap())
+    }
+    fn last_prefetch(file: &File<32, 4>) -> Vec<Option<ProcessorId>> {
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter_map(|r| match r.kind {
+                RangeKind::Managed { policy, .. } => Some(policy.last_prefetch),
+                _ => None,
+            })
+            .collect()
+    }
+
+    for no_gpu_fault_service in [true, false] {
+        let mut mock = Mock {
+            no_gpu_fault_service,
+            ..Mock::default()
+        };
+        let mut file = File::<32, 4>::open();
+        let mut init = vec![0u8; 0x10];
+        assert_eq!(
+            run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &mut init),
+            0
+        );
+        let mut reg_gpu = vec![0u8; 0x28];
+        reg_gpu[..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &mut reg_gpu),
+            0
+        );
+        let mut reg_va = vec![0u8; 0x20];
+        reg_va[..16].copy_from_slice(&UUID_A);
+        assert_eq!(
+            run(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_REGISTER_GPU_VASPACE,
+                &mut reg_va
+            ),
+            0
+        );
+        let vma = Vma {
+            start: 0x4000_0000,
+            end: 0x4004_0000,
+            offset: 0x4000_0000,
+            shared_rw: true,
+            same_mm: true,
+        };
+        assert_eq!(file.mmap(&ENV, &mut mock, &vma).unwrap(), 0);
+        let _ = mock.taken();
+        let unmapped = |what: &str| -> Vec<String> {
+            if no_gpu_fault_service {
+                Vec::new()
+            } else {
+                vec![String::from(what)]
+            }
+        };
+
+        // UVM_MIGRATE of four pages to the CPU, then back to the GPU
+        let mut mig = vec![0u8; 0x50];
+        put64(&mut mig, 0, 0x4001_0000);
+        put64(&mut mig, 8, 0x4000);
+        mig[16..32].copy_from_slice(&CPU_UUID);
+        put32(&mut mig, 52, (-1i32) as u32);
+        assert_eq!(run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig), 0);
+        assert_eq!(
+            mock.taken(),
+            unmapped("managed_unmap_gpu 101 40010000 4000")
+        );
+        assert_eq!(last_prefetch(&file), vec![Some(ProcessorId::Cpu)]);
+        mig[16..32].copy_from_slice(&UUID_A);
+        put32(&mut mig, 52, 0);
+        assert_eq!(run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig), 0);
+        assert_eq!(mock.taken(), vec!["managed_prefetch_gpu 101 40010000 4000"]);
+
+        // UVM_DISCARD with UVM_DISCARD_FLAGS_UNMAP
+        let mut discard = vec![0u8; 0x20];
+        put64(&mut discard, 0, 0x4000_0000);
+        put64(&mut discard, 8, 0x1_0000);
+        put64(&mut discard, 16, 1);
+        assert_eq!(
+            run(&mut file, &mut mock, ioctl::UVM_DISCARD, &mut discard),
+            0
+        );
+        assert_eq!(
+            mock.taken(),
+            unmapped("managed_unmap_gpu 101 40000000 10000")
+        );
+
+        // UVM_MIGRATE_RANGE_GROUP to the CPU
+        let mut group = vec![0u8; 0x10];
+        assert_eq!(
+            run(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_RANGE_GROUP,
+                &mut group
+            ),
+            0
+        );
+        let group_id = u64::from_le_bytes(group[..8].try_into().unwrap());
+        let mut set = vec![0u8; 0x20];
+        put64(&mut set, 0, group_id);
+        put64(&mut set, 8, 0x4000_0000);
+        put64(&mut set, 16, 0x4_0000);
+        assert_eq!(
+            run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut set),
+            0
+        );
+        let _ = mock.taken();
+        let mut mig_group = vec![0u8; 0x20];
+        put64(&mut mig_group, 0, group_id);
+        mig_group[8..24].copy_from_slice(&CPU_UUID);
+        assert_eq!(
+            run(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_MIGRATE_RANGE_GROUP,
+                &mut mig_group
+            ),
+            0
+        );
+        assert_eq!(
+            mock.taken(),
+            unmapped("managed_unmap_gpu 101 40000000 40000")
+        );
+        assert_eq!(last_prefetch(&file), vec![Some(ProcessorId::Cpu)]);
+    }
 }

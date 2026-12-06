@@ -250,6 +250,23 @@ pub fn map_external_host_pages(
     Ok(())
 }
 
+/// Takes a managed range's pages away from one GPU (`UVM_MIGRATE` to the CPU, `UVM_DISCARD`).
+/// A managed page has one backing page that the CPU and the GPUs map, so the unmap moves no
+/// data; it only makes the next GPU access fault. Where nothing services that fault
+/// ([`Backend::managed_gpu_faults_serviced`]) the PTEs stay: an unserviced replayable fault
+/// stalls the channel for good.
+fn unmap_managed_from_gpu(
+    backend: &mut impl Backend,
+    gpu_va_space: u64,
+    base: u64,
+    length: u64,
+) -> Result<(), Unavailable> {
+    if backend.managed_gpu_faults_serviced(gpu_va_space) {
+        backend.managed_unmap_gpu(gpu_va_space, base, length)?;
+    }
+    Ok(())
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -415,6 +432,11 @@ pub trait Backend {
         _length: u64,
     ) -> Result<(), Unavailable> {
         Ok(())
+    }
+    /// Whether a GPU access to an unmapped page of a managed range is serviced in this GPU VA
+    /// space (replayable fault, then `FaultPageMapper` maps the page again).
+    fn managed_gpu_faults_serviced(&mut self, _gpu_va_space: u64) -> bool {
+        true
     }
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
@@ -1136,7 +1158,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     ProcessorId::Cpu => {
                         for gpu in self.gpus.iter().flatten() {
                             if let Some(token) = gpu.va_space {
-                                backend.managed_unmap_gpu(token, start, len)?;
+                                unmap_managed_from_gpu(backend, token, start, len)?;
                             }
                         }
                         true
@@ -2678,7 +2700,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             } else {
                 for gpu in self.gpus.iter().flatten() {
                     if let Some(token) = gpu.va_space {
-                        backend.managed_unmap_gpu(token, base, length)?;
+                        unmap_managed_from_gpu(backend, token, base, length)?;
                     }
                 }
             }
@@ -2741,7 +2763,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             } else {
                 for gpu in self.gpus.iter().flatten() {
                     if let Some(token) = gpu.va_space {
-                        backend.managed_unmap_gpu(token, range.start, length)?;
+                        unmap_managed_from_gpu(backend, token, range.start, length)?;
                     }
                 }
             }
@@ -3443,7 +3465,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if flags == 1 {
                         for gpu in self.gpus.iter().flatten() {
                             if let Some(token) = gpu.va_space {
-                                backend.managed_unmap_gpu(token, base, length)?;
+                                unmap_managed_from_gpu(backend, token, base, length)?;
                             }
                         }
                     }

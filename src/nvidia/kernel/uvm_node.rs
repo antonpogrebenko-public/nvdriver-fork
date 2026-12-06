@@ -1012,6 +1012,14 @@ fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
     tree.active && tree.owner == owner && tree.hold.takes_new_mappings()
 }
 
+/// Whether a new managed range of `owner` is mapped into `tree` at `mmap`. Where the GPU's
+/// replayable faults are serviced the fault mapper maps each page on its first GPU access
+/// instead; where they are not, a managed page must be mapped for as long as its range lives.
+fn maps_managed_eagerly(tree: &SysmemPageTree, owner: usize) -> bool {
+    takes_owner_mappings(tree, owner)
+        && !unsafe { rmapi_node::replayable_faults_serviced(tree.gpu_id) }
+}
+
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     trees
@@ -2068,10 +2076,9 @@ impl Backend for KernelUvmBackend {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        if !on_demand
-            && trees
-                .iter()
-                .any(|tree| takes_owner_mappings(tree, owner) && tree.is_quarantined())
+        if trees
+            .iter()
+            .any(|tree| maps_managed_eagerly(tree, owner) && tree.is_quarantined())
         {
             return Ok(status::BUSY_RETRY);
         }
@@ -2108,22 +2115,20 @@ impl Backend for KernelUvmBackend {
                 failed = true;
                 break;
             }
-            if !on_demand {
-                for tree in trees.iter_mut() {
-                    if takes_owner_mappings(tree, owner) {
-                        let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-                        if dma == 0
-                            || !tree.map_page_4k_in(
-                                va,
-                                dma,
-                                Protection::ReadWriteAtomic,
-                                false,
-                                SplitTlb::TryLock,
-                            )
-                        {
-                            failed = true;
-                            break;
-                        }
+            for tree in trees.iter_mut() {
+                if maps_managed_eagerly(tree, owner) {
+                    let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                    if dma == 0
+                        || !tree.map_page_4k_in(
+                            va,
+                            dma,
+                            Protection::ReadWriteAtomic,
+                            false,
+                            SplitTlb::TryLock,
+                        )
+                    {
+                        failed = true;
+                        break;
                     }
                 }
             }
@@ -2133,11 +2138,9 @@ impl Backend for KernelUvmBackend {
         }
         if failed {
             for i in 0..allocated {
-                if !on_demand {
-                    for tree in trees.iter_mut() {
-                        if takes_owner_mappings(tree, owner) {
-                            tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
-                        }
+                for tree in trees.iter_mut() {
+                    if maps_managed_eagerly(tree, owner) {
+                        tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                     }
                 }
                 let cpu = unsafe { ptr::read(ptr_array.add(i)) };
@@ -2146,25 +2149,21 @@ impl Backend for KernelUvmBackend {
                 }
             }
             unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            if !on_demand {
-                for tree in trees.iter() {
-                    if takes_owner_mappings(tree, owner) {
-                        if !unsafe {
-                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                        } {
-                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                        }
+            for tree in trees.iter() {
+                if maps_managed_eagerly(tree, owner) {
+                    if !unsafe {
+                        rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
+                    } {
+                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
                     }
                 }
             }
             return Ok(status::NO_MEMORY);
         }
-        if !on_demand {
-            for tree in trees.iter() {
-                if takes_owner_mappings(tree, owner) {
-                    if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
-                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                    }
+        for tree in trees.iter() {
+            if maps_managed_eagerly(tree, owner) {
+                if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+                    TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -2326,6 +2325,11 @@ impl Backend for KernelUvmBackend {
                 rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
             },
         ))
+    }
+
+    fn managed_gpu_faults_serviced(&mut self, gpu_va_space: u64) -> bool {
+        find_tree(gpu_va_space)
+            .is_some_and(|tree| unsafe { rmapi_node::replayable_faults_serviced(tree.gpu_id) })
     }
 
     #[inline(never)]
