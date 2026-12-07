@@ -343,6 +343,10 @@ staged `target/firmware/nvidia-rs/` tree and the installed firmware search
 paths. Disabling automatic extraction alone does not prevent the installer
 from copying an already staged pack.
 
+GP102, GP104 and GP106 run the same signed Pascal CUDA runtime but do not
+initialize NVENC. Encoder allocations on those chips are rejected before
+scheduling work.
+
 If GP107 initialization stops for insufficient memory, look in the kernel
 log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
 hexadecimal value is the detected usable VRAM in MiB. A zero value can
