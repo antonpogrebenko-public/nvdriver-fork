@@ -107,6 +107,11 @@ unsafe extern "C" {
         pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
         surface_offset: u32, data: *const u8, len: usize,
     );
+    fn nv_rs_fan_curve_effective_log(
+        pci: *mut c_void,
+        dry_run: bool,
+        info: *const gp10x_fan::FanCurveInfo,
+    );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
 }
@@ -579,13 +584,42 @@ impl BoardGroups {
         let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
         let pwm_cfg0 = io.register(gp10x_fan::PWM_CONFIG_REG)?;
         let therm_ref = io.register(gp10x_fan::THERM_REF_REG)?;
-        let tables = match gp10x_fan::FanTables::from_rom(rom, pci_id, pwm_cfg0, therm_ref) {
+        let mut tables = match gp10x_fan::FanTables::from_rom(rom, pci_id, pwm_cfg0, therm_ref) {
             Ok(tables) => tables,
             Err(reason) => {
                 io.note(0x4c47_0220, reason as u32);
                 return Ok(false);
             }
         };
+        let pci = io.aperture.guard.pci_token();
+        let applied_curve = match crate::adapter_start::effective_gp10x_fan_curve(pci) {
+            Ok(Some(curve)) => {
+                tables.apply_custom_curve(&curve);
+                let eff = tables.effective_curve();
+                let tj_mid_c = ((eff.tj_mid_24_8 + 128) >> 8).clamp(0, 255) as u32;
+                let mid_pct = eff.eval_pwm_pct(tj_mid_c as u8);
+                io.note(
+                    0x4c47_0228,
+                    (u32::from(eff.pwm_min_pct) << 16) | (tj_mid_c << 8) | u32::from(mid_pct),
+                );
+                Some(curve)
+            }
+            Ok(None) => None,
+            Err((err, from_map)) => {
+                io.note(0x4c47_0227, (err as u32) | if from_map { 0x100 } else { 0 });
+                None
+            }
+        };
+        let mut info = core::mem::MaybeUninit::<gp10x_fan::FanCurveInfo>::uninit();
+        let info = {
+            let eff = tables.effective_curve();
+            // SAFETY: fill_summary_info writes every field (including _pad) before returning.
+            let slot = unsafe { &mut *info.as_mut_ptr() };
+            eff.fill_summary_info(applied_curve.as_ref(), slot);
+            unsafe { info.assume_init_ref() }
+        };
+        io.log_fan_curve_effective(dry_run, info);
+
         let mut cooler = ImageBuffer::allocate(gp10x_fan::COOLER_GROUP_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let mut policy = ImageBuffer::allocate(gp10x_fan::POLICY_GROUP_BYTES)
@@ -641,6 +675,7 @@ impl BoardGroups {
         let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut load_rpc)?;
         io.note(0x4c47_0223, status.0);
         if status == NvStatus::OK {
+            crate::rmapi_node::gp10x_publish_fan_curve(pci, Some(info));
             Ok(true)
         } else if transport.has_failed() {
             Err(status)
@@ -652,6 +687,7 @@ impl BoardGroups {
     fn unload_fan(
         io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
+        crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
         let mut unload_rpc = gp10x_fan::build_load_rpc(false);
         let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut unload_rpc)?;
         io.note(0x4c47_0224, status.0);
@@ -1245,8 +1281,12 @@ impl Session {
         match result {
             Ok(clock) => Ok(clock),
             Err(error) => {
-                if self.fan_loaded && !self.transport.has_failed() {
-                    let _ = BoardGroups::unload_fan(&mut io, &mut self.transport);
+                if self.fan_loaded {
+                    if !self.transport.has_failed() {
+                        let _ = BoardGroups::unload_fan(&mut io, &mut self.transport);
+                    } else {
+                        crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
+                    }
                     self.fan_loaded = false;
                 }
                 let cleanup = if vfe_touched && !self.transport.has_failed() {
@@ -1576,7 +1616,11 @@ impl Session {
         let was_fan_loaded = self.fan_loaded;
         if was_fan_loaded {
             BoardGroups::note_fan_pwm(&mut io, 0x4c47_0225, 0x4c47_0226);
-            if !self.transport.has_failed() { let _ = BoardGroups::unload_fan(&mut io, &mut self.transport); }
+            if !self.transport.has_failed() {
+                let _ = BoardGroups::unload_fan(&mut io, &mut self.transport);
+            } else {
+                crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
+            }
             self.fan_loaded = false;
             BoardGroups::note_fan_pwm(&mut io, 0x4c47_022b, 0x4c47_022c);
         }
@@ -2624,6 +2668,16 @@ impl PmuIo<'_, '_> {
                 surface_offset,
                 bytes.as_ptr(),
                 bytes.len(),
+            );
+        }
+    }
+
+    fn log_fan_curve_effective(&self, dry_run: bool, info: &gp10x_fan::FanCurveInfo) {
+        unsafe {
+            nv_rs_fan_curve_effective_log(
+                self.aperture.guard.pci_token(),
+                dry_run,
+                info as *const _,
             );
         }
     }

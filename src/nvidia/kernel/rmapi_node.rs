@@ -2707,6 +2707,39 @@ unsafe fn read_p4_ce_topology(
     unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
 }
 
+/// Publishes or clears (`None`) the active GP102 PMU effective fan curve summary in hwmon.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_publish_fan_curve(
+    pci: *mut core::ffi::c_void,
+    info: Option<&nv_rs_core::gpu::gp10x_fan::FanCurveInfo>,
+) {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+            fn nv_rs_hwmon_set_fan_curve(
+                gpu_id: u32,
+                info: *const nv_rs_core::gpu::gp10x_fan::FanCurveInfo,
+            );
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                let ptr = match info {
+                    Some(summary) => summary as *const _,
+                    None => core::ptr::null(),
+                };
+                nv_rs_hwmon_set_fan_curve(gpu_id, ptr);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, info);
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]

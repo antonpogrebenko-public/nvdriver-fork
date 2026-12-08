@@ -812,6 +812,51 @@ static void test_custom_poll_callback_live_gpc_clock(void)
           "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
 }
 
+static void test_fan_curve_summary(void)
+{
+    long v = 0;
+
+    (void)v;
+    reset_slot();
+    mock_poll_rc = -ENODEV;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 23) == 0, "register fan curve slot");
+    /* Fan curve sysfs exposure: -ENODATA before publish, formatted after, -ENODATA after clear. */
+    {
+        char buf[512];
+        struct nv_rs_fan_curve_info info;
+        ssize_t n;
+
+        CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+              "fan_curve returns -ENODATA before publication");
+        memset(&info, 0, sizeof(info));
+        info.is_custom = 1;
+        info.pwm_min_pct = 30;
+        info.pwm_max_pct = 100;
+        info.pwm_mid_pct = 66;
+        info.rpm_min = 1110;
+        info.rpm_max = 3700;
+        info.rpm_mid = 2442;
+        info.tj_mid_c10 = 730;
+        info.pwm_slope0_c100 = 158;
+        info.pwm_slope1_c100 = 378;
+        info.sample_temps[0] = 50;
+        info.sample_pwms[0] = 30;
+        info.sample_temps[1] = 82;
+        info.sample_pwms[1] = 100;
+        info.sample_count = 2;
+        nv_rs_hwmon_set_fan_curve(23, &info);
+        n = fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf);
+        CHECK(n > 0 && strstr(buf, "mode=custom") != NULL
+                  && strstr(buf, "pivot=73.0C:66%(2442rpm)") != NULL
+                  && strstr(buf, "points=50:30,82:100") != NULL,
+              "fan_curve formats published custom curve summary");
+        nv_rs_hwmon_set_fan_curve(23, NULL);
+        CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+              "fan_curve returns -ENODATA after clear");
+    }
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -839,6 +884,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_set_fan_curve(77, NULL);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -877,6 +923,7 @@ int main(void)
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
+    test_fan_curve_summary();
 #else
     test_disabled_hwmon_stubs();
 #endif

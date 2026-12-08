@@ -67,6 +67,8 @@ static const u32 nv_rs_hwmon_live_bits[NV_RS_HWMON_LIVE_COUNT] = {
 
 static_assert(sizeof(struct nv_rs_hwmon_sample) == 56,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
+static_assert(sizeof(struct nv_rs_fan_curve_info) == 44,
+              "nv_rs_fan_curve_info ABI mismatch with Rust FanCurveInfo");
 
 /*
  * CONFIG_HWMON is optional: Debian's cloud-amd64 kernel ships with it unset, and
@@ -118,6 +120,8 @@ struct nv_rs_hwmon_slot {
     atomic_t mem_util_pct;
     atomic_t pstate;
     atomic_t fan_pwm;
+    bool fan_curve_valid;
+    struct nv_rs_fan_curve_info fan_curve;
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
@@ -649,12 +653,78 @@ static ssize_t pstate_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pstate);
 
+static ssize_t fan_curve_show(struct device *dev,
+                              struct device_attribute *attr,
+                              char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_fan_curve_info info;
+    unsigned long flags;
+    bool valid;
+    char pts[96];
+    int pos = 0;
+    unsigned int i, count, tj_abs;
+    const char *sign;
+    (void)attr;
+
+    if (!slot)
+        return -EINVAL;
+    if (READ_ONCE(slot->removing))
+        return -ENODATA;
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    if (READ_ONCE(slot->removing) || !slot->fan_curve_valid) {
+        valid = false;
+    } else {
+        valid = true;
+        info = slot->fan_curve;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    if (!valid)
+        return -ENODATA;
+
+    pts[0] = '\0';
+    count = info.sample_count;
+    if (count > NV_RS_FAN_CURVE_SAMPLES)
+        count = NV_RS_FAN_CURVE_SAMPLES;
+    for (i = 0; i < count; i++) {
+        int rem = (int)sizeof(pts) - pos;
+        int n;
+        if (rem <= 1)
+            break;
+        n = snprintf(pts + pos, (size_t)rem, "%s%u:%u",
+                     i ? "," : "", info.sample_temps[i], info.sample_pwms[i]);
+        if (n < 0)
+            break;
+        if (n >= rem) {
+            pos = (int)sizeof(pts) - 1;
+            break;
+        }
+        pos += n;
+    }
+
+    sign = info.tj_mid_c10 < 0 ? "-" : "";
+    tj_abs = info.tj_mid_c10 < 0
+                 ? (unsigned int)(-(long long)info.tj_mid_c10)
+                 : (unsigned int)info.tj_mid_c10;
+    return sysfs_emit(buf,
+                      "mode=%s min=%u%% max=%u%% pivot=%s%u.%uC:%u%%(%urpm) slope0=%u.%02u%%/C slope1=%u.%02u%%/C points=%s\n",
+                      info.is_custom ? "custom" : "vbios",
+                      info.pwm_min_pct, info.pwm_max_pct,
+                      sign, tj_abs / 10u, tj_abs % 10u,
+                      info.pwm_mid_pct, info.rpm_mid,
+                      info.pwm_slope0_c100 / 100u, info.pwm_slope0_c100 % 100u,
+                      info.pwm_slope1_c100 / 100u, info.pwm_slope1_c100 % 100u,
+                      pts);
+}
+static DEVICE_ATTR_RO(fan_curve);
+
 static struct attribute *nv_rs_hwmon_extra_attrs[] = {
     &dev_attr_gpc_clock_mhz.attr,
     &dev_attr_mem_clock_mhz.attr,
     &dev_attr_gpu_util_pct.attr,
     &dev_attr_mem_util_pct.attr,
     &dev_attr_pstate.attr,
+    &dev_attr_fan_curve.attr,
     NULL,
 };
 ATTRIBUTE_GROUPS(nv_rs_hwmon_extra);
@@ -711,6 +781,8 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     atomic_set(&slot->mem_util_pct, 0);
     atomic_set(&slot->pstate, 0);
     atomic_set(&slot->fan_pwm, -1);
+    slot->fan_curve_valid = false;
+    memset(&slot->fan_curve, 0, sizeof(slot->fan_curve));
 
     slot->in_use = true;
     hwmon = hwmon_device_register_with_info(dev, "nvdriver", slot,
@@ -919,6 +991,31 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
+void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *info)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                if (info) {
+                    slot->fan_curve = *info;
+                    slot->fan_curve_valid = true;
+                } else {
+                    slot->fan_curve_valid = false;
+                    memset(&slot->fan_curve, 0, sizeof(slot->fan_curve));
+                }
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 /*
@@ -976,6 +1073,11 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+
+void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *info)
+{
+    (void)gpu_id; (void)info;
 }
 
 #endif /* IS_ENABLED(CONFIG_HWMON) */

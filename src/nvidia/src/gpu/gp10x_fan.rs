@@ -138,6 +138,94 @@ struct PolicyEntry {
 pub struct FanTables {
     cooler: CoolerEntry,
     policy: PolicyEntry,
+    custom_override: Option<EffectiveCurve>,
+}
+
+pub const MIN_CURVE_POINTS: usize = 2;
+pub const MAX_CURVE_POINTS: usize = 8;
+pub const MAX_CURVE_TEMP_C: u8 = 105;
+pub const FAN_CURVE_SUMMARY_SAMPLES: usize = 10;
+
+/// One `(temp_c, pwm_pct)` knot of a user-supplied fan curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanCurvePoint {
+    pub temp_c: u8,
+    pub pwm_pct: u8,
+}
+
+/// Validated user-supplied fan curve (`2..=8` strictly increasing temperature knots,
+/// monotonically non-decreasing PWM percentages in `0..=100`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanCurve {
+    points: [FanCurvePoint; MAX_CURVE_POINTS],
+    len: usize,
+}
+
+/// Rejection reason for an invalid `gp10x_fan_curve` / `gp10x_fan_curve_map` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FanCurveError {
+    Empty = 1,
+    TooFewPoints = 2,
+    TooManyPoints = 3,
+    MalformedPoint = 4,
+    TempOutOfRange = 5,
+    NonMonotonicTemp = 6,
+    PctOutOfRange = 7,
+    DecreasingPct = 8,
+}
+
+/// Effective PMU dual-slope curve parameters encoded into `CLASS_COOLER` and `CLASS_POLICY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffectiveCurve {
+    pub is_custom: bool,
+    pub pwm_min_pct: u8,
+    pub pwm_max_pct: u8,
+    pub rpm_min: u16,
+    pub rpm_max: u16,
+    pub tj_mid_24_8: i32,
+    pub pwm_mid_16_16: u32,
+    pub pwm_slope0_8_24: u32,
+    pub pwm_slope1_8_24: u32,
+    pub rpm_mid: u32,
+    pub rpm_slope0_24_8: u32,
+    pub rpm_slope1_24_8: u32,
+}
+
+/// ABI-stable summary of the active/dry-run GP102 fan curve shared with C logging and hwmon.
+/// Must match `struct nv_rs_fan_curve_info` in `kernel-open/nvidia/hwmon_adapter.h` (44 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct FanCurveInfo {
+    pub is_custom: u8,
+    pub pwm_min_pct: u8,
+    pub pwm_max_pct: u8,
+    pub pwm_mid_pct: u8,
+    pub rpm_min: u16,
+    pub rpm_max: u16,
+    pub rpm_mid: u16,
+    pub sample_count: u8,
+    pub _pad: u8,
+    pub tj_mid_c10: i32,
+    pub pwm_slope0_c100: u32,
+    pub pwm_slope1_c100: u32,
+    pub sample_temps: [u8; FAN_CURVE_SUMMARY_SAMPLES],
+    pub sample_pwms: [u8; FAN_CURVE_SUMMARY_SAMPLES],
+}
+
+/// Result of resolving `gp10x_fan_curve` + `gp10x_fan_curve_map` for a PCI BDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FanCurveResolution<'a> {
+    /// No custom curve configured (or explicitly disabled via `off`/`vbios`/empty BDF override).
+    Vbios,
+    /// Valid custom curve to merge (`max(vbios, custom)`) into the PMU tables.
+    Custom(FanCurve),
+    /// Invalid custom curve specification; caller logs a warning and falls back to VBIOS.
+    Invalid {
+        err: FanCurveError,
+        from_map: bool,
+        raw: &'a [u8],
+    },
 }
 
 pub fn is_supported_device(pci_id: u32) -> bool {
@@ -286,7 +374,11 @@ impl FanTables {
 
         let cooler = Self::parse_cooler(rom, cooler_tbl, pwm_cfg0 & PWM_PERIOD_MASK, therm_ref)?;
         let policy = Self::parse_policy(policy_tbl)?;
-        Ok(Self { cooler, policy })
+        Ok(Self {
+            cooler,
+            policy,
+            custom_override: None,
+        })
     }
 
     fn parse_cooler(
@@ -469,6 +561,73 @@ impl FanTables {
         })
     }
 
+    /// Computes the unmodified VBIOS dual-slope curve parameters.
+    pub fn vbios_curve(&self) -> EffectiveCurve {
+        let c = &self.cooler;
+        let p = &self.policy;
+        let tj_low = sfxp11_5_to_24_8(p.tj_low);
+        let tj_mid = sfxp11_5_to_24_8(p.tj_mid);
+        let tj_high = sfxp11_5_to_24_8(p.tj_high);
+        let dt0 = (tj_mid - tj_low) as u64;
+        let dt1 = (tj_high - tj_mid) as u64;
+
+        let pwm_low = pct_to_ufxp16_16(p.pwm_low_pct);
+        let pwm_mid = pct_to_ufxp16_16(p.pwm_mid_pct);
+        let pwm_high = pct_to_ufxp16_16(p.pwm_high_pct);
+
+        // RM computes SFXP16.16 PWM slope then shifts << 8 to SFXP8.24 for PMU.
+        let pwm_slope0 = ((((u64::from(pwm_mid - pwm_low) << 8) + dt0 / 2) / dt0) as u32) << 8;
+        let pwm_slope1 = ((((u64::from(pwm_high - pwm_mid) << 8) + dt1 / 2) / dt1) as u32) << 8;
+        let rpm_slope0 = (((u64::from(p.rpm_mid - p.rpm_low) << 16) + dt0 / 2) / dt0) as u32;
+        let rpm_slope1 = (((u64::from(p.rpm_high - p.rpm_mid) << 16) + dt1 / 2) / dt1) as u32;
+
+        EffectiveCurve {
+            is_custom: false,
+            pwm_min_pct: c.pwm_min_pct,
+            pwm_max_pct: c.pwm_max_pct,
+            rpm_min: c.rpm_min,
+            rpm_max: c.rpm_max,
+            tj_mid_24_8: tj_mid,
+            pwm_mid_16_16: pwm_mid,
+            pwm_slope0_8_24: pwm_slope0,
+            pwm_slope1_8_24: pwm_slope1,
+            rpm_mid: u32::from(p.rpm_mid),
+            rpm_slope0_24_8: rpm_slope0,
+            rpm_slope1_24_8: rpm_slope1,
+        }
+    }
+
+    /// Returns the active effective curve (merged custom curve if applied, else VBIOS curve).
+    pub fn effective_curve(&self) -> EffectiveCurve {
+        match self.custom_override {
+            Some(eff) => eff,
+            None => self.vbios_curve(),
+        }
+    }
+
+    /// Applies a validated user fan curve by computing the tightest PMU dual-slope upper envelope
+    /// that stays at or above `max(vbios(T), custom(T))` for both PWM and RPM at every
+    /// temperature, clamped to the VBIOS cooler's `[pwm_min_pct, pwm_max_pct]` and
+    /// `[rpm_min, rpm_max]`.
+    #[inline(never)]
+    pub fn apply_custom_curve(&mut self, curve: &FanCurve) {
+        let vbios = self.vbios_curve();
+        let vbios_knots = [
+            sfxp11_5_to_24_8(self.policy.tj_low),
+            sfxp11_5_to_24_8(self.policy.tj_mid),
+            sfxp11_5_to_24_8(self.policy.tj_high),
+        ];
+        let eff = merge_custom_with_vbios(&vbios, &vbios_knots, curve);
+        self.custom_override = Some(eff);
+    }
+
+    /// Returns a copy of `self` with `curve` merged in.
+    pub fn with_custom_curve(&self, curve: &FanCurve) -> Self {
+        let mut out = *self;
+        out.apply_custom_curve(curve);
+        out
+    }
+
     #[inline(never)]
     pub fn serialize_cooler(&self, out: &mut [u8]) -> Result<(), NvStatus> {
         if out.len() != COOLER_GROUP_BYTES {
@@ -479,15 +638,16 @@ impl FanTables {
         out[1] = core::hint::black_box(0xff);
 
         let c = &self.cooler;
+        let eff = self.effective_curve();
         let obj = &mut out[COOLER_HEADER_BYTES..COOLER_HEADER_BYTES + COOLER_OBJECT_BYTES];
         obj[0x00] = core::hint::black_box(c.cooler_type);
         obj[0x06] = core::hint::black_box(1);
         obj[0x07] = core::hint::black_box(c.tach_rate);
         obj[0x08] = core::hint::black_box(c.tach_pin);
-        write_u32(obj, 0x0c, u32::from(c.rpm_min));
-        write_u32(obj, 0x10, u32::from(c.rpm_max));
-        write_u32(obj, 0x14, pct_to_ufxp16_16(c.pwm_min_pct));
-        write_u32(obj, 0x18, pct_to_ufxp16_16(c.pwm_max_pct));
+        write_u32(obj, 0x0c, u32::from(eff.rpm_min));
+        write_u32(obj, 0x10, u32::from(eff.rpm_max));
+        write_u32(obj, 0x14, pct_to_ufxp16_16(eff.pwm_min_pct));
+        write_u32(obj, 0x18, pct_to_ufxp16_16(eff.pwm_max_pct));
         write_u32(obj, 0x1c, c.pwm_period);
         write_u32(obj, 0x20, c.therm_ref);
         write_u32(obj, 0x24, 0x0001_0000);
@@ -510,21 +670,7 @@ impl FanTables {
         out[0x0c] = core::hint::black_box(1);
 
         let p = &self.policy;
-        let tj_low = sfxp11_5_to_24_8(p.tj_low);
-        let tj_mid = sfxp11_5_to_24_8(p.tj_mid);
-        let tj_high = sfxp11_5_to_24_8(p.tj_high);
-        let dt0 = (tj_mid - tj_low) as u64;
-        let dt1 = (tj_high - tj_mid) as u64;
-
-        let pwm_low = pct_to_ufxp16_16(p.pwm_low_pct);
-        let pwm_mid = pct_to_ufxp16_16(p.pwm_mid_pct);
-        let pwm_high = pct_to_ufxp16_16(p.pwm_high_pct);
-
-        // RM computes SFXP16.16 PWM slope then shifts << 8 to SFXP8.24 for PMU.
-        let pwm_slope0 = ((((u64::from(pwm_mid - pwm_low) << 8) + dt0 / 2) / dt0) as u32) << 8;
-        let pwm_slope1 = ((((u64::from(pwm_high - pwm_mid) << 8) + dt1 / 2) / dt1) as u32) << 8;
-        let rpm_slope0 = (((u64::from(p.rpm_mid - p.rpm_low) << 16) + dt0 / 2) / dt0) as u32;
-        let rpm_slope1 = (((u64::from(p.rpm_high - p.rpm_mid) << 16) + dt1 / 2) / dt1) as u32;
+        let eff = self.effective_curve();
 
         let obj = &mut out[POLICY_HEADER_BYTES..POLICY_HEADER_BYTES + POLICY_OBJECT_BYTES];
         obj[0x00] = core::hint::black_box(p.policy_type);
@@ -538,15 +684,890 @@ impl FanTables {
         obj[0x1d] = core::hint::black_box(p.iir_filter_power);
         write_i32(obj, 0x20, sfxp11_5_to_24_8(p.iir_filter_width_lower));
         write_i32(obj, 0x24, sfxp11_5_to_24_8(p.iir_filter_width_upper));
-        write_i32(obj, 0x28, tj_mid);
-        write_u32(obj, 0x2c, pwm_mid);
-        write_u32(obj, 0x30, u32::from(p.rpm_mid));
-        write_u32(obj, 0x34, pwm_slope0);
-        write_u32(obj, 0x38, rpm_slope0);
-        write_u32(obj, 0x3c, pwm_slope1);
-        write_u32(obj, 0x40, rpm_slope1);
+        write_i32(obj, 0x28, eff.tj_mid_24_8);
+        write_u32(obj, 0x2c, eff.pwm_mid_16_16);
+        write_u32(obj, 0x30, eff.rpm_mid);
+        write_u32(obj, 0x34, eff.pwm_slope0_8_24);
+        write_u32(obj, 0x38, eff.rpm_slope0_24_8);
+        write_u32(obj, 0x3c, eff.pwm_slope1_8_24);
+        write_u32(obj, 0x40, eff.rpm_slope1_24_8);
         obj[0x60] = core::hint::black_box(p.fan_stop_power_topology_idx);
         Ok(())
+    }
+}
+
+fn ufxp16_16_to_pct_round(v: u32) -> u8 {
+    (((u64::from(v) * 100) + 0x8000) >> 16).min(100) as u8
+}
+
+fn ufxp16_16_to_pct_min_ge(v: u32) -> u8 {
+    let mut pct = ((u64::from(v) * 100) >> 16).min(100) as u8;
+    while pct < 100 && pct_to_ufxp16_16(pct) < v {
+        pct += 1;
+    }
+    pct
+}
+
+fn rpm_for_pwm_16_16(vbios: &EffectiveCurve, pwm_16_16: u32) -> u32 {
+    let min_p = pct_to_ufxp16_16(vbios.pwm_min_pct);
+    let max_p = pct_to_ufxp16_16(vbios.pwm_max_pct);
+    let min_r = u32::from(vbios.rpm_min);
+    let max_r = u32::from(vbios.rpm_max);
+    if max_p <= min_p || max_r <= min_r {
+        return max_r;
+    }
+    let clamped = pwm_16_16.clamp(min_p, max_p);
+    let num = u64::from(clamped - min_p) * u64::from(max_r - min_r);
+    let den = u64::from(max_p - min_p);
+    (u64::from(min_r) + num.div_ceil(den)).min(u64::from(max_r)) as u32
+}
+
+impl FanCurve {
+    /// Returns the validated curve knots.
+    pub fn points(&self) -> &[FanCurvePoint] {
+        &self.points[..self.len]
+    }
+
+    /// Parses a comma-separated `temp_c:pwm_pct` fan curve string (strict validation).
+    pub fn parse(spec: &str) -> Result<Self, FanCurveError> {
+        Self::parse_bytes(spec.as_bytes())
+    }
+
+    /// Pure byte-slice parser for `temp_c:pwm_pct` curves (avoids pulling `from_utf8`/`memchr`
+    /// into `#![no_std]` kernel objects).
+    #[inline(never)]
+    pub fn parse_bytes(spec: &[u8]) -> Result<Self, FanCurveError> {
+        let trimmed = trim_ascii(spec);
+        if trimmed.is_empty() {
+            return Err(FanCurveError::Empty);
+        }
+        let mut points = [FanCurvePoint {
+            temp_c: 0,
+            pwm_pct: 0,
+        }; MAX_CURVE_POINTS];
+        let mut len = 0usize;
+        let mut rest = trimmed;
+        loop {
+            let (seg, next) = match find_byte(rest, b',') {
+                Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+                None => (rest, None),
+            };
+            let seg = trim_ascii(seg);
+            if seg.is_empty() {
+                return Err(FanCurveError::MalformedPoint);
+            }
+            let colon = find_byte(seg, b':').ok_or(FanCurveError::MalformedPoint)?;
+            let lhs = &seg[..colon];
+            let rhs = &seg[colon + 1..];
+            if find_byte(rhs, b':').is_some() {
+                return Err(FanCurveError::MalformedPoint);
+            }
+            let temp_u32 = parse_dec_u32(lhs).ok_or(FanCurveError::MalformedPoint)?;
+            let pct_u32 = parse_dec_u32(rhs).ok_or(FanCurveError::MalformedPoint)?;
+            if temp_u32 > u32::from(MAX_CURVE_TEMP_C) {
+                return Err(FanCurveError::TempOutOfRange);
+            }
+            if pct_u32 > 100 {
+                return Err(FanCurveError::PctOutOfRange);
+            }
+            let pt = FanCurvePoint {
+                temp_c: temp_u32 as u8,
+                pwm_pct: pct_u32 as u8,
+            };
+            if len > 0 {
+                let prev = points[len - 1];
+                if pt.temp_c <= prev.temp_c {
+                    return Err(FanCurveError::NonMonotonicTemp);
+                }
+                if pt.pwm_pct < prev.pwm_pct {
+                    return Err(FanCurveError::DecreasingPct);
+                }
+            }
+            if len >= MAX_CURVE_POINTS {
+                return Err(FanCurveError::TooManyPoints);
+            }
+            points[len] = pt;
+            len += 1;
+            match next {
+                Some(tail) => rest = tail,
+                None => break,
+            }
+        }
+        if len < MIN_CURVE_POINTS {
+            return Err(FanCurveError::TooFewPoints);
+        }
+        Ok(Self { points, len })
+    }
+
+    /// Evaluates the piecewise-linear user curve at `temp_24_8` (SFXP24.8 °C), clamped to
+    /// `[pwm_min_pct, pwm_max_pct]`, returning UFXP16.16 PWM fraction.
+    pub fn eval_pwm_16_16(&self, temp_24_8: i32, pwm_min_pct: u8, pwm_max_pct: u8) -> u32 {
+        let pts = self.points();
+        let clamp_pct = |p: u8| pct_to_ufxp16_16(p.clamp(pwm_min_pct, pwm_max_pct));
+        let first_t = i32::from(pts[0].temp_c) << 8;
+        if temp_24_8 <= first_t {
+            return clamp_pct(pts[0].pwm_pct);
+        }
+        let last = pts[pts.len() - 1];
+        let last_t = i32::from(last.temp_c) << 8;
+        if temp_24_8 >= last_t {
+            return clamp_pct(last.pwm_pct);
+        }
+        let mut i = 0usize;
+        while i + 1 < pts.len() {
+            let t0 = i32::from(pts[i].temp_c) << 8;
+            let t1 = i32::from(pts[i + 1].temp_c) << 8;
+            if temp_24_8 <= t1 {
+                let p0 = clamp_pct(pts[i].pwm_pct);
+                let p1 = clamp_pct(pts[i + 1].pwm_pct);
+                let dt = (t1 - t0) as u64;
+                let dx = (temp_24_8 - t0) as u64;
+                let num = dx * u64::from(p1 - p0);
+                // Ceil keeps the target at or above the exact linear segment.
+                return p0 + num.div_ceil(dt) as u32;
+            }
+            i += 1;
+        }
+        clamp_pct(last.pwm_pct)
+    }
+}
+
+impl FanCurveInfo {
+    pub const fn zeroed() -> Self {
+        Self {
+            is_custom: 0,
+            pwm_min_pct: 0,
+            pwm_max_pct: 0,
+            pwm_mid_pct: 0,
+            rpm_min: 0,
+            rpm_max: 0,
+            rpm_mid: 0,
+            sample_count: 0,
+            _pad: 0,
+            tj_mid_c10: 0,
+            pwm_slope0_c100: 0,
+            pwm_slope1_c100: 0,
+            sample_temps: [0; FAN_CURVE_SUMMARY_SAMPLES],
+            sample_pwms: [0; FAN_CURVE_SUMMARY_SAMPLES],
+        }
+    }
+}
+
+impl EffectiveCurve {
+    /// Evaluates the PMU dual-slope PWM curve at `temp_24_8` (SFXP24.8 °C), returning UFXP16.16.
+    pub fn eval_pwm_16_16(&self, temp_24_8: i32) -> u32 {
+        let min_v = pct_to_ufxp16_16(self.pwm_min_pct);
+        let max_v = pct_to_ufxp16_16(self.pwm_max_pct);
+        let raw = if temp_24_8 <= self.tj_mid_24_8 {
+            let dt = (self.tj_mid_24_8 - temp_24_8) as u64;
+            let delta = (dt * u64::from(self.pwm_slope0_8_24)) >> 16;
+            u64::from(self.pwm_mid_16_16).saturating_sub(delta)
+        } else {
+            let dt = (temp_24_8 - self.tj_mid_24_8) as u64;
+            let delta = (dt * u64::from(self.pwm_slope1_8_24)) >> 16;
+            u64::from(self.pwm_mid_16_16).saturating_add(delta)
+        };
+        raw.clamp(u64::from(min_v), u64::from(max_v)) as u32
+    }
+
+    /// Evaluates the PMU dual-slope PWM curve at integer `temp_c`, returning rounded `0..=100` %.
+    pub fn eval_pwm_pct(&self, temp_c: u8) -> u8 {
+        ufxp16_16_to_pct_round(self.eval_pwm_16_16(i32::from(temp_c) << 8))
+    }
+
+    /// Evaluates the PMU dual-slope RPM curve at `temp_24_8` (SFXP24.8 °C), returning RPM.
+    pub fn eval_rpm(&self, temp_24_8: i32) -> u32 {
+        let min_r = u64::from(self.rpm_min);
+        let max_r = u64::from(self.rpm_max);
+        let raw = if temp_24_8 <= self.tj_mid_24_8 {
+            let dt = (self.tj_mid_24_8 - temp_24_8) as u64;
+            let delta = (dt * u64::from(self.rpm_slope0_24_8)) >> 16;
+            u64::from(self.rpm_mid).saturating_sub(delta)
+        } else {
+            let dt = (temp_24_8 - self.tj_mid_24_8) as u64;
+            let delta = (dt * u64::from(self.rpm_slope1_24_8)) >> 16;
+            u64::from(self.rpm_mid).saturating_add(delta)
+        };
+        raw.clamp(min_r, max_r) as u32
+    }
+
+    /// Populates `out` with an ABI-stable summary of this effective curve for dmesg/hwmon.
+    #[inline(never)]
+    pub fn fill_summary_info(&self, user_curve: Option<&FanCurve>, out: &mut FanCurveInfo) {
+        out.is_custom = core::hint::black_box(u8::from(self.is_custom));
+        out.pwm_min_pct = core::hint::black_box(self.pwm_min_pct);
+        out.pwm_max_pct = core::hint::black_box(self.pwm_max_pct);
+        out.pwm_mid_pct = core::hint::black_box(ufxp16_16_to_pct_round(self.pwm_mid_16_16));
+        out.rpm_min = core::hint::black_box(self.rpm_min);
+        out.rpm_max = core::hint::black_box(self.rpm_max);
+        out.rpm_mid = core::hint::black_box(self.rpm_mid.min(u32::from(u16::MAX)) as u16);
+        let tj_c10 = ((i64::from(self.tj_mid_24_8) * 10 + 128) >> 8)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        out.tj_mid_c10 = core::hint::black_box(tj_c10);
+        // pwm_slope is SFXP8.24 (fraction/C << 24); * 10000 >> 24 yields hundredths of %/C.
+        let s0_c100 = ((u64::from(self.pwm_slope0_8_24) * 10_000 + (1u64 << 23)) >> 24) as u32;
+        let s1_c100 = ((u64::from(self.pwm_slope1_8_24) * 10_000 + (1u64 << 23)) >> 24) as u32;
+        out.pwm_slope0_c100 = core::hint::black_box(s0_c100);
+        out.pwm_slope1_c100 = core::hint::black_box(s1_c100);
+
+        let mut temps = [0u8; FAN_CURVE_SUMMARY_SAMPLES];
+        let mut count = 0usize;
+        let insert = |t: u8, temps: &mut [u8; FAN_CURVE_SUMMARY_SAMPLES], count: &mut usize| {
+            let mut i = 0usize;
+            while i < *count {
+                if temps[i] == t {
+                    return;
+                }
+                i += 1;
+            }
+            if *count < FAN_CURVE_SUMMARY_SAMPLES {
+                temps[*count] = t;
+                *count += 1;
+            }
+        };
+        if let Some(curve) = user_curve {
+            for pt in curve.points() {
+                insert(pt.temp_c, &mut temps, &mut count);
+            }
+        }
+        let pivot_c = ((self.tj_mid_24_8 + 128) >> 8).clamp(0, 120) as u8;
+        insert(pivot_c, &mut temps, &mut count);
+        let anchors: [u8; 10] = [40, 50, 60, 65, 70, 75, 80, 82, 85, 90];
+        for &a in &anchors {
+            insert(a, &mut temps, &mut count);
+        }
+        // Insertion sort on <= 10 elements (zero std/slice sort overhead).
+        let mut i = 1usize;
+        while i < count {
+            let key = temps[i];
+            let mut j = i;
+            while j > 0 && temps[j - 1] > key {
+                temps[j] = temps[j - 1];
+                j -= 1;
+            }
+            temps[j] = key;
+            i += 1;
+        }
+        let mut k = 0usize;
+        while k < FAN_CURVE_SUMMARY_SAMPLES {
+            let t = if k < count { temps[k] } else { 0 };
+            let p = if k < count { self.eval_pwm_pct(t) } else { 0 };
+            out.sample_temps[k] = core::hint::black_box(t);
+            out.sample_pwms[k] = core::hint::black_box(p);
+            k += 1;
+        }
+        out.sample_count = core::hint::black_box(count as u8);
+        out._pad = core::hint::black_box(0);
+    }
+}
+
+#[inline(never)]
+fn merge_custom_with_vbios(
+    vbios: &EffectiveCurve,
+    vbios_knots: &[i32; 3],
+    curve: &FanCurve,
+) -> EffectiveCurve {
+    const MAX_SAMPLE_C: i32 = 120;
+    const MAX_PWM_SLOPE_16_16: u64 = 0x0001_0000;
+
+    let target_pwm = |t_24_8: i32| -> u32 {
+        let v = vbios.eval_pwm_16_16(t_24_8);
+        let u = curve.eval_pwm_16_16(t_24_8, vbios.pwm_min_pct, vbios.pwm_max_pct);
+        v.max(u)
+    };
+    let target_rpm = |t_24_8: i32| -> u32 {
+        let vr = vbios.eval_rpm(t_24_8);
+        let ur = rpm_for_pwm_16_16(vbios, target_pwm(t_24_8));
+        vr.max(ur)
+            .clamp(u32::from(vbios.rpm_min), u32::from(vbios.rpm_max))
+    };
+
+    // Fast path: if the custom curve never exceeds VBIOS PWM or RPM anywhere, preserve exact VBIOS.
+    let mut exceeds_vbios = false;
+    let mut c = 0i32;
+    while c <= MAX_SAMPLE_C {
+        let t = c << 8;
+        if target_pwm(t) > vbios.eval_pwm_16_16(t) || target_rpm(t) > vbios.eval_rpm(t) {
+            exceeds_vbios = true;
+            break;
+        }
+        c += 1;
+    }
+    if !exceeds_vbios {
+        for &kt in vbios_knots {
+            if target_pwm(kt) > vbios.eval_pwm_16_16(kt) || target_rpm(kt) > vbios.eval_rpm(kt) {
+                exceeds_vbios = true;
+                break;
+            }
+        }
+    }
+    if !exceeds_vbios {
+        let mut unchanged = *vbios;
+        unchanged.is_custom = true;
+        return unchanged;
+    }
+
+    let floor_pwm_16 = target_pwm(0);
+    let eff_pwm_min_pct = vbios
+        .pwm_min_pct
+        .max(ufxp16_16_to_pct_min_ge(floor_pwm_16))
+        .min(vbios.pwm_max_pct);
+    let eff_pwm_min_16 = pct_to_ufxp16_16(eff_pwm_min_pct);
+    let eff_pwm_max_16 = pct_to_ufxp16_16(vbios.pwm_max_pct);
+
+    let floor_rpm = target_rpm(0);
+    let eff_rpm_min = vbios
+        .rpm_min
+        .max(floor_rpm.min(u32::from(u16::MAX)) as u16)
+        .min(vbios.rpm_max);
+
+    let mut best_max_exc = u64::MAX;
+    let mut best_sum_exc = u64::MAX;
+    let mut best_tj_mid = vbios.tj_mid_24_8;
+    let mut best_pwm_mid = eff_pwm_max_16;
+    let mut best_s0 = 0u32;
+    let mut best_s1 = 0u32;
+
+    // Evaluate integer pivot temperatures 1..=119 plus the exact VBIOS tj_mid (in case fractional).
+    let mut idx = 0i32;
+    while idx <= 119 {
+        let tm_24_8 = if idx == 0 {
+            vbios.tj_mid_24_8
+        } else {
+            idx << 8
+        };
+        idx += 1;
+        if tm_24_8 <= 0 || tm_24_8 >= (MAX_SAMPLE_C << 8) {
+            continue;
+        }
+        let m_tm = target_pwm(tm_24_8).clamp(eff_pwm_min_16, eff_pwm_max_16);
+        let base_pct = ufxp16_16_to_pct_min_ge(m_tm);
+        // Try exact m_tm (offset 0) plus +0..+4% lifts above base_pct for tighter global envelopes.
+        let mut lift = 0u8;
+        while lift <= 5 {
+            let pm = if lift == 0 {
+                m_tm
+            } else {
+                let pct = base_pct.saturating_add(lift - 1).min(vbios.pwm_max_pct);
+                pct_to_ufxp16_16(pct).max(m_tm).min(eff_pwm_max_16)
+            };
+            lift += 1;
+
+            // Compute maximum safe slope0 (floor) so pm - (tm - t) * s0 >= target_pwm(t) for t < tm.
+            let mut s0_cap = MAX_PWM_SLOPE_16_16;
+            let mut has_lower = false;
+            let mut feasible = true;
+
+            let mut check_lower = |t_24_8: i32, next_above_floor: bool| -> bool {
+                if t_24_8 >= tm_24_8 {
+                    return true;
+                }
+                let mt = target_pwm(t_24_8);
+                if mt > eff_pwm_min_16 || next_above_floor {
+                    if pm < mt {
+                        return false;
+                    }
+                    has_lower = true;
+                    let dt = (tm_24_8 - t_24_8) as u64;
+                    let bound = (u64::from(pm - mt) << 8) / dt;
+                    if bound < s0_cap {
+                        s0_cap = bound;
+                    }
+                }
+                true
+            };
+
+            let mut h = 0i32;
+            while h < MAX_SAMPLE_C * 2 {
+                let t = h << 7;
+                if t >= tm_24_8 {
+                    break;
+                }
+                let next_t = ((h + 1) << 7).min(tm_24_8);
+                if !check_lower(t, target_pwm(next_t) > eff_pwm_min_16) {
+                    feasible = false;
+                    break;
+                }
+                h += 1;
+            }
+            if feasible {
+                for &kt in vbios_knots {
+                    if kt >= 0 && kt < tm_24_8 && !check_lower(kt, target_pwm(kt) > eff_pwm_min_16)
+                    {
+                        feasible = false;
+                        break;
+                    }
+                }
+            }
+            if !feasible {
+                continue;
+            }
+            let s0_16_16 = if has_lower {
+                s0_cap.min(MAX_PWM_SLOPE_16_16)
+            } else {
+                0
+            };
+
+            // Compute minimum safe slope1 (ceil) so pm + (t - tm) * s1 >= target_pwm(t) for t > tm.
+            let mut s1_need = 0u64;
+            let mut check_upper = |t_24_8: i32| {
+                if t_24_8 <= tm_24_8 {
+                    return;
+                }
+                let mt = target_pwm(t_24_8);
+                if mt > pm {
+                    let dt = (t_24_8 - tm_24_8) as u64;
+                    let need = (u64::from(mt - pm) << 8).div_ceil(dt);
+                    if need > s1_need {
+                        s1_need = need;
+                    }
+                }
+            };
+            let mut u_h = (tm_24_8 >> 7) + 1;
+            while u_h <= MAX_SAMPLE_C * 2 {
+                check_upper(u_h << 7);
+                u_h += 1;
+            }
+            for &kt in vbios_knots {
+                if kt > tm_24_8 && kt <= (MAX_SAMPLE_C << 8) {
+                    check_upper(kt);
+                }
+            }
+            if s1_need > MAX_PWM_SLOPE_16_16 {
+                continue;
+            }
+
+            let cand_s0 = (s0_16_16 as u32) << 8;
+            let cand_s1 = (s1_need as u32) << 8;
+            let cand_curve = EffectiveCurve {
+                is_custom: true,
+                pwm_min_pct: eff_pwm_min_pct,
+                pwm_max_pct: vbios.pwm_max_pct,
+                rpm_min: eff_rpm_min,
+                rpm_max: vbios.rpm_max,
+                tj_mid_24_8: tm_24_8,
+                pwm_mid_16_16: pm,
+                pwm_slope0_8_24: cand_s0,
+                pwm_slope1_8_24: cand_s1,
+                rpm_mid: u32::from(eff_rpm_min),
+                rpm_slope0_24_8: 0,
+                rpm_slope1_24_8: 0,
+            };
+
+            // Verify dominance and score excess over 0..=120 C.
+            let mut max_exc = 0u64;
+            let mut sum_exc = 0u64;
+            let mut ok = true;
+            let mut sc = 0i32;
+            while sc <= MAX_SAMPLE_C {
+                let t = sc << 8;
+                let got = cand_curve.eval_pwm_16_16(t);
+                let want = target_pwm(t);
+                if got < want {
+                    ok = false;
+                    break;
+                }
+                let exc = u64::from(got - want);
+                if (30..=100).contains(&sc) {
+                    if exc > max_exc {
+                        max_exc = exc;
+                    }
+                    sum_exc += exc;
+                }
+                sc += 1;
+            }
+            if ok {
+                for &kt in vbios_knots {
+                    if (0..=(MAX_SAMPLE_C << 8)).contains(&kt)
+                        && cand_curve.eval_pwm_16_16(kt) < target_pwm(kt)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && (max_exc < best_max_exc || (max_exc == best_max_exc && sum_exc < best_sum_exc))
+            {
+                best_max_exc = max_exc;
+                best_sum_exc = sum_exc;
+                best_tj_mid = tm_24_8;
+                best_pwm_mid = pm;
+                best_s0 = cand_s0;
+                best_s1 = cand_s1;
+            }
+        }
+    }
+
+    // Fit the tightest upper-bounding RPM dual-slope envelope at the chosen shared pivot.
+    let eff_rpm_min_u32 = u32::from(eff_rpm_min);
+    let eff_rpm_max_u32 = u32::from(vbios.rpm_max);
+    let max_rpm_slope = u64::from(eff_rpm_max_u32) << 8;
+    let base_rpm_mid = target_rpm(best_tj_mid).clamp(eff_rpm_min_u32, eff_rpm_max_u32);
+    let rpm_step = ((eff_rpm_max_u32 - eff_rpm_min_u32) / 50).max(1);
+
+    let mut best_rpm_exc = u64::MAX;
+    let mut best_rpm_sum = u64::MAX;
+    let mut best_rpm_mid = eff_rpm_max_u32;
+    let mut best_rs0 = 0u32;
+    let mut best_rs1 = 0u32;
+
+    let mut rlift = 0u32;
+    while rlift <= 4 {
+        let rm = base_rpm_mid
+            .saturating_add(rlift.saturating_mul(rpm_step))
+            .min(eff_rpm_max_u32);
+        rlift += 1;
+
+        let mut rs0_cap = max_rpm_slope;
+        let mut has_rlower = false;
+        let mut rfeasible = true;
+
+        let mut check_rlower = |t_24_8: i32, next_above_floor: bool| -> bool {
+            if t_24_8 >= best_tj_mid {
+                return true;
+            }
+            let mr = target_rpm(t_24_8);
+            if mr > eff_rpm_min_u32 || next_above_floor {
+                if rm < mr {
+                    return false;
+                }
+                has_rlower = true;
+                let dt = (best_tj_mid - t_24_8) as u64;
+                let bound = (u64::from(rm - mr) << 16) / dt;
+                if bound < rs0_cap {
+                    rs0_cap = bound;
+                }
+            }
+            true
+        };
+
+        let mut h = 0i32;
+        while h < MAX_SAMPLE_C * 2 {
+            let t = h << 7;
+            if t >= best_tj_mid {
+                break;
+            }
+            let next_t = ((h + 1) << 7).min(best_tj_mid);
+            if !check_rlower(t, target_rpm(next_t) > eff_rpm_min_u32) {
+                rfeasible = false;
+                break;
+            }
+            h += 1;
+        }
+        if rfeasible {
+            for &kt in vbios_knots {
+                if kt >= 0
+                    && kt < best_tj_mid
+                    && !check_rlower(kt, target_rpm(kt) > eff_rpm_min_u32)
+                {
+                    rfeasible = false;
+                    break;
+                }
+            }
+        }
+        if !rfeasible {
+            continue;
+        }
+        let rs0 = if has_rlower {
+            rs0_cap.min(max_rpm_slope) as u32
+        } else {
+            0
+        };
+
+        let mut rs1_need = 0u64;
+        let mut check_rupper = |t_24_8: i32| {
+            if t_24_8 <= best_tj_mid {
+                return;
+            }
+            let mr = target_rpm(t_24_8);
+            if mr > rm {
+                let dt = (t_24_8 - best_tj_mid) as u64;
+                let need = (u64::from(mr - rm) << 16).div_ceil(dt);
+                if need > rs1_need {
+                    rs1_need = need;
+                }
+            }
+        };
+        let mut u_h = (best_tj_mid >> 7) + 1;
+        while u_h <= MAX_SAMPLE_C * 2 {
+            check_rupper(u_h << 7);
+            u_h += 1;
+        }
+        for &kt in vbios_knots {
+            if kt > best_tj_mid && kt <= (MAX_SAMPLE_C << 8) {
+                check_rupper(kt);
+            }
+        }
+        if rs1_need > max_rpm_slope {
+            continue;
+        }
+        let rs1 = rs1_need as u32;
+
+        let cand = EffectiveCurve {
+            is_custom: true,
+            pwm_min_pct: eff_pwm_min_pct,
+            pwm_max_pct: vbios.pwm_max_pct,
+            rpm_min: eff_rpm_min,
+            rpm_max: vbios.rpm_max,
+            tj_mid_24_8: best_tj_mid,
+            pwm_mid_16_16: best_pwm_mid,
+            pwm_slope0_8_24: best_s0,
+            pwm_slope1_8_24: best_s1,
+            rpm_mid: rm,
+            rpm_slope0_24_8: rs0,
+            rpm_slope1_24_8: rs1,
+        };
+        let mut max_e = 0u64;
+        let mut sum_e = 0u64;
+        let mut ok = true;
+        let mut sc = 0i32;
+        while sc <= MAX_SAMPLE_C {
+            let t = sc << 8;
+            let got = cand.eval_rpm(t);
+            let want = target_rpm(t);
+            if got < want {
+                ok = false;
+                break;
+            }
+            if (30..=100).contains(&sc) {
+                let e = u64::from(got - want);
+                if e > max_e {
+                    max_e = e;
+                }
+                sum_e += e;
+            }
+            sc += 1;
+        }
+        if ok {
+            for &kt in vbios_knots {
+                if (0..=(MAX_SAMPLE_C << 8)).contains(&kt) && cand.eval_rpm(kt) < target_rpm(kt) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && (max_e < best_rpm_exc || (max_e == best_rpm_exc && sum_e < best_rpm_sum)) {
+            best_rpm_exc = max_e;
+            best_rpm_sum = sum_e;
+            best_rpm_mid = rm;
+            best_rs0 = rs0;
+            best_rs1 = rs1;
+        }
+    }
+
+    EffectiveCurve {
+        is_custom: true,
+        pwm_min_pct: eff_pwm_min_pct,
+        pwm_max_pct: vbios.pwm_max_pct,
+        rpm_min: eff_rpm_min,
+        rpm_max: vbios.rpm_max,
+        tj_mid_24_8: best_tj_mid,
+        pwm_mid_16_16: best_pwm_mid,
+        pwm_slope0_8_24: best_s0,
+        pwm_slope1_8_24: best_s1,
+        rpm_mid: best_rpm_mid,
+        rpm_slope0_24_8: best_rs0,
+        rpm_slope1_24_8: best_rs1,
+    }
+}
+
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        if s[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn parse_dec_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() || s.len() > 9 {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn parse_hex_u16(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in s {
+        let d = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn eq_ignore_ascii_case(a: &[u8], lower_lit: &[u8]) -> bool {
+    if a.len() != lower_lit.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != lower_lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_vbios_keyword(trimmed: &[u8]) -> bool {
+    trimmed.is_empty()
+        || eq_ignore_ascii_case(trimmed, b"off")
+        || eq_ignore_ascii_case(trimmed, b"vbios")
+}
+
+fn parse_bdf_prefix(bdf: &[u8]) -> Option<(Option<u16>, u8, u8, u8)> {
+    let dot_pos = rfind_byte(bdf, b'.')?;
+    let func = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
+    if func > 7 {
+        return None;
+    }
+    let dev_part = &bdf[..dot_pos];
+    let c1 = find_byte(dev_part, b':')?;
+    let after_c1 = &dev_part[c1 + 1..];
+    let (dom_opt, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
+        Some(c2) => {
+            let d_tail = &after_c1[c2 + 1..];
+            if find_byte(d_tail, b':').is_some() {
+                return None;
+            }
+            let dom = parse_hex_u16(&dev_part[..c1])?;
+            (Some(dom), &after_c1[..c2], d_tail)
+        }
+        None => (None, &dev_part[..c1], after_c1),
+    };
+    let bus = parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok())?;
+    let dev = parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok())?;
+    if dev > 31 {
+        return None;
+    }
+    Some((dom_opt, bus, dev, func))
+}
+
+/// Resolves `gp10x_fan_curve` and semicolon-separated per-BDF `gp10x_fan_curve_map`
+/// (e.g. `b"0000:01:00.0=50:30,65:50,75:70,82:100;02:00.0=off"`) for `(domain, bus, dev, func)`.
+///
+/// Returns `(resolution, malformed_map_entry)` where `malformed_map_entry` points to the first
+/// non-empty map entry whose `BDF=...` prefix could not be parsed (if any).
+#[inline(never)]
+pub fn resolve_fan_curve_for_bdf<'a>(
+    global_spec: &'a [u8],
+    map_spec: &'a [u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> (FanCurveResolution<'a>, Option<&'a [u8]>) {
+    let mut matched_rhs: Option<&'a [u8]> = None;
+    let mut first_bad_entry: Option<&'a [u8]> = None;
+
+    let mut rest = map_spec;
+    while !rest.is_empty() {
+        let (entry_raw, next) = match find_byte(rest, b';') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let entry = trim_ascii(entry_raw);
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(eq_pos) = find_byte(entry, b'=') else {
+            if first_bad_entry.is_none() {
+                first_bad_entry = Some(entry);
+            }
+            continue;
+        };
+        let bdf = trim_ascii(&entry[..eq_pos]);
+        let rhs = trim_ascii(&entry[eq_pos + 1..]);
+        let Some((dom_opt, b, d, f)) = parse_bdf_prefix(bdf) else {
+            if first_bad_entry.is_none() {
+                first_bad_entry = Some(entry);
+            }
+            continue;
+        };
+        if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
+            matched_rhs = Some(rhs);
+        }
+    }
+
+    if let Some(rhs) = matched_rhs {
+        if is_vbios_keyword(rhs) {
+            return (FanCurveResolution::Vbios, first_bad_entry);
+        }
+        return match FanCurve::parse_bytes(rhs) {
+            Ok(curve) => (FanCurveResolution::Custom(curve), first_bad_entry),
+            Err(err) => (
+                FanCurveResolution::Invalid {
+                    err,
+                    from_map: true,
+                    raw: rhs,
+                },
+                first_bad_entry,
+            ),
+        };
+    }
+
+    let global = trim_ascii(global_spec);
+    if is_vbios_keyword(global) {
+        return (FanCurveResolution::Vbios, first_bad_entry);
+    }
+    match FanCurve::parse_bytes(global) {
+        Ok(curve) => (FanCurveResolution::Custom(curve), first_bad_entry),
+        Err(err) => (
+            FanCurveResolution::Invalid {
+                err,
+                from_map: false,
+                raw: global,
+            },
+            first_bad_entry,
+        ),
     }
 }
 
@@ -997,5 +2018,322 @@ mod tests {
         assert_eq!(FanPmuMode::from_param(2), FanPmuMode::DryRun);
         assert_eq!(FanPmuMode::from_param(3), FanPmuMode::Off);
         assert_eq!(FanPmuMode::from_param(u32::MAX), FanPmuMode::Off);
+    }
+
+    #[test]
+    fn fan_curve_info_abi_size_matches_c_header() {
+        assert_eq!(core::mem::size_of::<FanCurveInfo>(), 44);
+        assert_eq!(core::mem::align_of::<FanCurveInfo>(), 4);
+    }
+
+    #[test]
+    fn fan_curve_parser_accepts_valid_and_rejects_invalid_specs() {
+        let c = FanCurve::parse("50:30,65:50,75:70,82:100").unwrap();
+        assert_eq!(
+            c.points(),
+            &[
+                FanCurvePoint {
+                    temp_c: 50,
+                    pwm_pct: 30
+                },
+                FanCurvePoint {
+                    temp_c: 65,
+                    pwm_pct: 50
+                },
+                FanCurvePoint {
+                    temp_c: 75,
+                    pwm_pct: 70
+                },
+                FanCurvePoint {
+                    temp_c: 82,
+                    pwm_pct: 100
+                },
+            ]
+        );
+        // Whitespace around commas, flat curve, boundary values, and max 8 points all pass.
+        let flat = FanCurve::parse(" 0:60 , 105:60 ").unwrap();
+        assert_eq!(flat.points().len(), 2);
+        let max8 = FanCurve::parse("30:20,40:30,50:40,60:50,70:60,75:70,80:85,85:100").unwrap();
+        assert_eq!(max8.points().len(), MAX_CURVE_POINTS);
+
+        assert_eq!(FanCurve::parse(""), Err(FanCurveError::Empty));
+        assert_eq!(FanCurve::parse("   "), Err(FanCurveError::Empty));
+        assert_eq!(FanCurve::parse("50:30"), Err(FanCurveError::TooFewPoints));
+        assert_eq!(
+            FanCurve::parse("20:10,30:20,40:30,50:40,60:50,70:60,75:70,80:85,85:100"),
+            Err(FanCurveError::TooManyPoints)
+        );
+        for bad in [
+            "50:30,",
+            ",50:30,70:80",
+            "50:30,,70:80",
+            "50-30,70:80",
+            "50:30:1,70:80",
+            "50:abc,70:80",
+            "-5:30,70:80",
+            "50: 30,70:80",
+            "50 :30,70:80",
+        ] {
+            assert_eq!(
+                FanCurve::parse(bad),
+                Err(FanCurveError::MalformedPoint),
+                "expected MalformedPoint for {bad:?}"
+            );
+        }
+        assert_eq!(
+            FanCurve::parse("50:30,106:100"),
+            Err(FanCurveError::TempOutOfRange)
+        );
+        assert_eq!(
+            FanCurve::parse("50:30,50:60"),
+            Err(FanCurveError::NonMonotonicTemp)
+        );
+        assert_eq!(
+            FanCurve::parse("70:50,60:80"),
+            Err(FanCurveError::NonMonotonicTemp)
+        );
+        assert_eq!(
+            FanCurve::parse("50:30,80:101"),
+            Err(FanCurveError::PctOutOfRange)
+        );
+        assert_eq!(
+            FanCurve::parse("50:60,70:40"),
+            Err(FanCurveError::DecreasingPct)
+        );
+    }
+
+    #[test]
+    fn fan_curve_bdf_map_resolution_matches_and_falls_back_cleanly() {
+        let global = b"50:30,80:100";
+        let map = b"0000:01:00.0=50:40,75:80,82:100;02:00.0=off;0000:03:00.0=bad;0000:01:00.0=45:35,80:100";
+
+        // Last matching entry wins for 0000:01:00.0.
+        let (res, bad) = resolve_fan_curve_for_bdf(global, map, 0, 1, 0, 0);
+        assert_eq!(bad, None);
+        assert_eq!(
+            res,
+            FanCurveResolution::Custom(FanCurve::parse("45:35,80:100").unwrap())
+        );
+
+        // Short BDF '02:00.0=off' explicitly selects VBIOS over global.
+        let (res, bad) = resolve_fan_curve_for_bdf(global, map, 1, 2, 0, 0);
+        assert_eq!(bad, None);
+        assert_eq!(res, FanCurveResolution::Vbios);
+
+        // Matched invalid BDF entry reports Invalid (does not silently fall back to global).
+        let (res, _) = resolve_fan_curve_for_bdf(global, map, 0, 3, 0, 0);
+        assert_eq!(
+            res,
+            FanCurveResolution::Invalid {
+                err: FanCurveError::MalformedPoint,
+                from_map: true,
+                raw: b"bad",
+            }
+        );
+
+        // Absent BDF uses global curve.
+        let (res, _) = resolve_fan_curve_for_bdf(global, map, 0, 4, 0, 0);
+        assert_eq!(
+            res,
+            FanCurveResolution::Custom(FanCurve::parse("50:30,80:100").unwrap())
+        );
+
+        // Empty global and absent map selects VBIOS.
+        let (res, _) = resolve_fan_curve_for_bdf(b"", b"", 0, 4, 0, 0);
+        assert_eq!(res, FanCurveResolution::Vbios);
+
+        // Malformed BDF entry in map is flagged while valid entries still resolve.
+        let (res, bad) =
+            resolve_fan_curve_for_bdf(b"", b"notabdf;0000:05:00.0=50:30,80:100", 0, 5, 0, 0);
+        assert_eq!(bad, Some(&b"notabdf"[..]));
+        assert_eq!(
+            res,
+            FanCurveResolution::Custom(FanCurve::parse("50:30,80:100").unwrap())
+        );
+    }
+
+    fn assert_dominates_vbios_and_user(tables: &FanTables, curve: &FanCurve) {
+        let vbios = tables.vbios_curve();
+        let merged = tables.with_custom_curve(curve);
+        let eff = merged.effective_curve();
+
+        assert!(eff.is_custom);
+        assert!(eff.pwm_min_pct >= vbios.pwm_min_pct);
+        assert!(eff.pwm_min_pct <= vbios.pwm_max_pct);
+        assert_eq!(eff.pwm_max_pct, vbios.pwm_max_pct);
+        assert!(eff.rpm_min >= vbios.rpm_min);
+        assert!(eff.rpm_min <= vbios.rpm_max);
+        assert_eq!(eff.rpm_max, vbios.rpm_max);
+
+        // Check every 0.5 C from 0 C to 120 C.
+        for half_c in 0..=240 {
+            let t = half_c << 7;
+            let got_pwm = eff.eval_pwm_16_16(t);
+            let want_v = vbios.eval_pwm_16_16(t);
+            let want_u = curve.eval_pwm_16_16(t, vbios.pwm_min_pct, vbios.pwm_max_pct);
+            assert!(
+                got_pwm >= want_v && got_pwm >= want_u,
+                "PWM dominance violated at {:.1}C: got={} vbios={} user={}",
+                f64::from(half_c) / 2.0,
+                got_pwm,
+                want_v,
+                want_u
+            );
+            assert!(got_pwm >= pct_to_ufxp16_16(vbios.pwm_min_pct));
+            assert!(got_pwm <= pct_to_ufxp16_16(vbios.pwm_max_pct));
+
+            let got_rpm = eff.eval_rpm(t);
+            let want_vr = vbios.eval_rpm(t);
+            let want_ur = rpm_for_pwm_16_16(&vbios, want_v.max(want_u));
+            assert!(
+                got_rpm >= want_vr && got_rpm >= want_ur,
+                "RPM dominance violated at {:.1}C: got={} vbios={} target={}",
+                f64::from(half_c) / 2.0,
+                got_rpm,
+                want_vr,
+                want_ur
+            );
+            assert!(got_rpm >= u32::from(vbios.rpm_min));
+            assert!(got_rpm <= u32::from(vbios.rpm_max));
+        }
+    }
+
+    #[test]
+    fn custom_curve_merges_with_evga_and_asus_vbios_and_encodes_pmu_payloads() {
+        let evga_rom = build_synthetic_rom(
+            &OUR_VBIOS_COOLER_TABLE,
+            &OUR_VBIOS_POLICY_TABLE,
+            &OUR_GPIO_ENTRIES,
+        );
+        let evga = FanTables::from_rom(
+            &evga_rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+
+        let asus_rom = build_synthetic_rom(
+            &ASUS_VBIOS_COOLER_TABLE,
+            &ASUS_VBIOS_POLICY_TABLE,
+            &OUR_GPIO_ENTRIES,
+        );
+        let asus = FanTables::from_rom(
+            &asus_rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+
+        for spec in [
+            "50:30,65:50,75:70,82:100",
+            "50:35,80:100",
+            "50:30,70:60,82:100",
+            "40:60,90:60",
+            "40:20,55:80,85:100",
+            "50:10,70:20,85:40",
+            "50:0,84:10,90:50",
+        ] {
+            let curve = FanCurve::parse(spec).unwrap();
+            assert_dominates_vbios_and_user(&evga, &curve);
+            assert_dominates_vbios_and_user(&asus, &curve);
+        }
+
+        // Verify the brief's 4-point curve on EVGA produces a tight, accurate PMU payload.
+        let brief_curve = FanCurve::parse("50:30,65:50,75:70,82:100").unwrap();
+        let merged = evga.with_custom_curve(&brief_curve);
+        let eff = merged.effective_curve();
+        assert_eq!(eff.pwm_min_pct, 30);
+        assert_eq!(eff.pwm_max_pct, 100);
+        assert_eq!(eff.eval_pwm_pct(40), 30);
+        assert_eq!(eff.eval_pwm_pct(50), 30);
+        assert!((50..=55).contains(&eff.eval_pwm_pct(65)));
+        assert!((70..=75).contains(&eff.eval_pwm_pct(75)));
+        assert_eq!(eff.eval_pwm_pct(82), 100);
+        assert_eq!(eff.eval_pwm_pct(90), 100);
+
+        // Verify serialized cooler/policy bytes match effective curve and preserve static fields.
+        let mut cooler = std::vec![0u8; COOLER_GROUP_BYTES];
+        let mut policy = std::vec![0u8; POLICY_GROUP_BYTES];
+        merged.serialize_cooler(&mut cooler).unwrap();
+        merged.serialize_policy(&mut policy).unwrap();
+
+        assert_eq!(le32(&cooler, 0x1c), u32::from(eff.rpm_min));
+        assert_eq!(le32(&cooler, 0x20), u32::from(eff.rpm_max));
+        assert_eq!(le32(&cooler, 0x24), pct_to_ufxp16_16(eff.pwm_min_pct));
+        assert_eq!(le32(&cooler, 0x28), pct_to_ufxp16_16(eff.pwm_max_pct));
+        assert_eq!(le32(&cooler, 0x2c), 1000); // pwm_period untouched
+        assert_eq!(le32(&cooler, 0x30), EXPECTED_THERM_REF); // therm_ref untouched
+        assert_eq!(le32(&cooler, 0x38), ((5000u64 * 1_000_000) >> 10) as u32); // max_fan_hold untouched
+        assert_eq!(le32(&cooler, 0x48), 0x0b85); // prop_gain untouched
+
+        assert_eq!(le32(&policy, 0x38), eff.tj_mid_24_8 as u32);
+        assert_eq!(le32(&policy, 0x3c), eff.pwm_mid_16_16);
+        assert_eq!(le32(&policy, 0x40), eff.rpm_mid);
+        assert_eq!(le32(&policy, 0x44), eff.pwm_slope0_8_24);
+        assert_eq!(le32(&policy, 0x48), eff.rpm_slope0_24_8);
+        assert_eq!(le32(&policy, 0x4c), eff.pwm_slope1_8_24);
+        assert_eq!(le32(&policy, 0x50), eff.rpm_slope1_24_8);
+        assert_eq!(policy[0x70], 0xff); // fan_stop_power_topology_idx untouched
+
+        // A curve strictly below VBIOS everywhere keeps exact VBIOS payloads byte-for-byte.
+        let sub_vbios = FanCurve::parse("50:0,84:10,90:50").unwrap();
+        let merged_sub = evga.with_custom_curve(&sub_vbios);
+        assert_matches_traced(&merged_sub);
+
+        // Summary info includes all user knots in sorted order.
+        let mut info = FanCurveInfo::zeroed();
+        eff.fill_summary_info(Some(&brief_curve), &mut info);
+        assert_eq!(info.is_custom, 1);
+        assert_eq!(info.pwm_min_pct, 30);
+        assert_eq!(info.pwm_max_pct, 100);
+        assert_eq!(info.sample_count as usize, FAN_CURVE_SUMMARY_SAMPLES);
+        let temps = &info.sample_temps[..info.sample_count as usize];
+        for win in temps.windows(2) {
+            assert!(win[0] < win[1]);
+        }
+        for pt in brief_curve.points() {
+            assert!(temps.contains(&pt.temp_c));
+        }
+    }
+
+    #[test]
+    fn custom_curve_clamps_to_vbios_cooler_min_and_max_pwm() {
+        let mut cooler_tbl = std::vec::Vec::from(OUR_VBIOS_COOLER_TABLE);
+        // Restrict VBIOS cooler bounds to [25%, 85%] and [900, 3100] RPM.
+        cooler_tbl[4 + 2] = 25;
+        cooler_tbl[4 + 3] = 85;
+        cooler_tbl[4 + 0x0e..4 + 0x10].copy_from_slice(&900u16.to_le_bytes());
+        cooler_tbl[4 + 0x10..4 + 0x12].copy_from_slice(&3100u16.to_le_bytes());
+
+        let mut policy_tbl = std::vec::Vec::from(OUR_VBIOS_POLICY_TABLE);
+        policy_tbl[5 + 0x11] = 25;
+        policy_tbl[5 + 0x12] = 45;
+        policy_tbl[5 + 0x13] = 85;
+        policy_tbl[5 + 0x17..5 + 0x19].copy_from_slice(&900u16.to_le_bytes());
+        policy_tbl[5 + 0x1b..5 + 0x1d].copy_from_slice(&1600u16.to_le_bytes());
+        policy_tbl[5 + 0x1f..5 + 0x21].copy_from_slice(&3100u16.to_le_bytes());
+
+        let rom = build_synthetic_rom(&cooler_tbl, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+
+        // User asks for 5%..100%; effective curve must stay clamped within [25%, 85%].
+        let curve = FanCurve::parse("40:5,65:60,80:100").unwrap();
+        assert_dominates_vbios_and_user(&tables, &curve);
+        let eff = tables.with_custom_curve(&curve).effective_curve();
+        assert_eq!(eff.pwm_min_pct, 25);
+        assert_eq!(eff.pwm_max_pct, 85);
+        assert_eq!(eff.rpm_min, 900);
+        assert_eq!(eff.rpm_max, 3100);
+        assert_eq!(eff.eval_pwm_pct(40), 25);
+        assert_eq!(eff.eval_pwm_pct(80), 85);
+        assert_eq!(eff.eval_pwm_pct(95), 85);
     }
 }

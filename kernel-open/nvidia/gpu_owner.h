@@ -63,6 +63,34 @@ u32 nv_rs_gp10x_mclk_p0(void);
 u32 nv_rs_gp10x_mclk_p0_gen(void);
 void nv_rs_gp10x_mclk_latch_log(struct nv_rs_pci *pci);
 u32 nv_rs_gp10x_fan_pmu(void);
+size_t nv_rs_gp10x_fan_curve_copy(u8 *out, size_t cap);
+size_t nv_rs_gp10x_fan_curve_map_copy(u8 *out, size_t cap);
+#ifndef NV_RS_FAN_CURVE_INFO_DEFINED
+#define NV_RS_FAN_CURVE_INFO_DEFINED
+#define NV_RS_FAN_CURVE_SAMPLES 10
+/* Layout-identical to Rust `nv_rs_core::gpu::gp10x_fan::FanCurveInfo` (44 bytes). */
+struct nv_rs_fan_curve_info {
+    u8 is_custom;
+    u8 pwm_min_pct;
+    u8 pwm_max_pct;
+    u8 pwm_mid_pct;
+    u16 rpm_min;
+    u16 rpm_max;
+    u16 rpm_mid;
+    u8 sample_count;
+    u8 _pad;
+    s32 tj_mid_c10;
+    u32 pwm_slope0_c100;
+    u32 pwm_slope1_c100;
+    u8 sample_temps[NV_RS_FAN_CURVE_SAMPLES];
+    u8 sample_pwms[NV_RS_FAN_CURVE_SAMPLES];
+};
+#endif
+void nv_rs_fan_curve_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 reason,
+                                 const u8 *raw, size_t len);
+void nv_rs_fan_curve_map_warn_log(struct nv_rs_pci *pci, const u8 *raw, size_t len);
+void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
+                                   const struct nv_rs_fan_curve_info *info);
 void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
                            u8 class_id, u32 surface_offset, const u8 *data, size_t len);
 u32 nv_rs_gp10x_thermal_trip_c(void);

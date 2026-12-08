@@ -66,6 +66,16 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
+    fn nv_rs_gp10x_fan_curve_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gp10x_fan_curve_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_fan_curve_invalid_log(
+        pci: *mut core::ffi::c_void,
+        from_map: bool,
+        reason: u32,
+        raw: *const u8,
+        len: usize,
+    );
+    fn nv_rs_fan_curve_map_warn_log(pci: *mut core::ffi::c_void, raw: *const u8, len: usize);
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
@@ -109,6 +119,49 @@ impl Diagnostics for UnavailableDiagnostics {
     }
     fn log_yield(&mut self) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
+    }
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_fan_curve(
+    pci: *mut core::ffi::c_void,
+) -> Result<
+    Option<nv_rs_core::gpu::gp10x_fan::FanCurve>,
+    (nv_rs_core::gpu::gp10x_fan::FanCurveError, bool),
+> {
+    use nv_rs_core::gpu::gp10x_fan::{FanCurveResolution, resolve_fan_curve_for_bdf};
+
+    let mut global_buf = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+    let global_n = unsafe { nv_rs_gp10x_fan_curve_copy(global_buf.as_mut_ptr().cast::<u8>(), 128) }
+        .min(128);
+    let global_slice =
+        unsafe { core::slice::from_raw_parts(global_buf.as_ptr().cast::<u8>(), global_n) };
+
+    let mut map_buf = [core::mem::MaybeUninit::<u8>::uninit(); 384];
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    let has_bdf = !pci.is_null()
+        && unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
+    let map_n = if has_bdf {
+        unsafe { nv_rs_gp10x_fan_curve_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 384) }.min(384)
+    } else {
+        0
+    };
+    let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_n) };
+
+    let (resolution, bad_map_entry) =
+        resolve_fan_curve_for_bdf(global_slice, map_slice, domain, bus, dev, func);
+    if let Some(bad) = bad_map_entry {
+        unsafe { nv_rs_fan_curve_map_warn_log(pci, bad.as_ptr(), bad.len()) };
+    }
+    match resolution {
+        FanCurveResolution::Vbios => Ok(None),
+        FanCurveResolution::Custom(curve) => Ok(Some(curve)),
+        FanCurveResolution::Invalid { err, from_map, raw } => {
+            unsafe {
+                nv_rs_fan_curve_invalid_log(pci, from_map, err as u32, raw.as_ptr(), raw.len())
+            };
+            Err((err, from_map))
+        }
     }
 }
 
