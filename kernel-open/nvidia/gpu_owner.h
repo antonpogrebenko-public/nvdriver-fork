@@ -94,6 +94,8 @@ void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
 void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
                            u8 class_id, u32 surface_offset, const u8 *data, size_t len);
 u32 nv_rs_gp10x_thermal_trip_c(void);
+u32 nv_rs_gp10x_thermal_target_c(void);
+size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_gp10x_boost3(void);
 u32 nv_rs_gp10x_boost3_inject_fault(void);
 void nv_rs_gp10x_boost3_clear_inject_fault(void);
@@ -102,6 +104,11 @@ void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32
                                           u32 fallback_mw);
 void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
                                         u32 gpc_mhz, u32 volt_mv);
+void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,
+                                    const u8 *raw, size_t len);
+void nv_rs_gp10x_thermal_target_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_c,
+                                            u32 min_c, u32 vbios_c);
+void nv_rs_gp10x_thermal_target_applied_log(struct nv_rs_pci *pci, u32 eff_c, u32 vbios_c);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);

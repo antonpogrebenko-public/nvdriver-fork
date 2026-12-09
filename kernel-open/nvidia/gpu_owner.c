@@ -285,6 +285,55 @@ static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
 MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; 30..90 accepted, e.g. 60 for idle testing; any other value is ignored and the default applies). After a trip, memory P0 is denied until the die has cooled for 30 s and then returns at the next boost acquisition, not during the running one");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
+static unsigned int gp10x_thermal_target_c = 0;
+module_param(gp10x_thermal_target_c, uint, 0644);
+MODULE_PARM_DESC(gp10x_thermal_target_c, "Optional GP102 Boost 3.0 thermal target override in C (0=VBIOS default e.g. 84C; allowed 60..=VBIOS target so governor backs off earlier; gp10x_thermal_trip_c safety net keeps priority; overridable per-BDF via gp10x_thermal_target_c_map)");
+u32 nv_rs_gp10x_thermal_target_c(void) { return READ_ONCE(gp10x_thermal_target_c); }
+static char gp10x_thermal_target_c_map[256] = "";
+static atomic_t gp10x_thermal_target_c_map_gen = ATOMIC_INIT(1);
+static int gp10x_thermal_target_c_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_thermal_target_c_map_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_thermal_target_c_map_ops = {
+    .set = gp10x_thermal_target_c_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string gp10x_thermal_target_c_map_kps = {
+    .maxlen = sizeof(gp10x_thermal_target_c_map),
+    .string = gp10x_thermal_target_c_map,
+};
+module_param_cb(gp10x_thermal_target_c_map, &gp10x_thermal_target_c_map_ops,
+                &gp10x_thermal_target_c_map_kps, 0644);
+MODULE_PARM_DESC(gp10x_thermal_target_c_map, "Optional per-PCI-BDF GP102 thermal target overrides in C, e.g. '0000:01:00.0=78,02:00.0=0' (0=VBIOS target; absent entry uses gp10x_thermal_target_c)");
+size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out)
+{
+    size_t n, i;
+    u32 gen;
+    if (!out || cap == 0) {
+        if (gen_out)
+            *gen_out = 0;
+        return 0;
+    }
+    kernel_param_lock(THIS_MODULE);
+    gen = (u32)atomic_read(&gp10x_thermal_target_c_map_gen);
+    n = strnlen(gp10x_thermal_target_c_map, sizeof(gp10x_thermal_target_c_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gp10x_thermal_target_c_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    if (gen_out)
+        *gen_out = gen;
+    return n;
+}
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
 MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
@@ -1846,6 +1895,46 @@ void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32
     dev_warn(dev,
              "gp10x_boost3: power limit %u mW cannot be met at ladder floor (drawing %u mW at rated %u MHz / %u mV); holding rated floor\n",
              limit_mw, draw_mw, gpc_mhz, volt_mv);
+}
+void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,
+                                    const u8 *raw, size_t len)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    char safe[129];
+    size_t i, n;
+
+    if (!dev || !param_name)
+        return;
+    n = raw ? (len < 128 ? len : 128) : 0;
+    for (i = 0; i < n; i++) {
+        u8 c = raw[i];
+        safe[i] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+    }
+    safe[n] = '\0';
+    dev_warn(dev, "%s: rejecting malformed BDF map entry '%s'; falling back to stock default\n",
+             param_name, safe);
+}
+void nv_rs_gp10x_thermal_target_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_c,
+                                            u32 min_c, u32 vbios_c)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_thermal_target_c: rejecting invalid override %u C from %s (allowed 0=VBIOS or %u..=%u C); falling back to VBIOS target %u C\n",
+             bad_c,
+             from_map ? "gp10x_thermal_target_c_map" : "gp10x_thermal_target_c",
+             min_c, vbios_c, vbios_c);
+}
+void nv_rs_gp10x_thermal_target_applied_log(struct nv_rs_pci *pci, u32 eff_c, u32 vbios_c)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_info(dev, "gp10x_thermal_target_c: enforcing thermal target %u C (VBIOS %u C)\n",
+             eff_c, vbios_c);
 }
 void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
                            u8 class_id, u32 surface_offset, const u8 *data, size_t len)

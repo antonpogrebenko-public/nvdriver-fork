@@ -76,6 +76,18 @@ unsafe extern "C" {
         len: usize,
     );
     fn nv_rs_fan_curve_map_warn_log(pci: *mut core::ffi::c_void, raw: *const u8, len: usize);
+    fn nv_rs_gp10x_thermal_target_c() -> u32;
+    fn nv_rs_gp10x_thermal_target_c_map_copy(
+        out: *mut u8,
+        cap: usize,
+        gen_out: *mut u32,
+    ) -> usize;
+    fn nv_rs_gp10x_param_map_warn_log(
+        pci: *mut core::ffi::c_void,
+        param_name: *const core::ffi::c_char,
+        raw: *const u8,
+        len: usize,
+    );
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
@@ -163,6 +175,77 @@ pub(crate) fn effective_gp10x_fan_curve(
             Err((err, from_map))
         }
     }
+}
+
+#[inline(never)]
+pub(crate) fn resolve_gp10x_bdf_u32_strict(
+    pci: *mut core::ffi::c_void,
+    global: u32,
+    copy_map: unsafe extern "C" fn(*mut u8, usize, *mut u32) -> usize,
+    map_param_name: &'static [u8],
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    use nv_rs_core::gpu::gp10x_boost3::{BdfU32Resolution, resolve_bdf_u32_param};
+
+    if pci.is_null() {
+        return Some((global, false));
+    }
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        return Some((global, false));
+    }
+    let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let mut map_gen = 0u32;
+    let n = unsafe { copy_map(buf.as_mut_ptr().cast::<u8>(), 256, &mut map_gen) }.min(256);
+    if n == 0 {
+        return Some((global, false));
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+    let (res, bad_entry) = resolve_bdf_u32_param(global, slice, domain, bus, dev, func);
+    if let Some(bad) = bad_entry
+        && *last_warned_map_gen != map_gen
+    {
+        *last_warned_map_gen = map_gen;
+        unsafe {
+            nv_rs_gp10x_param_map_warn_log(
+                pci,
+                map_param_name.as_ptr().cast(),
+                bad.as_ptr(),
+                bad.len(),
+            );
+        }
+    }
+    match res {
+        BdfU32Resolution::Value { value, from_map } => Some((value, from_map)),
+        BdfU32Resolution::InvalidMapValue(bad_rhs) => {
+            if *last_warned_map_gen != map_gen {
+                *last_warned_map_gen = map_gen;
+                unsafe {
+                    nv_rs_gp10x_param_map_warn_log(
+                        pci,
+                        map_param_name.as_ptr().cast(),
+                        bad_rhs.as_ptr(),
+                        bad_rhs.len(),
+                    );
+                }
+            }
+            None
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_thermal_target_c_raw(
+    pci: *mut core::ffi::c_void,
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    resolve_gp10x_bdf_u32_strict(
+        pci,
+        unsafe { nv_rs_gp10x_thermal_target_c() },
+        nv_rs_gp10x_thermal_target_c_map_copy,
+        b"gp10x_thermal_target_c_map\0",
+        last_warned_map_gen,
+    )
 }
 
 fn status_errno(status: NvStatus) -> i32 {

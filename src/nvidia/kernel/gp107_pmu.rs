@@ -129,6 +129,14 @@ unsafe extern "C" {
         gpc_mhz: u32,
         volt_mv: u32,
     );
+    fn nv_rs_gp10x_thermal_target_invalid_log(
+        pci: *mut c_void,
+        from_map: bool,
+        bad_c: u32,
+        min_c: u32,
+        vbios_c: u32,
+    );
+    fn nv_rs_gp10x_thermal_target_applied_log(pci: *mut c_void, eff_c: u32, vbios_c: u32);
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
     fn nv_rs_os_busy_us(microseconds: u32);
 }
@@ -346,6 +354,9 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).inject_transition_56).write(false);
             core::ptr::addr_of_mut!((*ptr).last_invalid_power_limit_mw).write(0);
             core::ptr::addr_of_mut!((*ptr).last_unmet_power_limit_mw).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_thermal_map_warn_gen).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_invalid_thermal_target_c).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_applied_thermal_target_c).write(0);
         }
         Ok(Self { storage })
     }
@@ -389,6 +400,9 @@ struct Boost3State {
     inject_transition_56: bool,
     last_invalid_power_limit_mw: u32,
     last_unmet_power_limit_mw: u32,
+    last_thermal_map_warn_gen: u32,
+    last_invalid_thermal_target_c: u32,
+    last_applied_thermal_target_c: u32,
 }
 
 impl Boost3State {
@@ -423,6 +437,51 @@ impl Boost3State {
                     }
                 }
                 self.cfg.rated_power_mw
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn effective_thermal_target_c(&mut self, io: &PmuIo<'_, '_>) -> u32 {
+        let pci = io.aperture.guard.pci_token();
+        let vbios_c = self.cfg.thermal_target_c;
+        let Some((raw_c, from_map)) = crate::adapter_start::effective_gp10x_thermal_target_c_raw(
+            pci,
+            &mut self.last_thermal_map_warn_gen,
+        ) else {
+            self.last_applied_thermal_target_c = 0;
+            return vbios_c;
+        };
+        match gp10x_boost3::resolve_thermal_target_c(vbios_c, raw_c) {
+            Ok(eff_c) => {
+                self.last_invalid_thermal_target_c = 0;
+                if raw_c != 0 {
+                    if self.last_applied_thermal_target_c != eff_c {
+                        self.last_applied_thermal_target_c = eff_c;
+                        io.note(0x4c47_027b, eff_c);
+                        unsafe { nv_rs_gp10x_thermal_target_applied_log(pci, eff_c, vbios_c) };
+                    }
+                } else {
+                    self.last_applied_thermal_target_c = 0;
+                }
+                eff_c
+            }
+            Err(_) => {
+                self.last_applied_thermal_target_c = 0;
+                if self.last_invalid_thermal_target_c != raw_c {
+                    self.last_invalid_thermal_target_c = raw_c;
+                    io.note(0x4c47_027a, raw_c);
+                    unsafe {
+                        nv_rs_gp10x_thermal_target_invalid_log(
+                            pci,
+                            from_map,
+                            raw_c,
+                            gp10x_boost3::MIN_USER_THERMAL_TARGET_C,
+                            vbios_c,
+                        );
+                    }
+                }
+                vbios_c
             }
         }
     }
@@ -1812,7 +1871,7 @@ impl Session {
             init_power_cap_mw,
             None,
         );
-        Ok(Some(Boost3Box::new(
+        let mut b3_box = Boost3Box::new(
             cfg,
             vrel_uv,
             rated_peak,
@@ -1822,7 +1881,9 @@ impl Session {
             pmgr_status,
             io.clock.monotonic_ns(),
             rated_peak.clocks.gpc_khz,
-        )?))
+        )?;
+        let _ = b3_box.effective_thermal_target_c(io);
+        Ok(Some(b3_box))
     }
 
     #[inline(never)]
@@ -3095,6 +3156,7 @@ impl ClockHardware {
             let Some(b3) = self.boost3.as_mut() else {
                 return;
             };
+            let eff_thermal_target_c = b3.effective_thermal_target_c(io);
             let len = b3.ladder().len();
             let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
             let outcome = b3.gov.step_checked(
@@ -3104,7 +3166,7 @@ impl ClockHardware {
                 len,
                 cap_idx,
                 eff_power_limit_mw,
-                cfg.thermal_target_c,
+                eff_thermal_target_c,
                 self.thermal_guard.p0_denied(),
             );
             let log_unmet = if outcome.power_limit_unmet {

@@ -91,6 +91,8 @@ pub const MAX_RATED_POWER_MW: u32 = 250_000;
 pub const MAX_POWER_LIMIT_MW: u32 = 350_000;
 pub const DEFAULT_THERMAL_TARGET_C: u32 = 84;
 pub const MIN_THERMAL_TARGET_C: u32 = 65;
+/// Lowest allowed user-specified thermal target override (`gp10x_thermal_target_c`).
+pub const MIN_USER_THERMAL_TARGET_C: u32 = 60;
 
 /// Governor tick cadence while Boost 3.0 is active (matches VBIOS VFE 200 ms poll period).
 pub const BOOST3_TICK_INTERVAL_NS: u64 = 200_000_000;
@@ -127,6 +129,205 @@ pub const fn resolve_power_limit_mw(
     } else {
         Ok(rated_power_mw)
     }
+}
+
+/// Validation failure reason for `gp10x_thermal_target_c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ThermalTargetError {
+    BelowFloor = 1,
+    AboveVbios = 2,
+}
+
+/// Resolve an optional user thermal target override (`gp10x_thermal_target_c`) against the
+/// VBIOS thermal target.
+///
+/// - `0`: default off (returns `vbios_target_c`, identical to stock behavior).
+/// - `MIN_USER_THERMAL_TARGET_C..=vbios_target_c` (`60..=vbios_target_c`): accepted.
+/// - `< MIN_USER_THERMAL_TARGET_C` or `> vbios_target_c`: rejected so the caller logs a
+///   clear warning and falls back to `vbios_target_c`.
+pub const fn resolve_thermal_target_c(
+    vbios_target_c: u32,
+    requested_c: u32,
+) -> Result<u32, ThermalTargetError> {
+    if requested_c == 0 {
+        return Ok(vbios_target_c);
+    }
+    if requested_c < MIN_USER_THERMAL_TARGET_C {
+        return Err(ThermalTargetError::BelowFloor);
+    }
+    if requested_c > vbios_target_c {
+        return Err(ThermalTargetError::AboveVbios);
+    }
+    Ok(requested_c)
+}
+
+/// Strict resolution outcome for a `<BDF>=<decimal_u32>,...` GP10x override map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BdfU32Resolution<'a> {
+    Value { value: u32, from_map: bool },
+    InvalidMapValue(&'a [u8]),
+}
+
+fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = s.split_first() {
+        if first.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = s.split_last() {
+        if last.is_ascii_whitespace() {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_hex_u16_strict(s: &[u8]) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in s {
+        let d = match b {
+            b'0'..=b'9' => u16::from(b - b'0'),
+            b'a'..=b'f' => u16::from(b - b'a' + 10),
+            b'A'..=b'F' => u16::from(b - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | d;
+    }
+    Some(val)
+}
+
+fn parse_dec_u32_strict(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        if s[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn parse_bdf_prefix_strict(bdf: &[u8]) -> Option<(Option<u16>, u8, u8, u8)> {
+    let dot_pos = rfind_byte(bdf, b'.')?;
+    let func = parse_hex_u16_strict(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
+    if func > 7 {
+        return None;
+    }
+    let dev_part = &bdf[..dot_pos];
+    let c1 = find_byte(dev_part, b':')?;
+    let after_c1 = &dev_part[c1 + 1..];
+    let (dom_opt, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
+        Some(c2) => {
+            let d_tail = &after_c1[c2 + 1..];
+            if find_byte(d_tail, b':').is_some() {
+                return None;
+            }
+            let dom = parse_hex_u16_strict(&dev_part[..c1])?;
+            (Some(dom), &after_c1[..c2], d_tail)
+        }
+        None => (None, &dev_part[..c1], after_c1),
+    };
+    let bus = parse_hex_u16_strict(b_bytes).and_then(|v| u8::try_from(v).ok())?;
+    let dev = parse_hex_u16_strict(d_bytes).and_then(|v| u8::try_from(v).ok())?;
+    if dev > 31 {
+        return None;
+    }
+    Some((dom_opt, bus, dev, func))
+}
+
+/// Strictly resolve a comma-separated per-PCI-BDF `u32` override map over a global parameter.
+///
+/// Last matching BDF entry wins. If a matching entry has a non-numeric value, returns
+/// `BdfU32Resolution::InvalidMapValue` so the caller fails closed to default instead of falling
+/// through to the global override. Also returns the first malformed map entry (if any).
+#[inline(never)]
+pub fn resolve_bdf_u32_param<'a>(
+    global_raw: u32,
+    map_spec: &'a [u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> (BdfU32Resolution<'a>, Option<&'a [u8]>) {
+    let mut matched: Option<BdfU32Resolution<'a>> = None;
+    let mut bad_entry: Option<&'a [u8]> = None;
+    let mut rest = map_spec;
+    while !rest.is_empty() {
+        let (seg_raw, next) = match find_byte(rest, b',') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let seg = trim_ascii(seg_raw);
+        if seg.is_empty() {
+            continue;
+        }
+        let Some(eq_pos) = find_byte(seg, b'=') else {
+            if bad_entry.is_none() {
+                bad_entry = Some(seg);
+            }
+            continue;
+        };
+        let bdf = trim_ascii(&seg[..eq_pos]);
+        let rhs = trim_ascii(&seg[eq_pos + 1..]);
+        let Some((dom_opt, b, d, f)) = parse_bdf_prefix_strict(bdf) else {
+            if bad_entry.is_none() {
+                bad_entry = Some(seg);
+            }
+            continue;
+        };
+        if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
+            matched = Some(match parse_dec_u32_strict(rhs) {
+                Some(value) => BdfU32Resolution::Value {
+                    value,
+                    from_map: true,
+                },
+                None => BdfU32Resolution::InvalidMapValue(rhs),
+            });
+        } else if parse_dec_u32_strict(rhs).is_none() && bad_entry.is_none() {
+            bad_entry = Some(seg);
+        }
+    }
+    (
+        matched.unwrap_or(BdfU32Resolution::Value {
+            value: global_raw,
+            from_map: false,
+        }),
+        bad_entry,
+    )
 }
 
 pub const MAX_LADDER_POINTS: usize = 48;
@@ -2483,5 +2684,160 @@ mod tests {
         assert!(!cleared.power_limit_unmet_entered);
         assert!(!gov.is_power_limit_unmet());
         assert_eq!(cleared.target_idx, 1);
+    }
+
+    #[test]
+    fn resolve_thermal_target_accepts_lower_in_range_and_rejects_out_of_range() {
+        // Default off (0) -> exact VBIOS target.
+        assert_eq!(resolve_thermal_target_c(84, 0), Ok(84));
+        // Boundary values: floor 60 C and exact VBIOS target 84 C.
+        assert_eq!(
+            resolve_thermal_target_c(84, MIN_USER_THERMAL_TARGET_C),
+            Ok(60)
+        );
+        assert_eq!(resolve_thermal_target_c(84, 78), Ok(78));
+        assert_eq!(resolve_thermal_target_c(84, 84), Ok(84));
+        // Below sane floor (< 60 C) -> rejected.
+        assert_eq!(
+            resolve_thermal_target_c(84, 1),
+            Err(ThermalTargetError::BelowFloor)
+        );
+        assert_eq!(
+            resolve_thermal_target_c(84, 59),
+            Err(ThermalTargetError::BelowFloor)
+        );
+        // Above VBIOS target (> 84 C, or > lower 75 C VBIOS) -> rejected.
+        assert_eq!(
+            resolve_thermal_target_c(84, 85),
+            Err(ThermalTargetError::AboveVbios)
+        );
+        assert_eq!(
+            resolve_thermal_target_c(84, 95),
+            Err(ThermalTargetError::AboveVbios)
+        );
+        assert_eq!(
+            resolve_thermal_target_c(75, 78),
+            Err(ThermalTargetError::AboveVbios)
+        );
+    }
+
+    #[test]
+    fn bdf_u32_param_resolution_is_strict_and_fails_closed_on_bad_match() {
+        // Absent BDF falls back to global; matched short/full BDF overrides global (last wins).
+        let map = b"0000:01:00.0=78,02:00.0=0,01:00.0=75";
+        assert_eq!(
+            resolve_bdf_u32_param(80, map, 0, 1, 0, 0),
+            (
+                BdfU32Resolution::Value {
+                    value: 75,
+                    from_map: true
+                },
+                None
+            )
+        );
+        assert_eq!(
+            resolve_bdf_u32_param(80, map, 0, 2, 0, 0),
+            (
+                BdfU32Resolution::Value {
+                    value: 0,
+                    from_map: true
+                },
+                None
+            )
+        );
+        assert_eq!(
+            resolve_bdf_u32_param(80, map, 0, 3, 0, 0),
+            (
+                BdfU32Resolution::Value {
+                    value: 80,
+                    from_map: false
+                },
+                None
+            )
+        );
+
+        // Matched BDF with non-numeric RHS fails closed instead of falling back to global.
+        let bad_rhs = b"01:00.0=hot,02:00.0=76";
+        assert_eq!(
+            resolve_bdf_u32_param(78, bad_rhs, 0, 1, 0, 0),
+            (BdfU32Resolution::InvalidMapValue(b"hot"), None)
+        );
+        assert_eq!(
+            resolve_bdf_u32_param(78, bad_rhs, 0, 2, 0, 0),
+            (
+                BdfU32Resolution::Value {
+                    value: 76,
+                    from_map: true
+                },
+                Some(&b"01:00.0=hot"[..])
+            )
+        );
+
+        // Malformed entry is reported while valid entries still resolve.
+        let bad_bdf = b"garbage,02:00.0=74";
+        assert_eq!(
+            resolve_bdf_u32_param(0, bad_bdf, 0, 2, 0, 0),
+            (
+                BdfU32Resolution::Value {
+                    value: 74,
+                    from_map: true
+                },
+                Some(&b"garbage"[..])
+            )
+        );
+    }
+
+    #[test]
+    fn governor_backs_off_at_thermal_target_override_and_trip_safety_net_keeps_priority() {
+        let mut gov = Boost3Governor::new();
+        let mut therm = super::super::gp10x_mclk_p0::ThermalGuard::new();
+
+        // Climb to bin 12 at 70 C under 78 C thermal target override (plenty of power headroom).
+        assert_eq!(
+            gov.step(Some(70), Some(150_000), 22, 21, 250_000, 78, false),
+            6
+        );
+        assert_eq!(
+            gov.step(Some(70), Some(150_000), 22, 21, 250_000, 78, false),
+            12
+        );
+        // Deadband (77 C = target - 1): holds bin 12 (does not climb until <= 76 C).
+        assert_eq!(
+            gov.step(Some(77), Some(150_000), 22, 21, 250_000, 78, false),
+            12
+        );
+        // At 78 C (override target, well below 84 C VBIOS target): steps down 2 bins.
+        assert_eq!(
+            gov.step(Some(78), Some(150_000), 22, 21, 250_000, 78, false),
+            10
+        );
+        assert_eq!(
+            gov.step(Some(79), Some(150_000), 22, 21, 250_000, 78, false),
+            8
+        );
+        // Drops to 76 C (target - 2): resumes climbing.
+        assert_eq!(
+            gov.step(Some(76), Some(150_000), 22, 21, 250_000, 78, false),
+            14
+        );
+
+        // Safety-net priority: gp10x_thermal_trip_c (e.g. 72 C) trips ThermalGuard even while
+        // temp (73 C) is below thermal_target_c (78 C), forcing Boost 3.0 to rated (0).
+        for _ in 0..3 {
+            let _ = therm.step(Some(73), true, 72);
+        }
+        assert!(therm.p0_denied());
+        let o = gov.step_checked(
+            Some(73),
+            Some(150_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            250_000,
+            78,
+            therm.p0_denied(),
+        );
+        assert_eq!(o.target_idx, 0);
+        assert!(o.fail_closed);
     }
 }
