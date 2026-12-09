@@ -1820,6 +1820,33 @@ void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
              info->pwm_slope1_c100 / 100u, info->pwm_slope1_c100 % 100u,
              pts);
 }
+void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
+{
+    pr_warn("nvidia_rs: gp10x_power_limit gpu=0x%08x: rejecting out-of-range limit %u mW (allowed %u..=%u mW)\n",
+            gpu_id, req_mw, min_mw, max_mw);
+}
+void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,
+                                          u32 fallback_mw)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_boost3: rejecting stored power limit %u mW (below VBIOS min %u mW); falling back to VBIOS rated %u mW\n",
+             bad_mw, min_mw, fallback_mw);
+}
+void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
+                                        u32 gpc_mhz, u32 volt_mv)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_boost3: power limit %u mW cannot be met at ladder floor (drawing %u mW at rated %u MHz / %u mV); holding rated floor\n",
+             limit_mw, draw_mw, gpc_mhz, volt_mv);
+}
 void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
                            u8 class_id, u32 surface_offset, const u8 *data, size_t len)
 {

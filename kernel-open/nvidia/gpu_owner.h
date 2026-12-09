@@ -97,6 +97,11 @@ u32 nv_rs_gp10x_thermal_trip_c(void);
 u32 nv_rs_gp10x_boost3(void);
 u32 nv_rs_gp10x_boost3_inject_fault(void);
 void nv_rs_gp10x_boost3_clear_inject_fault(void);
+void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw);
+void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,
+                                          u32 fallback_mw);
+void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
+                                        u32 gpc_mhz, u32 volt_mv);
 u32 nv_rs_v100_hbm_ndiv_map_gen(void);
 u32 nv_rs_v100_p0_gpc_ndiv(void);
 size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap);

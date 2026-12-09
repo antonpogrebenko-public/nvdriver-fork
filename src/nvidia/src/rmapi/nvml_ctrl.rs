@@ -454,6 +454,86 @@ fn prom_pstate40_p0_mclk_khz(
     None
 }
 
+/// Reads per-board power policy limits from PROM VBIOS Power Policy Table v3.0
+/// (`BIT 'P' +0x2c`, entry `type = 0x21` Total GPU, `ch = 0`).
+///
+/// The reported `max_mw` is capped at the VBIOS rated power (and `MAX_RATED_POWER_MW`)
+/// because the GP102 Boost 3.0 governor enforces `min(VBIOS rated, user limit)` and never
+/// raises power above rated, keeping `power.limit` and `enforced.power.limit` truthful.
+#[inline(never)]
+pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
+    const TOKEN_PERF: u8 = 0x50;
+    const BIT_P_POWER_POLICY_PTR: u32 = 0x2c;
+    const POWER_POLICY_TYPE_TOTAL_GPU: u8 = 0x21;
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
+
+    let mut pp_raw = 0u32;
+    let mut i = 0u32;
+    while i < tok_cnt {
+        let p = bit_off + hdr_sz + i * tok_sz;
+        i += 1;
+        let tid = prom_u8(&mut rd32, p);
+        let tver = prom_u8(&mut rd32, p + 1);
+        let tsize = u32::from(prom_u16(&mut rd32, p + 2));
+        let Some(dptr) = adjust_prom_ptr(
+            prom_bit_token_pointer(&mut rd32, p, tok_sz),
+            image0_end,
+            expansion_delta,
+        ) else {
+            continue;
+        };
+        if tsize > PROM_BYTES - dptr {
+            continue;
+        }
+        if tid == TOKEN_PERF && tver == 2 && tsize >= BIT_P_POWER_POLICY_PTR + 4 {
+            pp_raw = prom_u32(&mut rd32, dptr + BIT_P_POWER_POLICY_PTR);
+            break;
+        }
+    }
+
+    let pptr = adjust_prom_ptr(pp_raw, image0_end, expansion_delta)?;
+    if pptr + 38 > PROM_BYTES {
+        return None;
+    }
+    let ver = prom_u8(&mut rd32, pptr);
+    let hsz = u32::from(prom_u8(&mut rd32, pptr + 1));
+    let esz = u32::from(prom_u8(&mut rd32, pptr + 2));
+    let cnt = u32::from(prom_u8(&mut rd32, pptr + 3));
+    if ver != 0x30 || hsz < 38 || esz < 46 || cnt == 0 {
+        return None;
+    }
+    let entries_end = pptr.checked_add(hsz)?.checked_add(cnt.checked_mul(esz)?)?;
+    if entries_end > PROM_BYTES {
+        return None;
+    }
+    let mut idx = 0u32;
+    while idx < cnt {
+        let e = pptr + hsz + idx * esz;
+        idx += 1;
+        if prom_u8(&mut rd32, e) == POWER_POLICY_TYPE_TOTAL_GPU && prom_u8(&mut rd32, e + 1) == 0 {
+            let min_mw = prom_u32(&mut rd32, e + 2);
+            let rated_mw = prom_u32(&mut rd32, e + 6);
+            let max_mw = prom_u32(&mut rd32, e + 10);
+            if min_mw < crate::gpu::gp10x_boost3::MIN_POWER_LIMIT_MW
+                || min_mw > rated_mw
+                || rated_mw > max_mw
+                || max_mw > crate::gpu::gp10x_boost3::MAX_POWER_LIMIT_MW
+            {
+                return None;
+            }
+            let enforced_max_mw = rated_mw.min(crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW);
+            return Some(PwrLimits {
+                min_mw: min_mw.min(enforced_max_mw),
+                default_mw: enforced_max_mw,
+                max_mw: enforced_max_mw,
+            });
+        }
+    }
+    None
+}
+
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
 /// (`BIT 'C'` Clock Domains 3.0/3.5 `_nv013024rm`/`_nv059905rm`, `BIT 'P'` P-state 5.0
 /// `_nv013091rm`/`_nv013087rm`/`_nv000258rm`, and Virtual P-state 2.0 `_nv013055rm`)
@@ -1716,12 +1796,24 @@ pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
+/// GeForce GTX 1080 Ti (`GP102`, 10de:1b06) default board envelope derived from its VBIOS
+/// Power Policy v3.0 table (`MIN_POWER_LIMIT_MW = 125 W`, `MAX_RATED_POWER_MW = 250 W`).
+/// `max_mw` is capped at VBIOS rated (250 W) so `power.limit` and `enforced.power.limit`
+/// match the Boost 3.0 governor's `min(VBIOS rated, user limit)` enforcement ceiling.
+pub const GP102_GTX_1080_TI_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: crate::gpu::gp10x_boost3::MIN_POWER_LIMIT_MW,
+    default_mw: crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW,
+    max_mw: crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
     let dev = pci_device_id >> 16;
     if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
+        GP102_GTX_1080_TI_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
     } else {
@@ -3350,6 +3442,87 @@ mod tests {
             let prom = prom_with_pstate40(version, count, rows);
             assert_eq!(read_prom_vbios_p0_clocks(prom_reader(&prom)), None);
         }
+    }
+
+    #[test]
+    fn read_prom_vbios_power_limits_parses_gp102_table_and_caps_max_at_rated() {
+        let build_rom = |min_mw: u32, rated_mw: u32, max_mw: u32, ver: u8| -> [u8; 0x3000] {
+            let mut rom = [0u8; 0x3000];
+            // Image 0 (0x1000) + UEFI Image 1 (0x0800) to exercise expansion-ROM pointer adjustment.
+            rom[0] = 0x55;
+            rom[1] = 0xaa;
+            rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x40..0x44].copy_from_slice(b"PCIR");
+            rom[0x50..0x52].copy_from_slice(&8u16.to_le_bytes());
+            rom[0x1000] = 0x55;
+            rom[0x1001] = 0xaa;
+            rom[0x1018..0x101a].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x1040..0x1044].copy_from_slice(b"PCIR");
+            rom[0x1050..0x1052].copy_from_slice(&4u16.to_le_bytes());
+            rom[0x1054] = 0x03;
+            rom[0x1055] = 0x80;
+
+            rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[0x108] = 12;
+            rom[0x109] = 6;
+            rom[0x10a] = 1;
+            let cksum = rom[0x100..0x10b]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[0x10b] = 0u8.wrapping_sub(cksum);
+            // Token 'P' v2, size 0x40, dptr 0x220
+            rom[0x10c] = 0x50;
+            rom[0x10d] = 2;
+            rom[0x10e..0x110].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x110..0x112].copy_from_slice(&0x0220u16.to_le_bytes());
+            // BIT 'P' +0x2c -> Power Policy v3.0 at raw 0x1200 -> actual 0x1a00
+            rom[0x220 + 0x2c..0x220 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+            let pp = 0x1a00usize;
+            rom[pp..pp + 4].copy_from_slice(&[ver, 38, 46, 1]);
+            let e = pp + 38;
+            rom[e] = 0x21;
+            rom[e + 1] = 0;
+            rom[e + 2..e + 6].copy_from_slice(&min_mw.to_le_bytes());
+            rom[e + 6..e + 10].copy_from_slice(&rated_mw.to_le_bytes());
+            rom[e + 10..e + 14].copy_from_slice(&max_mw.to_le_bytes());
+            rom
+        };
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_power_limits(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+
+        // EVGA GTX 1080 Ti VBIOS table (min 125 W, rated 250 W, max 300 W) -> enforced max capped at 250 W.
+        let evga = build_rom(125_000, 250_000, 300_000, 0x30);
+        assert_eq!(
+            read_rom(&evga),
+            Some(PwrLimits {
+                min_mw: 125_000,
+                default_mw: 250_000,
+                max_mw: 250_000,
+            })
+        );
+        // Board with lower rated TDP (220 W) reports 220 W default/max truthfully.
+        let low_tdp = build_rom(130_000, 220_000, 260_000, 0x30);
+        assert_eq!(
+            read_rom(&low_tdp),
+            Some(PwrLimits {
+                min_mw: 130_000,
+                default_mw: 220_000,
+                max_mw: 220_000,
+            })
+        );
+        // Corrupt/out-of-range tables are rejected cleanly.
+        assert_eq!(read_rom(&build_rom(100_000, 250_000, 300_000, 0x30)), None);
+        assert_eq!(read_rom(&build_rom(125_000, 250_000, 400_000, 0x30)), None);
+        assert_eq!(read_rom(&build_rom(125_000, 250_000, 300_000, 0x20)), None);
+        assert_eq!(read_prom_vbios_power_limits(|_| 0xffff_ffff), None);
     }
 
     #[test]

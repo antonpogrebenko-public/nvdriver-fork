@@ -2576,6 +2576,32 @@ pub(crate) fn gp10x_clear_vid_calibration(pci: *mut core::ffi::c_void) {
     }
 }
 
+/// Reads the user-configured power limit (`nvidia-smi -pl`, `0x2080e61e`) for a GP10x PCI device
+/// in milliwatts (`0` if no explicit limit has been stored yet).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_stored_power_limit_mw(pci: *mut core::ffi::c_void) -> u32 {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if pci.is_null() {
+            return 0;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return 0;
+        }
+        gpu_power_limit_mw(gpu_id)
+    }
+    #[cfg(test)]
+    {
+        let _ = pci;
+        0
+    }
+}
+
 /// Publishes live GP10x Boost 3.0 rail voltage, INA3221 board power, and optional SM clock to hwmon.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -3062,6 +3088,18 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
                 if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
+                    let has_user_override = gpu_power_limit_mw(gpu_id) != 0;
+                    if let Some(lim) =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_power_limits(&rd)
+                    {
+                        facts.set_vbios_pwr_limits(lim, has_user_override);
+                        #[cfg(not(test))]
+                        set_gpu_vbios_power_limits(gpu_id, lim.min_mw, lim.default_mw, lim.max_mw);
+                    } else {
+                        facts.clear_vbios_pwr_limits(has_user_override);
+                        #[cfg(not(test))]
+                        clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
+                    }
                     // None (refused read or priv-error word) is not cached; polarity stays unknown.
                     if let Some(inverted) =
                         nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(try_rd)
@@ -3083,9 +3121,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_bringup_note(pci, 0x4c47_0213, rd(0x00_e720));
                         nv_rs_bringup_note(pci, 0x4c47_0214, rd(0x00_e728));
                         nv_rs_bringup_note(pci, 0x4c47_0217, rd(0x10_eb14));
+                        let stored_pl = gpu_power_limit_mw(gpu_id);
+                        let lim = facts.pwr_limits();
+                        let init_cap_mw = if stored_pl >= lim.min_mw {
+                            stored_pl.min(lim.max_mw)
+                        } else {
+                            facts.power_limit_mw
+                        };
                         nv_rs_hwmon_set_limits(
                             gpu_id,
-                            0,
+                            init_cap_mw,
                             nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
                             nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
                         );
@@ -6386,6 +6431,35 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                         {
                             // Channel/TSG schedule or kick control: wake idle P-state governor (#169).
                             signal_gpu_activity(gid);
+                        }
+                    }
+                } else if cmd == 0x2080_e61e {
+                    if let Some(gid) =
+                        (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
+                    {
+                        if let Some(f) = (&*node).gpus.facts(gid) {
+                            if (f.boot0 >> 20) & 0x1ff == 0x132
+                                && f.pci_device_id == 0x1b06_10de
+                            {
+                                let p = block(params, params_length);
+                                let req_mw = if p.len() >= 8 {
+                                    u32::from_le_bytes([p[4], p[5], p[6], p[7]])
+                                } else {
+                                    0
+                                };
+                                let lim = f.pwr_limits();
+                                unsafe extern "C" {
+                                    fn nv_rs_gp10x_power_limit_reject_log(
+                                        gpu_id: u32,
+                                        req_mw: u32,
+                                        min_mw: u32,
+                                        max_mw: u32,
+                                    );
+                                }
+                                nv_rs_gp10x_power_limit_reject_log(
+                                    gid, req_mw, lim.min_mw, lim.max_mw,
+                                );
+                            }
                         }
                     }
                 }

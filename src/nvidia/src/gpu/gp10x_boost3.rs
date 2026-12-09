@@ -102,6 +102,32 @@ pub const BOOST3_MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const BOOST3_MAX_SESSION_FAILURES: u32 = 5;
 /// Consecutive valid samples required to resume boosting after a transient failure.
 pub const BOOST3_RECOVERY_GOOD_SAMPLES: u32 = 2;
+/// Consecutive ticks held at ladder floor (index 0) while power still exceeds the enforced
+/// power limit before reporting that the limit cannot be met at the rated operating point.
+pub const BOOST3_FLOOR_LIMIT_UNMET_TICKS: u32 = 5;
+
+/// Resolve the enforced GP102 Boost 3.0 power limit in milliwatts.
+///
+/// `stored_user_limit_mw == 0` means no user `-pl` override has been stored (returns VBIOS rated).
+/// Values below `min_power_mw` are rejected (`Err`) so callers can log and fall back to VBIOS rated.
+/// Valid values enforce `min(rated_power_mw, stored_user_limit_mw)`.
+pub const fn resolve_power_limit_mw(
+    min_power_mw: u32,
+    rated_power_mw: u32,
+    stored_user_limit_mw: u32,
+) -> Result<u32, u32> {
+    if stored_user_limit_mw == 0 {
+        return Ok(rated_power_mw);
+    }
+    if stored_user_limit_mw < min_power_mw {
+        return Err(stored_user_limit_mw);
+    }
+    if stored_user_limit_mw < rated_power_mw {
+        Ok(stored_user_limit_mw)
+    } else {
+        Ok(rated_power_mw)
+    }
+}
 
 pub const MAX_LADDER_POINTS: usize = 48;
 
@@ -336,6 +362,8 @@ pub struct Boost3StepOutcome {
     pub latched: bool,
     pub newly_latched: bool,
     pub recovered: bool,
+    pub power_limit_unmet: bool,
+    pub power_limit_unmet_entered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,7 +474,9 @@ pub struct Ina3221Config {
 pub struct Boost3VbiosConfig {
     pub factory_delta_khz: i32,
     pub rel_vfe_idx: u8,
+    pub min_power_mw: u32,
     pub rated_power_mw: u32,
+    pub max_power_mw: u32,
     pub thermal_target_c: u32,
     pub ina3221: Ina3221Config,
 }
@@ -523,7 +553,7 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     Ok(rel_vfe)
 }
 
-fn parse_rated_power_mw(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
+fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
     let ptr = read_u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
@@ -548,7 +578,8 @@ fn parse_rated_power_mw(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
             {
                 return Err(Boost3Refusal::PowerPolicyTable);
             }
-            return Ok(rated_mw.min(MAX_RATED_POWER_MW));
+            let capped_rated_mw = rated_mw.min(MAX_RATED_POWER_MW);
+            return Ok((min_mw.min(capped_rated_mw), capped_rated_mw, max_mw));
         }
     }
     Err(Boost3Refusal::PowerPolicyTable)
@@ -690,13 +721,15 @@ impl Boost3VbiosConfig {
             .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
         let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf)?;
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
-        let rated_power_mw = parse_rated_power_mw(rom, perf)?;
+        let (min_power_mw, rated_power_mw, max_power_mw) = parse_power_limits_mw(rom, perf)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
         let ina3221 = parse_ina3221_vbios(rom, perf)?;
         Ok(Self {
             factory_delta_khz,
             rel_vfe_idx,
+            min_power_mw,
             rated_power_mw,
+            max_power_mw,
             thermal_target_c,
             ina3221,
         })
@@ -1102,6 +1135,8 @@ pub struct Boost3Governor {
     good_since_failure: u32,
     in_recovery: bool,
     latched_rated: bool,
+    floor_over_limit_ticks: u32,
+    power_limit_unmet: bool,
 }
 
 impl Default for Boost3Governor {
@@ -1119,6 +1154,8 @@ impl Boost3Governor {
             good_since_failure: 0,
             in_recovery: false,
             latched_rated: false,
+            floor_over_limit_ticks: 0,
+            power_limit_unmet: false,
         }
     }
 
@@ -1138,6 +1175,10 @@ impl Boost3Governor {
         self.session_failures
     }
 
+    pub const fn is_power_limit_unmet(&self) -> bool {
+        self.power_limit_unmet
+    }
+
     pub fn reset(&mut self) {
         self.current_idx = 0;
         self.consecutive_failures = 0;
@@ -1145,6 +1186,8 @@ impl Boost3Governor {
         self.good_since_failure = 0;
         self.in_recovery = false;
         self.latched_rated = false;
+        self.floor_over_limit_ticks = 0;
+        self.power_limit_unmet = false;
     }
 
     /// Record a clock/voltage transition RPC error and latch the current context at rated.
@@ -1155,6 +1198,8 @@ impl Boost3Governor {
         self.good_since_failure = 0;
         self.in_recovery = true;
         self.latched_rated = true;
+        self.floor_over_limit_ticks = 0;
+        self.power_limit_unmet = false;
     }
 
     /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
@@ -1166,28 +1211,36 @@ impl Boost3Governor {
         fault: Boost3FaultKind,
         ladder_len: usize,
         cap_idx: usize,
-        rated_power_mw: u32,
+        power_limit_mw: u32,
         thermal_target_c: u32,
         thermal_denied: bool,
     ) -> Boost3StepOutcome {
         if ladder_len <= 1 || thermal_denied {
             self.current_idx = 0;
+            self.floor_over_limit_ticks = 0;
+            self.power_limit_unmet = false;
             return Boost3StepOutcome {
                 target_idx: 0,
                 fail_closed: thermal_denied,
                 latched: self.latched_rated,
                 newly_latched: false,
                 recovered: false,
+                power_limit_unmet: false,
+                power_limit_unmet_entered: false,
             };
         }
         if self.latched_rated {
             self.current_idx = 0;
+            self.floor_over_limit_ticks = 0;
+            self.power_limit_unmet = false;
             return Boost3StepOutcome {
                 target_idx: 0,
                 fail_closed: true,
                 latched: true,
                 newly_latched: false,
                 recovered: false,
+                power_limit_unmet: false,
+                power_limit_unmet_entered: false,
             };
         }
         let has_fault = fault != Boost3FaultKind::None || temp_c.is_none() || power_mw.is_none();
@@ -1197,6 +1250,8 @@ impl Boost3Governor {
             self.session_failures = self.session_failures.saturating_add(1);
             self.good_since_failure = 0;
             self.in_recovery = true;
+            self.floor_over_limit_ticks = 0;
+            self.power_limit_unmet = false;
             let newly_latched = self.consecutive_failures >= BOOST3_MAX_CONSECUTIVE_FAILURES
                 || self.session_failures >= BOOST3_MAX_SESSION_FAILURES
                 || fault == Boost3FaultKind::TransitionError;
@@ -1209,17 +1264,23 @@ impl Boost3Governor {
                 latched: self.latched_rated,
                 newly_latched,
                 recovered: false,
+                power_limit_unmet: false,
+                power_limit_unmet_entered: false,
             };
         }
 
         let (Some(temp_c), Some(power_mw)) = (temp_c, power_mw) else {
             self.current_idx = 0;
+            self.floor_over_limit_ticks = 0;
+            self.power_limit_unmet = false;
             return Boost3StepOutcome {
                 target_idx: 0,
                 fail_closed: true,
                 latched: self.latched_rated,
                 newly_latched: false,
                 recovered: false,
+                power_limit_unmet: false,
+                power_limit_unmet_entered: false,
             };
         };
 
@@ -1229,12 +1290,16 @@ impl Boost3Governor {
             self.good_since_failure = self.good_since_failure.saturating_add(1);
             if self.good_since_failure < BOOST3_RECOVERY_GOOD_SAMPLES {
                 self.current_idx = 0;
+                self.floor_over_limit_ticks = 0;
+                self.power_limit_unmet = false;
                 return Boost3StepOutcome {
                     target_idx: 0,
                     fail_closed: false,
                     latched: false,
                     newly_latched: false,
                     recovered: false,
+                    power_limit_unmet: false,
+                    power_limit_unmet_entered: false,
                 };
             }
             self.in_recovery = false;
@@ -1244,22 +1309,22 @@ impl Boost3Governor {
         let cap = cap_idx.min(ladder_len - 1);
         let cur = self.current_idx.min(ladder_len - 1);
 
-        // Emergency power overshoot (> +25 W above rated TDP): drop straight to rated boost.
-        let next = if power_mw > rated_power_mw.saturating_add(25_000) {
+        // Emergency power overshoot (> +25 W above enforced power limit): drop straight to rated boost.
+        let next = if power_mw > power_limit_mw.saturating_add(25_000) {
             0
-        } else if power_mw > rated_power_mw {
-            let over_mw = power_mw - rated_power_mw;
+        } else if power_mw > power_limit_mw {
+            let over_mw = power_mw - power_limit_mw;
             let drop_bins = ((over_mw / 8_000) as usize).clamp(1, 6);
             cur.saturating_sub(drop_bins).min(cap)
         } else if temp_c >= thermal_target_c {
             cur.saturating_sub(2).min(cap)
         } else if cur > cap {
             cap
-        } else if power_mw <= rated_power_mw.saturating_sub(12_000)
+        } else if power_mw <= power_limit_mw.saturating_sub(12_000)
             && temp_c <= thermal_target_c.saturating_sub(2)
             && cur < cap
         {
-            let headroom = rated_power_mw - power_mw;
+            let headroom = power_limit_mw - power_mw;
             let step_up = if headroom >= 80_000 {
                 6
             } else if headroom >= 35_000 {
@@ -1272,6 +1337,19 @@ impl Boost3Governor {
             cur
         };
 
+        let (power_limit_unmet, power_limit_unmet_entered) =
+            if cur == 0 && next == 0 && power_mw > power_limit_mw {
+                self.floor_over_limit_ticks = self.floor_over_limit_ticks.saturating_add(1);
+                let unmet = self.floor_over_limit_ticks >= BOOST3_FLOOR_LIMIT_UNMET_TICKS;
+                let entered = unmet && !self.power_limit_unmet;
+                self.power_limit_unmet = unmet;
+                (unmet, entered)
+            } else {
+                self.floor_over_limit_ticks = 0;
+                self.power_limit_unmet = false;
+                (false, false)
+            };
+
         self.current_idx = next;
         Boost3StepOutcome {
             target_idx: next,
@@ -1279,6 +1357,8 @@ impl Boost3Governor {
             latched: false,
             newly_latched: false,
             recovered,
+            power_limit_unmet,
+            power_limit_unmet_entered,
         }
     }
 
@@ -1290,7 +1370,7 @@ impl Boost3Governor {
         power_mw: Option<u32>,
         ladder_len: usize,
         cap_idx: usize,
-        rated_power_mw: u32,
+        power_limit_mw: u32,
         thermal_target_c: u32,
         thermal_denied: bool,
     ) -> usize {
@@ -1300,7 +1380,7 @@ impl Boost3Governor {
             Boost3FaultKind::None,
             ladder_len,
             cap_idx,
-            rated_power_mw,
+            power_limit_mw,
             thermal_target_c,
             thermal_denied,
         )
@@ -1934,7 +2014,9 @@ mod tests {
         let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
         assert_eq!(cfg.factory_delta_khz, 152_000);
         assert_eq!(cfg.rel_vfe_idx, 0);
+        assert_eq!(cfg.min_power_mw, 125_000);
         assert_eq!(cfg.rated_power_mw, 250_000);
+        assert_eq!(cfg.max_power_mw, 300_000);
         assert_eq!(cfg.thermal_target_c, 84);
         assert_eq!(
             cfg.ina3221,
@@ -2202,7 +2284,9 @@ mod tests {
             Boost3VbiosConfig::from_rom(&rom[..len], 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
         assert_eq!(cfg.factory_delta_khz, 152_000);
         assert_eq!(cfg.rel_vfe_idx, 0);
+        assert_eq!(cfg.min_power_mw, 125_000);
         assert_eq!(cfg.rated_power_mw, 250_000);
+        assert_eq!(cfg.max_power_mw, 300_000);
         assert_eq!(cfg.thermal_target_c, 84);
         assert_eq!(cfg.ina3221.port, 2);
         assert_eq!(cfg.ina3221.addr_7bit, 0x40);
@@ -2255,5 +2339,149 @@ mod tests {
         assert_eq!(table.snapshot(gpu0).power_mw, 120_000);
         assert_eq!(table.snapshot(gpu1), s1);
         assert_eq!(table.snapshot(u32::MAX), Gp10xTelemetrySnapshot::default());
+    }
+
+    #[test]
+    fn resolve_power_limit_enforces_min_with_vbios_rated_and_rejects_below_min() {
+        // Default off (0) -> exact VBIOS rated power.
+        assert_eq!(resolve_power_limit_mw(125_000, 250_000, 0), Ok(250_000));
+        // In-range user limits enforce user value; boundary values accepted.
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 250_000, 125_000),
+            Ok(125_000)
+        );
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 250_000, 180_000),
+            Ok(180_000)
+        );
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 250_000, 250_000),
+            Ok(250_000)
+        );
+        // Stored values above VBIOS rated are clamped to min(VBIOS rated, user).
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 250_000, 300_000),
+            Ok(250_000)
+        );
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 220_000, 250_000),
+            Ok(220_000)
+        );
+        // Below VBIOS minimum is rejected for warning + fallback.
+        assert_eq!(resolve_power_limit_mw(125_000, 250_000, 1), Err(1));
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 250_000, 124_999),
+            Err(124_999)
+        );
+    }
+
+    #[test]
+    fn governor_enforces_lower_user_power_limit_and_reports_unmet_floor() {
+        let mut gov = Boost3Governor::new();
+        // With 180 W user limit and 100 W draw (80 W headroom), climbs +6 bins per tick.
+        assert_eq!(
+            gov.step(Some(55), Some(100_000), 22, 21, 180_000, 84, false),
+            6
+        );
+        assert_eq!(
+            gov.step(Some(55), Some(100_000), 22, 21, 180_000, 84, false),
+            12
+        );
+        // Deadband (170..=180 W): holds bin 12.
+        assert_eq!(
+            gov.step(Some(60), Some(175_000), 22, 21, 180_000, 84, false),
+            12
+        );
+        // Above 180 W (196 W = +16 W -> drop 2 bins): steps down even though well under 250 W rated.
+        let o = gov.step_checked(
+            Some(60),
+            Some(196_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            180_000,
+            84,
+            false,
+        );
+        assert_eq!(o.target_idx, 10);
+        assert!(!o.power_limit_unmet);
+        assert!(!o.power_limit_unmet_entered);
+        // Emergency drop (> 180 W + 25 W = 205 W): drops straight to ladder floor (0).
+        let o = gov.step_checked(
+            Some(60),
+            Some(210_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            180_000,
+            84,
+            false,
+        );
+        assert_eq!(o.target_idx, 0);
+        // Dropping from bin 10 -> 0 is not yet held at floor.
+        assert!(!o.power_limit_unmet);
+
+        // User sets 125 W while rated ladder floor draws 155 W: holds index 0, reports unmet on tick 5.
+        for tick in 1..BOOST3_FLOOR_LIMIT_UNMET_TICKS {
+            let o = gov.step_checked(
+                Some(62),
+                Some(155_000),
+                Boost3FaultKind::None,
+                22,
+                21,
+                125_000,
+                84,
+                false,
+            );
+            assert_eq!(o.target_idx, 0, "tick {tick} must hold rated floor");
+            assert!(!o.fail_closed);
+            assert!(!o.power_limit_unmet, "tick {tick} should not report yet");
+            assert!(!o.power_limit_unmet_entered);
+        }
+        let entered = gov.step_checked(
+            Some(62),
+            Some(155_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            125_000,
+            84,
+            false,
+        );
+        assert_eq!(entered.target_idx, 0);
+        assert!(entered.power_limit_unmet);
+        assert!(entered.power_limit_unmet_entered);
+        assert!(gov.is_power_limit_unmet());
+
+        // Subsequent ticks stay unmet without re-entering (no log spam).
+        let steady = gov.step_checked(
+            Some(62),
+            Some(155_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            125_000,
+            84,
+            false,
+        );
+        assert_eq!(steady.target_idx, 0);
+        assert!(steady.power_limit_unmet);
+        assert!(!steady.power_limit_unmet_entered);
+
+        // Raising the limit above current draw clears the unmet state and allows climbing again.
+        let cleared = gov.step_checked(
+            Some(62),
+            Some(155_000),
+            Boost3FaultKind::None,
+            22,
+            21,
+            180_000,
+            84,
+            false,
+        );
+        assert!(!cleared.power_limit_unmet);
+        assert!(!cleared.power_limit_unmet_entered);
+        assert!(!gov.is_power_limit_unmet());
+        assert_eq!(cleared.target_idx, 1);
     }
 }
