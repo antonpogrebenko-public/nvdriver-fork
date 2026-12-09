@@ -36,6 +36,7 @@ use super::{
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
     rom_bit,
 };
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_CLK: u8 = 0x0d;
@@ -153,6 +154,165 @@ impl Boost3InjectFault {
             4 => Self::TransitionNotSupportedOnce,
             5 => Self::PowerRpcAndTransitionNotSupportedOnce,
             _ => Self::Off,
+        }
+    }
+}
+
+pub const MAX_GP10X_TELEMETRY_GPUS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Gp10xTelemetrySnapshot {
+    pub power_mw: u32,
+    pub volt_uv: u32,
+    pub boost3_active: bool,
+    pub vid_period: u32,
+    pub vid_base_uv: u32,
+    pub vid_scale_uv: u32,
+}
+
+struct Gp10xTelemetrySlot {
+    gpu_id: AtomicU32,
+    power_mw: AtomicU32,
+    volt_uv: AtomicU32,
+    boost3_active: AtomicBool,
+    vid_period: AtomicU32,
+    vid_base_uv: AtomicU32,
+    vid_scale_uv: AtomicU32,
+}
+
+impl Gp10xTelemetrySlot {
+    const fn empty() -> Self {
+        Self {
+            gpu_id: AtomicU32::new(u32::MAX),
+            power_mw: AtomicU32::new(0),
+            volt_uv: AtomicU32::new(0),
+            boost3_active: AtomicBool::new(false),
+            vid_period: AtomicU32::new(0),
+            vid_base_uv: AtomicU32::new(0),
+            vid_scale_uv: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Per-GPU live Boost 3.0 and VID calibration telemetry cache (isolated by `gpu_id`).
+pub struct Gp10xTelemetryTable {
+    slots: [Gp10xTelemetrySlot; MAX_GP10X_TELEMETRY_GPUS],
+}
+
+impl Default for Gp10xTelemetryTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Gp10xTelemetryTable {
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { Gp10xTelemetrySlot::empty() }; MAX_GP10X_TELEMETRY_GPUS],
+        }
+    }
+
+    fn find(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        self.slots
+            .iter()
+            .find(|slot| slot.gpu_id.load(Ordering::Acquire) == gpu_id)
+    }
+
+    fn find_or_claim(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
+        if let Some(slot) = self.find(gpu_id) {
+            return Some(slot);
+        }
+        if gpu_id == u32::MAX {
+            return None;
+        }
+        for slot in &self.slots {
+            match slot.gpu_id.compare_exchange(
+                u32::MAX,
+                gpu_id,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(slot),
+                Err(existing) if existing == gpu_id => return Some(slot),
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    pub fn publish_vid_calibration(
+        &self,
+        gpu_id: u32,
+        period: u32,
+        base_uv: u32,
+        scale_uv: u32,
+    ) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        // Clear period first so concurrent readers never observe mismatched base/scale.
+        slot.vid_period.store(0, Ordering::Release);
+        slot.vid_base_uv.store(base_uv, Ordering::Relaxed);
+        slot.vid_scale_uv.store(scale_uv, Ordering::Relaxed);
+        slot.vid_period.store(period, Ordering::Release);
+        true
+    }
+
+    pub fn publish_power_volt(
+        &self,
+        gpu_id: u32,
+        volt_uv: u32,
+        power_mw: u32,
+        power_cap_mw: u32,
+    ) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        slot.power_mw.store(power_mw, Ordering::Relaxed);
+        slot.volt_uv.store(volt_uv, Ordering::Relaxed);
+        if power_cap_mw != 0 {
+            slot.boost3_active.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    pub fn clear(&self, gpu_id: u32) {
+        let Some(slot) = self.find(gpu_id) else {
+            return;
+        };
+        slot.vid_period.store(0, Ordering::Release);
+        slot.power_mw.store(0, Ordering::Relaxed);
+        slot.volt_uv.store(0, Ordering::Relaxed);
+        slot.boost3_active.store(false, Ordering::Release);
+    }
+
+    pub fn snapshot(&self, gpu_id: u32) -> Gp10xTelemetrySnapshot {
+        let Some(slot) = self.find(gpu_id) else {
+            return Gp10xTelemetrySnapshot::default();
+        };
+        let period_before = slot.vid_period.load(Ordering::Acquire);
+        let (vid_period, vid_base_uv, vid_scale_uv) = if period_before != 0 {
+            let base = slot.vid_base_uv.load(Ordering::Relaxed);
+            let scale = slot.vid_scale_uv.load(Ordering::Relaxed);
+            let period_after = slot.vid_period.load(Ordering::Acquire);
+            if period_after == period_before {
+                (period_before, base, scale)
+            } else {
+                (0, 0, 0)
+            }
+        } else {
+            (0, 0, 0)
+        };
+        Gp10xTelemetrySnapshot {
+            power_mw: slot.power_mw.load(Ordering::Relaxed),
+            volt_uv: slot.volt_uv.load(Ordering::Relaxed),
+            boost3_active: slot.boost3_active.load(Ordering::Acquire),
+            vid_period,
+            vid_base_uv,
+            vid_scale_uv,
         }
     }
 }
@@ -2047,5 +2207,53 @@ mod tests {
         assert_eq!(cfg.ina3221.port, 2);
         assert_eq!(cfg.ina3221.addr_7bit, 0x40);
         assert_eq!(cfg.ina3221.shunt_mohm, [5, 5, 5]);
+    }
+
+    #[test]
+    fn two_simulated_adapters_isolate_telemetry_and_vid_calibration() {
+        let table = Gp10xTelemetryTable::new();
+        let gpu0 = 0x0000_0100; // 0000:01:00.0
+        let gpu1 = 0x0000_0200; // 0000:02:00.0
+
+        assert!(table.publish_vid_calibration(gpu0, 113, 450_000, 625_000));
+        assert!(table.publish_vid_calibration(gpu1, 120, 500_000, 700_000));
+        assert!(table.publish_power_volt(gpu0, 1_062_500, 248_000, 250_000));
+        assert!(table.publish_power_volt(gpu1, 843_750, 95_000, 0));
+
+        let s0 = table.snapshot(gpu0);
+        let s1 = table.snapshot(gpu1);
+        assert_eq!(
+            s0,
+            Gp10xTelemetrySnapshot {
+                power_mw: 248_000,
+                volt_uv: 1_062_500,
+                boost3_active: true,
+                vid_period: 113,
+                vid_base_uv: 450_000,
+                vid_scale_uv: 625_000,
+            }
+        );
+        assert_eq!(
+            s1,
+            Gp10xTelemetrySnapshot {
+                power_mw: 95_000,
+                volt_uv: 843_750,
+                boost3_active: false,
+                vid_period: 120,
+                vid_base_uv: 500_000,
+                vid_scale_uv: 700_000,
+            }
+        );
+
+        // Clearing gpu0 (runtime stop/unbind) must not disturb gpu1.
+        table.clear(gpu0);
+        assert_eq!(table.snapshot(gpu0), Gp10xTelemetrySnapshot::default());
+        assert_eq!(table.snapshot(gpu1), s1);
+
+        // Updating gpu0 again after clear reuses its slot without disturbing gpu1.
+        assert!(table.publish_power_volt(gpu0, 900_000, 120_000, 250_000));
+        assert_eq!(table.snapshot(gpu0).power_mw, 120_000);
+        assert_eq!(table.snapshot(gpu1), s1);
+        assert_eq!(table.snapshot(u32::MAX), Gp10xTelemetrySnapshot::default());
     }
 }

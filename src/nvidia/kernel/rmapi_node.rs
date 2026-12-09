@@ -2525,39 +2525,55 @@ pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-static GP10X_BOOST3_POWER_MW: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-#[cfg(not(nv_rs_edu_guest))]
-static GP10X_BOOST3_VOLT_UV: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
-#[cfg(not(nv_rs_edu_guest))]
-static GP10X_BOOST3_ACTIVE: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-#[cfg(not(nv_rs_edu_guest))]
-static GP10X_VID_PERIOD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-#[cfg(not(nv_rs_edu_guest))]
-static GP10X_VID_BASE_UV: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-#[cfg(not(nv_rs_edu_guest))]
-static GP10X_VID_SCALE_UV: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static GP10X_TELEMETRY: nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetryTable =
+    nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetryTable::new();
 
 /// Publishes validated GP10x PTHERM VID PWM calibration for live BAR0 voltage readback.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn gp10x_publish_vid_calibration(period: u32, base_uv: u32, scale_uv: u32) {
-    use core::sync::atomic::Ordering;
-    GP10X_VID_BASE_UV.store(base_uv, Ordering::Relaxed);
-    GP10X_VID_SCALE_UV.store(scale_uv, Ordering::Relaxed);
-    GP10X_VID_PERIOD.store(period, Ordering::Release);
+pub(crate) fn gp10x_publish_vid_calibration(
+    pci: *mut core::ffi::c_void,
+    period: u32,
+    base_uv: u32,
+    scale_uv: u32,
+) {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.publish_vid_calibration(gpu_id, period, base_uv, scale_uv);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, period, base_uv, scale_uv);
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn gp10x_clear_vid_calibration() {
-    use core::sync::atomic::Ordering;
-    GP10X_VID_PERIOD.store(0, Ordering::Release);
-    GP10X_VID_BASE_UV.store(0, Ordering::Relaxed);
-    GP10X_VID_SCALE_UV.store(0, Ordering::Relaxed);
-    GP10X_BOOST3_ACTIVE.store(false, Ordering::Release);
+pub(crate) fn gp10x_clear_vid_calibration(pci: *mut core::ffi::c_void) {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.clear(gpu_id);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = pci;
+    }
 }
 
 /// Publishes live GP10x Boost 3.0 rail voltage, INA3221 board power, and optional SM clock to hwmon.
@@ -2570,12 +2586,6 @@ pub(crate) fn gp10x_publish_power_volt(
     power_cap_mw: u32,
     gpc_mhz: Option<u32>,
 ) {
-    use core::sync::atomic::Ordering;
-    GP10X_BOOST3_POWER_MW.store(power_mw, Ordering::Relaxed);
-    GP10X_BOOST3_VOLT_UV.store(volt_uv, Ordering::Relaxed);
-    if power_cap_mw != 0 {
-        GP10X_BOOST3_ACTIVE.store(true, Ordering::Release);
-    }
     #[cfg(not(test))]
     unsafe {
         unsafe extern "C" {
@@ -2596,6 +2606,7 @@ pub(crate) fn gp10x_publish_power_volt(
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.publish_power_volt(gpu_id, volt_uv, power_mw, power_cap_mw);
                 if power_cap_mw != 0 {
                     nv_rs_hwmon_set_limits(
                         gpu_id,
@@ -2612,6 +2623,10 @@ pub(crate) fn gp10x_publish_power_volt(
                 );
             }
         }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, volt_uv, power_mw, power_cap_mw, gpc_mhz);
     }
 }
 
@@ -2733,29 +2748,30 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_mclk_observed = true;
             }
         }
-        let vid_period = if boost3_scope { GP10X_VID_PERIOD.load(core::sync::atomic::Ordering::Acquire) } else { 0 };
+        let cached = if boost3_scope {
+            GP10X_TELEMETRY.snapshot(gpu_id)
+        } else {
+            nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetrySnapshot::default()
+        };
         if let Some(uv) = hw_volt_uv {
             if (500_000..=1_200_000).contains(&uv) {
                 f.live_volt_uv = uv;
             }
-        } else if vid_period != 0 {
-            let base_uv = GP10X_VID_BASE_UV.load(core::sync::atomic::Ordering::Relaxed);
-            let scale_uv = GP10X_VID_SCALE_UV.load(core::sync::atomic::Ordering::Relaxed);
+        } else if cached.vid_period != 0 {
             let raw_period = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_PERIOD_REGISTER));
             let raw_duty = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_DUTY_REGISTER));
             f.live_volt_uv = nv_rs_core::gpu::gp107_voltage::decode_vid_uv(
-                vid_period,
-                base_uv,
-                scale_uv,
+                cached.vid_period,
+                cached.vid_base_uv,
+                cached.vid_scale_uv,
                 raw_period,
                 raw_duty,
             )
             .unwrap_or(0);
         } else if boost3_scope {
-            let cached_volt_uv = GP10X_BOOST3_VOLT_UV.load(core::sync::atomic::Ordering::Relaxed);
-            if (500_000..=1_200_000).contains(&cached_volt_uv) {
-                f.live_volt_uv = cached_volt_uv;
-            } else if GP10X_BOOST3_ACTIVE.load(core::sync::atomic::Ordering::Acquire) {
+            if (500_000..=1_200_000).contains(&cached.volt_uv) {
+                f.live_volt_uv = cached.volt_uv;
+            } else if cached.boost3_active {
                 f.live_volt_uv = 0;
             }
         }
@@ -2773,8 +2789,8 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        let cached_power_mw = if boost3_scope { GP10X_BOOST3_POWER_MW.load(core::sync::atomic::Ordering::Relaxed) } else { 0 };
-        let eff_power_mw = hw_power_mw.or_else(|| (cached_power_mw != 0).then_some(cached_power_mw));
+        let eff_power_mw =
+            hw_power_mw.or_else(|| (cached.power_mw != 0).then_some(cached.power_mw));
         if let Some(mw) = eff_power_mw.filter(|mw| ((if boost3_scope { 5_000 } else { 10_000 })..=350_000).contains(mw)) {
             f.live_power_mw = mw;
         } else {

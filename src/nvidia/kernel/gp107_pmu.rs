@@ -1807,11 +1807,10 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
-        if board.gp102 { crate::rmapi_node::gp10x_publish_vid_calibration(vid_period, vid_base_uv, vid_scale_uv); }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
         let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
-        RuntimeClock::allocate(
+        let clock = RuntimeClock::allocate(
             tables.fll,
             tables.rom,
             vid,
@@ -1821,7 +1820,16 @@ impl Session {
             board.gp102,
             thermal_hard_latched,
             boost3,
-        )
+        );
+        if board.gp102 {
+            let pci = io.aperture.guard.pci_token();
+            if clock.is_ok() {
+                crate::rmapi_node::gp10x_publish_vid_calibration(pci, vid_period, vid_base_uv, vid_scale_uv);
+            } else {
+                crate::rmapi_node::gp10x_clear_vid_calibration(pci);
+            }
+        }
+        clock
     }
 
     #[inline(never)]
@@ -1859,9 +1867,10 @@ impl Session {
         let hardware = &mut clock.data().hardware;
         let latched_before = hardware.mclk_restore_failed;
         let restored = hardware.restore(&mut io, &mut self.transport);
-        hardware.report_new_mclk_latch(io.aperture.guard.pci_token(), latched_before);
-        crate::rmapi_node::gp10x_publish_power_volt(io.aperture.guard.pci_token(), 0, 0, 0, None);
-        crate::rmapi_node::gp10x_clear_vid_calibration();
+        let pci = io.aperture.guard.pci_token();
+        hardware.report_new_mclk_latch(pci, latched_before);
+        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
+        crate::rmapi_node::gp10x_clear_vid_calibration(pci);
         if hardware.boost3.is_some() && !self.transport.has_failed() {
             let _ = Self::unload_pmgr_power(&mut io, &mut self.transport);
         }
