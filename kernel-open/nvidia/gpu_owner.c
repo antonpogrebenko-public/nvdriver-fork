@@ -1942,7 +1942,7 @@ void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32
     if (!dev)
         return;
     dev_warn(dev,
-             "gp10x_boost3: power limit %u mW cannot be met at ladder floor (drawing %u mW at rated %u MHz / %u mV); holding rated floor\n",
+             "gp10x_boost3: power limit %u mW cannot be met at ladder floor (drawing %u mW at %u MHz / %u mV); holding ladder floor\n",
              limit_mw, draw_mw, gpc_mhz, volt_mv);
 }
 void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,

@@ -86,6 +86,7 @@ pub const MAX_BOOST3_VOLTAGE_MV: u32 = MAX_BOOST3_VOLTAGE_UV / 1000;
 pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
+pub const MIN_SUBRATED_GPC2_MHZ: u16 = 1_013;
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
@@ -376,7 +377,21 @@ pub fn resolve_bdf_u32_param<'a>(
     )
 }
 
-pub const MAX_LADDER_POINTS: usize = 48;
+pub const MAX_LADDER_POINTS: usize = 80;
+
+pub const fn effective_floor_idx(
+    rated_idx: usize,
+    rated_power_mw: u32,
+    eff_power_limit_mw: u32,
+    vbios_thermal_target_c: u32,
+    eff_thermal_target_c: u32,
+) -> usize {
+    if eff_power_limit_mw < rated_power_mw || eff_thermal_target_c < vbios_thermal_target_c {
+        0
+    } else {
+        rated_idx
+    }
+}
 
 const BIT_P_ICCSENSE_PTR: usize = 0x28;
 const BIT_P_POWER_POLICY_PTR: usize = 0x2c;
@@ -1224,6 +1239,7 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
 pub struct Boost3Ladder {
     points: [OperatingPoint; MAX_LADDER_POINTS],
     len: usize,
+    rated_idx: usize,
 }
 
 impl Boost3Ladder {
@@ -1242,11 +1258,16 @@ impl Boost3Ladder {
         Self {
             points: [zero_point; MAX_LADDER_POINTS],
             len: 0,
+            rated_idx: 0,
         }
     }
 
     pub const fn len(&self) -> usize {
         self.len
+    }
+
+    pub const fn rated_idx(&self) -> usize {
+        self.rated_idx
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -1264,8 +1285,15 @@ impl Boost3Ladder {
     /// Highest ladder index whose target voltage is `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
     pub fn cap_index_for_voltage(&self, vrel_uv: u32) -> usize {
         let limit = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
-        let mut best = 0usize;
-        for (idx, pt) in self.points.iter().enumerate().take(self.len).skip(1) {
+        let floor = self.rated_idx.min(self.len.saturating_sub(1));
+        let mut best = floor;
+        for (idx, pt) in self
+            .points
+            .iter()
+            .enumerate()
+            .take(self.len)
+            .skip(floor + 1)
+        {
             if pt.rail.target_uv <= limit {
                 best = idx;
             } else {
@@ -1275,12 +1303,6 @@ impl Boost3Ladder {
         best
     }
 
-    /// Populate ladder in-place from the live PMU-evaluated `CLK class 0x05` status surface.
-    ///
-    /// Entry 0 is always `rated_peak` (e.g. 1582 MHz SM @ 843.75 mV). Higher entries are taken
-    /// strictly from PMU-evaluated VF points shifted by `factory_delta_khz` (when present in
-    /// VBIOS BIT `P` +0x98), clamped to `min(pstate0.gpc.max_mhz + delta, MAX_BOOST3_GPC2_MHZ)`
-    /// and `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
     #[inline(never)]
     pub fn populate_from_curve(
         &mut self,
@@ -1303,15 +1325,98 @@ impl Boost3Ladder {
             .ok_or(NvStatus::NOT_SUPPORTED)?;
 
         let delta_mhz = u16::try_from(factory_delta_khz / 1000).unwrap_or(0);
-        let max_gpc_mhz = active.clocks[usize::from(GPC_DOMAIN)]
+        let gpc_bounds = active.clocks[usize::from(GPC_DOMAIN)];
+        let floor_gpc_mhz = gpc_bounds
+            .nominal_mhz
+            .max(gpc_bounds.min_mhz)
+            .max(MIN_SUBRATED_GPC2_MHZ);
+        let max_gpc_mhz = gpc_bounds
             .max_mhz
             .saturating_add(delta_mhz)
             .min(MAX_BOOST3_GPC2_MHZ);
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
+        let sub_rated_cap = MAX_LADDER_POINTS / 2;
 
-        self.points[0] = rated_peak;
-        self.len = 1;
+        self.len = 0;
+        self.rated_idx = 0;
+
+        programs.visit_vf_programs(&domains, LUT_POINTS, |program| {
+            if !(first_prog..=last_prog).contains(&program.program_index) {
+                return Ok(());
+            }
+            let xbar_ratio = programs
+                .slave_ratio(program.program_index, XBAR_DOMAIN)
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
+            let sys_ratio = programs
+                .slave_ratio(program.program_index, SYS_DOMAIN)
+                .ok_or(NvStatus::NOT_SUPPORTED)?;
+            for index in program.first..=program.last {
+                let pt = evaluated_point(status, usize::from(index))?;
+                if pt.frequency_mhz < floor_gpc_mhz || pt.voltage_uv > rated_peak.rail.target_uv {
+                    continue;
+                }
+                let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
+                let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
+                if gpc_khz == 0 || gpc_khz >= rated_peak.clocks.gpc_khz {
+                    continue;
+                }
+                if self.len > 0 && gpc_khz <= self.points[self.len - 1].clocks.gpc_khz {
+                    continue;
+                }
+                if self.len >= sub_rated_cap {
+                    break;
+                }
+                let prev_uv = if self.len > 0 {
+                    self.points[self.len - 1].rail.target_uv
+                } else {
+                    min_uv
+                };
+                let target_uv = pt
+                    .voltage_uv
+                    .max(min_uv)
+                    .max(prev_uv)
+                    .min(rated_peak.rail.target_uv);
+                let Ok(rounded_u16) = u16::try_from(rounded_gpc_mhz) else {
+                    continue;
+                };
+                let Ok(xbar_khz) = slave_frequency(
+                    fll,
+                    XBAR2CLK,
+                    rounded_u16,
+                    xbar_ratio,
+                    active.clocks[usize::from(XBAR_DOMAIN)],
+                ) else {
+                    continue;
+                };
+                let Ok(sys_khz) = slave_frequency(
+                    fll,
+                    SYS2CLK,
+                    rounded_u16,
+                    sys_ratio,
+                    active.clocks[usize::from(SYS_DOMAIN)],
+                ) else {
+                    continue;
+                };
+                self.points[self.len] = OperatingPoint {
+                    clocks: FllClocks {
+                        gpc_khz,
+                        xbar_khz,
+                        sys_khz,
+                    },
+                    rail: LogicRail {
+                        target_uv,
+                        minimum_uv: min_uv,
+                    },
+                };
+                self.len += 1;
+            }
+            Ok(())
+        })?;
+
+        self.rated_idx = self.len;
+        self.points[self.len] = rated_peak;
+        self.len += 1;
 
         programs.visit_vf_programs(&domains, LUT_POINTS, |program| {
             if !(first_prog..=last_prog).contains(&program.program_index) {
@@ -1427,7 +1532,11 @@ impl Boost3Governor {
     }
 
     pub fn reset(&mut self) {
-        self.current_idx = 0;
+        self.reset_at(0);
+    }
+
+    pub fn reset_at(&mut self, rated_idx: usize) {
+        self.current_idx = rated_idx;
         self.consecutive_failures = 0;
         self.session_failures = 0;
         self.good_since_failure = 0;
@@ -1439,7 +1548,11 @@ impl Boost3Governor {
 
     /// Record a clock/voltage transition RPC error and latch the current context at rated.
     pub fn record_transition_failure(&mut self) {
-        self.current_idx = 0;
+        self.record_transition_failure_at(0);
+    }
+
+    pub fn record_transition_failure_at(&mut self, rated_idx: usize) {
+        self.current_idx = self.current_idx.min(rated_idx);
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.session_failures = self.session_failures.saturating_add(1);
         self.good_since_failure = 0;
@@ -1451,23 +1564,29 @@ impl Boost3Governor {
 
     /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_checked(
+    pub fn step_with_floor(
         &mut self,
         temp_c: Option<u32>,
         power_mw: Option<u32>,
         fault: Boost3FaultKind,
         ladder_len: usize,
+        rated_idx: usize,
+        floor_idx: usize,
         cap_idx: usize,
         power_limit_mw: u32,
         thermal_target_c: u32,
         thermal_denied: bool,
     ) -> Boost3StepOutcome {
+        let max_idx = ladder_len.saturating_sub(1);
+        let rated = rated_idx.min(max_idx);
+        let floor = floor_idx.min(rated);
+        let safe_idx = self.current_idx.min(rated);
         if ladder_len <= 1 || thermal_denied {
-            self.current_idx = 0;
+            self.current_idx = safe_idx;
             self.floor_over_limit_ticks = 0;
             self.power_limit_unmet = false;
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: safe_idx,
                 fail_closed: thermal_denied,
                 latched: self.latched_rated,
                 newly_latched: false,
@@ -1477,11 +1596,11 @@ impl Boost3Governor {
             };
         }
         if self.latched_rated {
-            self.current_idx = 0;
+            self.current_idx = safe_idx;
             self.floor_over_limit_ticks = 0;
             self.power_limit_unmet = false;
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: safe_idx,
                 fail_closed: true,
                 latched: true,
                 newly_latched: false,
@@ -1492,7 +1611,7 @@ impl Boost3Governor {
         }
         let has_fault = fault != Boost3FaultKind::None || temp_c.is_none() || power_mw.is_none();
         if has_fault {
-            self.current_idx = 0;
+            self.current_idx = safe_idx;
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             self.session_failures = self.session_failures.saturating_add(1);
             self.good_since_failure = 0;
@@ -1506,7 +1625,7 @@ impl Boost3Governor {
                 self.latched_rated = true;
             }
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: safe_idx,
                 fail_closed: true,
                 latched: self.latched_rated,
                 newly_latched,
@@ -1517,11 +1636,11 @@ impl Boost3Governor {
         }
 
         let (Some(temp_c), Some(power_mw)) = (temp_c, power_mw) else {
-            self.current_idx = 0;
+            self.current_idx = safe_idx;
             self.floor_over_limit_ticks = 0;
             self.power_limit_unmet = false;
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: safe_idx,
                 fail_closed: true,
                 latched: self.latched_rated,
                 newly_latched: false,
@@ -1536,11 +1655,11 @@ impl Boost3Governor {
         if self.in_recovery {
             self.good_since_failure = self.good_since_failure.saturating_add(1);
             if self.good_since_failure < BOOST3_RECOVERY_GOOD_SAMPLES {
-                self.current_idx = 0;
+                self.current_idx = safe_idx;
                 self.floor_over_limit_ticks = 0;
                 self.power_limit_unmet = false;
                 return Boost3StepOutcome {
-                    target_idx: 0,
+                    target_idx: safe_idx,
                     fail_closed: false,
                     latched: false,
                     newly_latched: false,
@@ -1553,39 +1672,49 @@ impl Boost3Governor {
             recovered = true;
         }
 
-        let cap = cap_idx.min(ladder_len - 1);
-        let cur = self.current_idx.min(ladder_len - 1);
+        let cap = cap_idx.clamp(rated, max_idx);
+        let cur = self.current_idx.min(max_idx);
 
-        // Emergency power overshoot (> +25 W above enforced power limit): drop straight to rated boost.
         let next = if power_mw > power_limit_mw.saturating_add(25_000) {
-            0
+            if cur > rated {
+                rated
+            } else {
+                let over_mw = power_mw - power_limit_mw;
+                let drop_bins = ((over_mw / 8_000) as usize).clamp(4, 8);
+                cur.saturating_sub(drop_bins).max(floor).min(cap)
+            }
         } else if power_mw > power_limit_mw {
             let over_mw = power_mw - power_limit_mw;
             let drop_bins = ((over_mw / 8_000) as usize).clamp(1, 6);
-            cur.saturating_sub(drop_bins).min(cap)
+            cur.saturating_sub(drop_bins).max(floor).min(cap)
         } else if temp_c >= thermal_target_c {
-            cur.saturating_sub(2).min(cap)
+            cur.saturating_sub(2).max(floor).min(cap)
         } else if cur > cap {
             cap
+        } else if cur < floor {
+            floor
         } else if power_mw <= power_limit_mw.saturating_sub(12_000)
             && temp_c <= thermal_target_c.saturating_sub(2)
             && cur < cap
         {
             let headroom = power_limit_mw - power_mw;
-            let step_up = if headroom >= 80_000 {
+            let mut step_up = if headroom >= 80_000 {
                 6
             } else if headroom >= 35_000 {
                 2
             } else {
                 1
             };
+            if cur < rated && temp_c.saturating_add(4) > thermal_target_c {
+                step_up = step_up.min(2);
+            }
             cur.saturating_add(step_up).min(cap)
         } else {
             cur
         };
 
         let (power_limit_unmet, power_limit_unmet_entered) =
-            if cur == 0 && next == 0 && power_mw > power_limit_mw {
+            if cur == floor && next == floor && power_mw > power_limit_mw {
                 self.floor_over_limit_ticks = self.floor_over_limit_ticks.saturating_add(1);
                 let unmet = self.floor_over_limit_ticks >= BOOST3_FLOOR_LIMIT_UNMET_TICKS;
                 let entered = unmet && !self.power_limit_unmet;
@@ -1607,6 +1736,32 @@ impl Boost3Governor {
             power_limit_unmet,
             power_limit_unmet_entered,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_checked(
+        &mut self,
+        temp_c: Option<u32>,
+        power_mw: Option<u32>,
+        fault: Boost3FaultKind,
+        ladder_len: usize,
+        cap_idx: usize,
+        power_limit_mw: u32,
+        thermal_target_c: u32,
+        thermal_denied: bool,
+    ) -> Boost3StepOutcome {
+        self.step_with_floor(
+            temp_c,
+            power_mw,
+            fault,
+            ladder_len,
+            0,
+            0,
+            cap_idx,
+            power_limit_mw,
+            thermal_target_c,
+            thermal_denied,
+        )
     }
 
     /// Advance one Boost 3.0 tick and return the target ladder index (`0` = rated boost).
@@ -2444,21 +2599,30 @@ mod tests {
         let n = ladder
             .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 1_200_000)
             .unwrap();
-        assert!(n >= 5);
-        assert_eq!(ladder.get(0), Some(rated));
+        let rated_idx = ladder.rated_idx();
+        assert!(rated_idx > 0);
+        assert!(n > rated_idx + 4);
+        assert_eq!(ladder.get(rated_idx), Some(rated));
+        let floor = ladder.get(0).unwrap();
+        assert!(floor.clocks.gpc_khz >= u32::from(1139u16) * 1000);
+        assert!(floor.clocks.gpc_khz < rated.clocks.gpc_khz);
+        assert!(floor.rail.target_uv >= rated.rail.minimum_uv);
+        assert!(floor.rail.target_uv <= rated.rail.target_uv);
         let top = ladder.get(n - 1).unwrap();
         assert!(top.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV);
         assert!(top.clocks.gpc_khz <= u32::from(MAX_BOOST3_GPC2_MHZ) * 1000);
-        assert!(top.clocks.gpc_khz > 3_822_000); // Factory delta (+152 MHz) lifted peak above 3822 MHz
+        assert!(top.clocks.gpc_khz > 3_822_000);
         assert!(top.clocks.xbar_khz <= 3_695_000);
         assert!(top.clocks.sys_khz <= 3_417_000);
-        // Verify strictly increasing frequencies and cap_index_for_voltage works.
         for i in 1..n {
             assert!(
                 ladder.get(i).unwrap().clocks.gpc_khz > ladder.get(i - 1).unwrap().clocks.gpc_khz
             );
+            assert!(
+                ladder.get(i).unwrap().rail.target_uv >= ladder.get(i - 1).unwrap().rail.target_uv
+            );
         }
-        assert_eq!(ladder.cap_index_for_voltage(850_000), 0);
+        assert_eq!(ladder.cap_index_for_voltage(850_000), rated_idx);
         assert_eq!(ladder.cap_index_for_voltage(MAX_BOOST3_VOLTAGE_UV), n - 1);
     }
 
@@ -3054,5 +3218,373 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn effective_floor_idx_keeps_rated_default_and_unlocks_on_user_limit_or_target() {
+        assert_eq!(effective_floor_idx(25, 250_000, 250_000, 84, 84), 25);
+        assert_eq!(effective_floor_idx(25, 250_000, 200_000, 84, 84), 0);
+        assert_eq!(effective_floor_idx(25, 250_000, 125_000, 84, 84), 0);
+        assert_eq!(effective_floor_idx(25, 250_000, 250_000, 84, 78), 0);
+        assert_eq!(effective_floor_idx(25, 250_000, 250_000, 84, 68), 0);
+        assert_eq!(effective_floor_idx(25, 250_000, 200_000, 84, 78), 0);
+        assert_eq!(effective_floor_idx(0, 250_000, 250_000, 84, 84), 0);
+    }
+
+    #[test]
+    fn governor_default_floor_matches_legacy_behavior_tick_for_tick() {
+        let rated_idx = 25usize;
+        let boost_bins = 22usize;
+        let full_len = rated_idx + boost_bins;
+        let mut legacy = Boost3Governor::new();
+        let mut shifted = Boost3Governor::new();
+        shifted.reset_at(rated_idx);
+
+        let trace = [
+            (
+                Some(50),
+                Some(120_000),
+                Boost3FaultKind::None,
+                20usize,
+                250_000u32,
+                84u32,
+                false,
+            ),
+            (
+                Some(50),
+                Some(120_000),
+                Boost3FaultKind::None,
+                20,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(55),
+                Some(245_000),
+                Boost3FaultKind::None,
+                20,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(60),
+                Some(268_000),
+                Boost3FaultKind::None,
+                20,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(70),
+                Some(200_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(84),
+                Some(200_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(70),
+                Some(280_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(70),
+                Some(260_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(70),
+                Some(260_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(70),
+                Some(260_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(70),
+                Some(260_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(70),
+                Some(260_000),
+                Boost3FaultKind::None,
+                16,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(55),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                20,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(55),
+                Some(140_000),
+                Boost3FaultKind::None,
+                20,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(55),
+                Some(140_000),
+                Boost3FaultKind::None,
+                20,
+                250_000,
+                84,
+                false,
+            ),
+            (
+                Some(55),
+                Some(140_000),
+                Boost3FaultKind::None,
+                20,
+                250_000,
+                84,
+                true,
+            ),
+        ];
+
+        for (temp, pwr, fault, rel_cap, limit, target, denied) in trace {
+            let l =
+                legacy.step_checked(temp, pwr, fault, boost_bins, rel_cap, limit, target, denied);
+            let s = shifted.step_with_floor(
+                temp,
+                pwr,
+                fault,
+                full_len,
+                rated_idx,
+                rated_idx,
+                rated_idx + rel_cap,
+                limit,
+                target,
+                denied,
+            );
+            assert_eq!(s.target_idx, l.target_idx + rated_idx);
+            assert_eq!(s.fail_closed, l.fail_closed);
+            assert_eq!(s.latched, l.latched);
+            assert_eq!(s.newly_latched, l.newly_latched);
+            assert_eq!(s.recovered, l.recovered);
+            assert_eq!(s.power_limit_unmet, l.power_limit_unmet);
+            assert_eq!(s.power_limit_unmet_entered, l.power_limit_unmet_entered);
+        }
+    }
+
+    #[test]
+    fn governor_steps_below_rated_for_power_limit_and_thermal_target_with_hysteresis() {
+        let rated_idx = 25usize;
+        let full_len = 47usize;
+        let cap_idx = 46usize;
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(rated_idx);
+
+        let o1 = gov.step_with_floor(
+            Some(70),
+            Some(258_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            200_000,
+            84,
+            false,
+        );
+        assert_eq!(o1.target_idx, 18);
+        assert!(!o1.power_limit_unmet);
+
+        let o2 = gov.step_with_floor(
+            Some(70),
+            Some(218_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            200_000,
+            84,
+            false,
+        );
+        assert_eq!(o2.target_idx, 16);
+
+        let hold = gov.step_with_floor(
+            Some(70),
+            Some(195_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            200_000,
+            84,
+            false,
+        );
+        assert_eq!(hold.target_idx, 16);
+
+        let climb = gov.step_with_floor(
+            Some(68),
+            Some(185_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            200_000,
+            84,
+            false,
+        );
+        assert_eq!(climb.target_idx, 17);
+
+        let th_drop = gov.step_with_floor(
+            Some(68),
+            Some(185_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            250_000,
+            68,
+            false,
+        );
+        assert_eq!(th_drop.target_idx, 15);
+
+        let th_hold = gov.step_with_floor(
+            Some(67),
+            Some(150_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            250_000,
+            68,
+            false,
+        );
+        assert_eq!(th_hold.target_idx, 15);
+
+        let th_climb = gov.step_with_floor(
+            Some(66),
+            Some(150_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            250_000,
+            68,
+            false,
+        );
+        assert_eq!(th_climb.target_idx, 17);
+
+        let fault_below = gov.step_with_floor(
+            Some(66),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            200_000,
+            84,
+            false,
+        );
+        assert!(fault_below.fail_closed);
+        assert_eq!(fault_below.target_idx, 17);
+
+        let denied_below = gov.step_with_floor(
+            Some(90),
+            Some(180_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            0,
+            cap_idx,
+            200_000,
+            84,
+            true,
+        );
+        assert!(denied_below.fail_closed);
+        assert_eq!(denied_below.target_idx, 17);
+
+        gov.reset_at(10);
+        let restored = gov.step_with_floor(
+            Some(65),
+            Some(245_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            rated_idx,
+            cap_idx,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(restored.target_idx, rated_idx);
+
+        gov.reset_at(2);
+        let mut entered_count = 0u32;
+        for _ in 0..8 {
+            let out = gov.step_with_floor(
+                Some(65),
+                Some(140_000),
+                Boost3FaultKind::None,
+                full_len,
+                rated_idx,
+                0,
+                cap_idx,
+                125_000,
+                84,
+                false,
+            );
+            if out.power_limit_unmet_entered {
+                entered_count += 1;
+            }
+        }
+        assert_eq!(gov.current_idx(), 0);
+        assert_eq!(entered_count, 1);
+        assert!(gov.is_power_limit_unmet());
     }
 }
