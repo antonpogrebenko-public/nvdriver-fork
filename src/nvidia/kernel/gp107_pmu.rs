@@ -443,6 +443,7 @@ impl Boost3State {
         match gp10x_boost3::resolve_power_limit_mw(
             self.cfg.min_power_mw,
             self.cfg.rated_power_mw,
+            self.cfg.max_power_mw,
             stored_mw,
         ) {
             Ok(mw) => {
@@ -1928,6 +1929,7 @@ impl Session {
         let init_power_cap_mw = match gp10x_boost3::resolve_power_limit_mw(
             cfg.min_power_mw,
             cfg.rated_power_mw,
+            cfg.max_power_mw,
             stored_pl,
         ) {
             Ok(mw) => mw,

@@ -10745,7 +10745,7 @@ fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
 /// `power.limit` (0x2080a61d), `enforced.power.limit` (0x2080a61f), and control (0x2080a61a)
 /// stay truthful and in sync.
 #[test]
-fn gp102_gtx1080ti_power_limits_are_125_to_250_w_and_reject_out_of_range() {
+fn gp102_gtx1080ti_power_limits_are_125_to_300_w_and_reject_out_of_range() {
     let limits = |sub: &mut Gp100Subdevice| {
         let mut info = std::vec![0u8; 8620];
         assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
@@ -10782,14 +10782,14 @@ fn gp102_gtx1080ti_power_limits_are_125_to_250_w_and_reject_out_of_range() {
 
     let mut ti = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
     assert_eq!(ti.facts().power_limit_mw, 250_000);
-    assert_eq!(limits(&mut ti), (125_000, 250_000, 250_000));
+    assert_eq!(limits(&mut ti), (125_000, 250_000, 300_000));
     assert_eq!(requested_mw(&mut ti), 250_000);
     assert_eq!(enforced_mw(&mut ti), 250_000);
     assert_eq!(control_mw(&mut ti), 250_000);
 
     let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
-    // Valid limits (in-range and exact boundaries).
-    for mw in [180_000u32, 125_000, 250_000, 180_000] {
+    // Valid limits (in-range, rated, and the VBIOS table max of 300 W).
+    for mw in [180_000u32, 125_000, 250_000, 300_000, 180_000] {
         assert_eq!(ti.control(set, &mut request(0xfe, mw)), 0);
         assert_eq!(ti.facts().power_limit_mw, mw);
         assert_eq!(requested_mw(&mut ti), mw);
@@ -10798,7 +10798,7 @@ fn gp102_gtx1080ti_power_limits_are_125_to_250_w_and_reject_out_of_range() {
     }
 
     // Out-of-range limits rejected cleanly without mutating stored limit.
-    for bad_mw in [0u32, 100_000, 124_999, 250_001, 300_000, 350_000] {
+    for bad_mw in [0u32, 100_000, 124_999, 300_001, 301_000, 350_000] {
         assert_eq!(
             ti.control(set, &mut request(0xfe, bad_mw)),
             status::INVALID_ARGUMENT.0,

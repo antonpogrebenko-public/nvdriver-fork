@@ -114,24 +114,21 @@ pub const BOOST3_FLOOR_LIMIT_UNMET_TICKS: u32 = 5;
 /// Resolve the enforced GP102 Boost 3.0 power limit in milliwatts.
 ///
 /// `stored_user_limit_mw == 0` means no user `-pl` override has been stored (returns VBIOS rated).
-/// Values below `min_power_mw` are rejected (`Err`) so callers can log and fall back to VBIOS rated.
-/// Valid values enforce `min(rated_power_mw, stored_user_limit_mw)`.
+/// Values outside `[min_power_mw, max_power_mw]` are rejected (`Err`) so callers can log and
+/// fall back to VBIOS rated. Valid values are enforced as stored (may exceed rated up to max).
 pub const fn resolve_power_limit_mw(
     min_power_mw: u32,
     rated_power_mw: u32,
+    max_power_mw: u32,
     stored_user_limit_mw: u32,
 ) -> Result<u32, u32> {
     if stored_user_limit_mw == 0 {
         return Ok(rated_power_mw);
     }
-    if stored_user_limit_mw < min_power_mw {
+    if stored_user_limit_mw < min_power_mw || stored_user_limit_mw > max_power_mw {
         return Err(stored_user_limit_mw);
     }
-    if stored_user_limit_mw < rated_power_mw {
-        Ok(stored_user_limit_mw)
-    } else {
-        Ok(rated_power_mw)
-    }
+    Ok(stored_user_limit_mw)
 }
 
 /// Validation failure reason for `gp10x_thermal_target_c`.
@@ -2753,35 +2750,42 @@ mod tests {
     }
 
     #[test]
-    fn resolve_power_limit_enforces_min_with_vbios_rated_and_rejects_below_min() {
+    fn resolve_power_limit_accepts_up_to_max_and_rejects_outside_range() {
         // Default off (0) -> exact VBIOS rated power.
-        assert_eq!(resolve_power_limit_mw(125_000, 250_000, 0), Ok(250_000));
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 250_000, 300_000, 0),
+            Ok(250_000)
+        );
         // In-range user limits enforce user value; boundary values accepted.
         assert_eq!(
-            resolve_power_limit_mw(125_000, 250_000, 125_000),
+            resolve_power_limit_mw(125_000, 250_000, 300_000, 125_000),
             Ok(125_000)
         );
         assert_eq!(
-            resolve_power_limit_mw(125_000, 250_000, 180_000),
+            resolve_power_limit_mw(125_000, 250_000, 300_000, 180_000),
             Ok(180_000)
         );
         assert_eq!(
-            resolve_power_limit_mw(125_000, 250_000, 250_000),
+            resolve_power_limit_mw(125_000, 250_000, 300_000, 250_000),
             Ok(250_000)
         );
-        // Stored values above VBIOS rated are clamped to min(VBIOS rated, user).
+        // Values above rated are honoured up to the VBIOS max; above max is rejected.
         assert_eq!(
-            resolve_power_limit_mw(125_000, 250_000, 300_000),
-            Ok(250_000)
+            resolve_power_limit_mw(125_000, 250_000, 300_000, 300_000),
+            Ok(300_000)
         );
         assert_eq!(
-            resolve_power_limit_mw(125_000, 220_000, 250_000),
-            Ok(220_000)
+            resolve_power_limit_mw(125_000, 250_000, 300_000, 301_000),
+            Err(301_000)
+        );
+        assert_eq!(
+            resolve_power_limit_mw(125_000, 220_000, 260_000, 250_000),
+            Ok(250_000)
         );
         // Below VBIOS minimum is rejected for warning + fallback.
-        assert_eq!(resolve_power_limit_mw(125_000, 250_000, 1), Err(1));
+        assert_eq!(resolve_power_limit_mw(125_000, 250_000, 300_000, 1), Err(1));
         assert_eq!(
-            resolve_power_limit_mw(125_000, 250_000, 124_999),
+            resolve_power_limit_mw(125_000, 250_000, 300_000, 124_999),
             Err(124_999)
         );
     }

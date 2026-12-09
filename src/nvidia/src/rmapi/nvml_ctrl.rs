@@ -457,9 +457,9 @@ fn prom_pstate40_p0_mclk_khz(
 /// Reads per-board power policy limits from PROM VBIOS Power Policy Table v3.0
 /// (`BIT 'P' +0x2c`, entry `type = 0x21` Total GPU, `ch = 0`).
 ///
-/// The reported `max_mw` is capped at the VBIOS rated power (and `MAX_RATED_POWER_MW`)
-/// because the GP102 Boost 3.0 governor enforces `min(VBIOS rated, user limit)` and never
-/// raises power above rated, keeping `power.limit` and `enforced.power.limit` truthful.
+/// `default_mw` is the VBIOS rated power (capped at `MAX_RATED_POWER_MW`); `max_mw` is the
+/// table's own max (300 W on the 1080 Ti), so `nvidia-smi -pl` may raise the limit up to the
+/// VBIOS-declared maximum, matching stock behaviour.
 #[inline(never)]
 pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
     const TOKEN_PERF: u8 = 0x50;
@@ -523,11 +523,11 @@ pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<
             {
                 return None;
             }
-            let enforced_max_mw = rated_mw.min(crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW);
+            let default_mw = rated_mw.min(crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW);
             return Some(PwrLimits {
-                min_mw: min_mw.min(enforced_max_mw),
-                default_mw: enforced_max_mw,
-                max_mw: enforced_max_mw,
+                min_mw: min_mw.min(default_mw),
+                default_mw,
+                max_mw,
             });
         }
     }
@@ -1798,12 +1798,11 @@ pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
 
 /// GeForce GTX 1080 Ti (`GP102`, 10de:1b06) default board envelope derived from its VBIOS
 /// Power Policy v3.0 table (`MIN_POWER_LIMIT_MW = 125 W`, `MAX_RATED_POWER_MW = 250 W`).
-/// `max_mw` is capped at VBIOS rated (250 W) so `power.limit` and `enforced.power.limit`
-/// match the Boost 3.0 governor's `min(VBIOS rated, user limit)` enforcement ceiling.
+/// `default_mw` is VBIOS rated (250 W); `max_mw` is the table max (300 W).
 pub const GP102_GTX_1080_TI_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: crate::gpu::gp10x_boost3::MIN_POWER_LIMIT_MW,
     default_mw: crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW,
-    max_mw: crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW,
+    max_mw: 300_000,
 };
 
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
@@ -3445,7 +3444,7 @@ mod tests {
     }
 
     #[test]
-    fn read_prom_vbios_power_limits_parses_gp102_table_and_caps_max_at_rated() {
+    fn read_prom_vbios_power_limits_parses_gp102_table_with_table_max() {
         let build_rom = |min_mw: u32, rated_mw: u32, max_mw: u32, ver: u8| -> [u8; 0x3000] {
             let mut rom = [0u8; 0x3000];
             // Image 0 (0x1000) + UEFI Image 1 (0x0800) to exercise expansion-ROM pointer adjustment.
@@ -3498,26 +3497,54 @@ mod tests {
             })
         };
 
-        // EVGA GTX 1080 Ti VBIOS table (min 125 W, rated 250 W, max 300 W) -> enforced max capped at 250 W.
+        // EVGA GTX 1080 Ti VBIOS table (min 125 W, rated 250 W, max 300 W) -> default 250 W, max 300 W.
         let evga = build_rom(125_000, 250_000, 300_000, 0x30);
         assert_eq!(
             read_rom(&evga),
             Some(PwrLimits {
                 min_mw: 125_000,
                 default_mw: 250_000,
-                max_mw: 250_000,
+                max_mw: 300_000,
             })
         );
-        // Board with lower rated TDP (220 W) reports 220 W default/max truthfully.
+        // Board with lower rated TDP (220 W): default 220 W, table max 260 W.
         let low_tdp = build_rom(130_000, 220_000, 260_000, 0x30);
         assert_eq!(
             read_rom(&low_tdp),
             Some(PwrLimits {
                 min_mw: 130_000,
                 default_mw: 220_000,
-                max_mw: 220_000,
+                max_mw: 260_000,
             })
         );
+        // -pl bounds on the 1080 Ti envelope: 125..=300 W accepted, outside rejected.
+        let mut slot = GP102_GTX_1080_TI_PWR_LIMITS.default_mw;
+        assert_eq!(slot, 250_000);
+        let mut req = [0u8; 12];
+        for (mw, ok) in [
+            (300_000, true),
+            (301_000, false),
+            (124_000, false),
+            (125_000, true),
+        ] {
+            put(&mut req, 4, mw);
+            let st = pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                GP102_GTX_1080_TI_PWR_LIMITS,
+                &mut slot,
+                &mut req,
+            );
+            assert_eq!(
+                st,
+                if ok {
+                    status::OK
+                } else {
+                    status::INVALID_ARGUMENT
+                }
+            );
+            if ok {
+                assert_eq!(slot, mw);
+            }
+        }
         // Corrupt/out-of-range tables are rejected cleanly.
         assert_eq!(read_rom(&build_rom(100_000, 250_000, 300_000, 0x30)), None);
         assert_eq!(read_rom(&build_rom(125_000, 250_000, 400_000, 0x30)), None);
