@@ -59,6 +59,10 @@ const POLICY_TYPE_IIR_TJ_FIXED_DUAL_SLOPE_PWM: u8 = 0x01;
 const DCB_GPIO_FUNC_FAN: u8 = 0x09;
 const PWM_SOURCE_SCI_FAN: u32 = 0x0a;
 const COOLER_SCALING_UNITY_SFXP4_12: u16 = 0x1000;
+const CUSTOM_IIR_GAIN_MIN: u16 = 0x199a;
+const CUSTOM_IIR_LONG_TERM_SAMPLING_RATIO: u8 = 1;
+const CUSTOM_IIR_WIDTH_LOWER_24_8: i32 = 0x0080;
+const CUSTOM_IIR_WIDTH_UPPER_24_8: i32 = 0x0400;
 
 /// Operating mode selected by the `gp10x_fan_pmu` module parameter:
 /// - `0`: off (do not touch PMU unit `0x12`)
@@ -179,6 +183,7 @@ pub enum FanCurveError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffectiveCurve {
     pub is_custom: bool,
+    pub responsive_iir: bool,
     pub pwm_min_pct: u8,
     pub pwm_max_pct: u8,
     pub rpm_min: u16,
@@ -583,6 +588,7 @@ impl FanTables {
 
         EffectiveCurve {
             is_custom: false,
+            responsive_iir: false,
             pwm_min_pct: c.pwm_min_pct,
             pwm_max_pct: c.pwm_max_pct,
             rpm_min: c.rpm_min,
@@ -677,13 +683,39 @@ impl FanTables {
         obj[0x05] = core::hint::black_box(0xff);
         obj[0x06] = core::hint::black_box(p.cooler_idx);
         write_u16(obj, 0x08, p.sampling_period_ms);
-        write_u32(obj, 0x10, u32::from(p.iir_gain_min));
+        let (iir_gain_min, iir_lt_ratio, width_lower, width_upper) = if eff.responsive_iir {
+            let gain_min = p.iir_gain_min.max(CUSTOM_IIR_GAIN_MIN).min(p.iir_gain_max);
+            let v_lo = sfxp11_5_to_24_8(p.iir_filter_width_lower);
+            let v_hi = sfxp11_5_to_24_8(p.iir_filter_width_upper);
+            let eff_lo = if v_lo > 0 {
+                v_lo.min(CUSTOM_IIR_WIDTH_LOWER_24_8)
+            } else {
+                v_lo
+            };
+            let eff_hi = v_hi
+                .min(CUSTOM_IIR_WIDTH_UPPER_24_8)
+                .max(eff_lo + CUSTOM_IIR_WIDTH_LOWER_24_8);
+            (
+                gain_min,
+                CUSTOM_IIR_LONG_TERM_SAMPLING_RATIO,
+                eff_lo,
+                eff_hi,
+            )
+        } else {
+            (
+                p.iir_gain_min,
+                p.iir_long_term_sampling_ratio,
+                sfxp11_5_to_24_8(p.iir_filter_width_lower),
+                sfxp11_5_to_24_8(p.iir_filter_width_upper),
+            )
+        };
+        write_u32(obj, 0x10, u32::from(iir_gain_min));
         write_u32(obj, 0x14, u32::from(p.iir_gain_max));
         write_u32(obj, 0x18, u32::from(p.iir_gain_short_term));
-        obj[0x1c] = core::hint::black_box(p.iir_long_term_sampling_ratio);
+        obj[0x1c] = core::hint::black_box(iir_lt_ratio);
         obj[0x1d] = core::hint::black_box(p.iir_filter_power);
-        write_i32(obj, 0x20, sfxp11_5_to_24_8(p.iir_filter_width_lower));
-        write_i32(obj, 0x24, sfxp11_5_to_24_8(p.iir_filter_width_upper));
+        write_i32(obj, 0x20, width_lower);
+        write_i32(obj, 0x24, width_upper);
         write_i32(obj, 0x28, eff.tj_mid_24_8);
         write_u32(obj, 0x2c, eff.pwm_mid_16_16);
         write_u32(obj, 0x30, eff.rpm_mid);
@@ -1141,6 +1173,7 @@ fn merge_custom_with_vbios(
             let cand_s1 = (s1_need as u32) << 8;
             let cand_curve = EffectiveCurve {
                 is_custom: true,
+                responsive_iir: true,
                 pwm_min_pct: eff_pwm_min_pct,
                 pwm_max_pct: vbios.pwm_max_pct,
                 rpm_min: eff_rpm_min,
@@ -1305,6 +1338,7 @@ fn merge_custom_with_vbios(
 
         let cand = EffectiveCurve {
             is_custom: true,
+            responsive_iir: true,
             pwm_min_pct: eff_pwm_min_pct,
             pwm_max_pct: vbios.pwm_max_pct,
             rpm_min: eff_rpm_min,
@@ -1357,6 +1391,7 @@ fn merge_custom_with_vbios(
 
     EffectiveCurve {
         is_custom: true,
+        responsive_iir: true,
         pwm_min_pct: eff_pwm_min_pct,
         pwm_max_pct: vbios.pwm_max_pct,
         rpm_min: eff_rpm_min,
@@ -2268,6 +2303,13 @@ mod tests {
         assert_eq!(le32(&cooler, 0x38), ((5000u64 * 1_000_000) >> 10) as u32); // max_fan_hold untouched
         assert_eq!(le32(&cooler, 0x48), 0x0b85); // prop_gain untouched
 
+        assert_eq!(le32(&policy, 0x20), u32::from(CUSTOM_IIR_GAIN_MIN));
+        assert_eq!(le32(&policy, 0x24), 0xffbe);
+        assert_eq!(le32(&policy, 0x28), 0x2b23);
+        assert_eq!(policy[0x2c], CUSTOM_IIR_LONG_TERM_SAMPLING_RATIO);
+        assert_eq!(policy[0x2d], 1);
+        assert_eq!(le32(&policy, 0x30), CUSTOM_IIR_WIDTH_LOWER_24_8 as u32);
+        assert_eq!(le32(&policy, 0x34), CUSTOM_IIR_WIDTH_UPPER_24_8 as u32);
         assert_eq!(le32(&policy, 0x38), eff.tj_mid_24_8 as u32);
         assert_eq!(le32(&policy, 0x3c), eff.pwm_mid_16_16);
         assert_eq!(le32(&policy, 0x40), eff.rpm_mid);
@@ -2335,5 +2377,39 @@ mod tests {
         assert_eq!(eff.eval_pwm_pct(40), 25);
         assert_eq!(eff.eval_pwm_pct(80), 85);
         assert_eq!(eff.eval_pwm_pct(95), 85);
+    }
+
+    #[test]
+    fn custom_curve_responsive_iir_respects_vbios_bounds_and_preserves_default_bytes() {
+        let mut policy_tbl = std::vec::Vec::from(OUR_VBIOS_POLICY_TABLE);
+        policy_tbl[5 + 7..5 + 9].copy_from_slice(&0x1000u16.to_le_bytes());
+        policy_tbl[5 + 0x0d..5 + 0x0f].copy_from_slice(&64i16.to_le_bytes());
+        policy_tbl[5 + 0x0f..5 + 0x11].copy_from_slice(&32i16.to_le_bytes());
+        let rom = build_synthetic_rom(&OUR_VBIOS_COOLER_TABLE, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+
+        let mut vbios_pol = std::vec![0u8; POLICY_GROUP_BYTES];
+        tables.serialize_policy(&mut vbios_pol).unwrap();
+        assert_eq!(le32(&vbios_pol, 0x20), 0x42);
+        assert_eq!(le32(&vbios_pol, 0x24), 0x1000);
+        assert_eq!(vbios_pol[0x2c], 10);
+        assert_eq!(le32(&vbios_pol, 0x30), 0x0100);
+        assert_eq!(le32(&vbios_pol, 0x34), 0x0200);
+
+        let curve = FanCurve::parse("50:30,82:100").unwrap();
+        let merged = tables.with_custom_curve(&curve);
+        let mut custom_pol = std::vec![0u8; POLICY_GROUP_BYTES];
+        merged.serialize_policy(&mut custom_pol).unwrap();
+        assert_eq!(le32(&custom_pol, 0x20), 0x1000);
+        assert_eq!(le32(&custom_pol, 0x24), 0x1000);
+        assert_eq!(custom_pol[0x2c], 1);
+        assert_eq!(le32(&custom_pol, 0x30), 0x0080);
+        assert_eq!(le32(&custom_pol, 0x34), 0x0200);
     }
 }
