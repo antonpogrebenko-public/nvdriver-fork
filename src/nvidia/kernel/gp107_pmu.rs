@@ -137,6 +137,19 @@ unsafe extern "C" {
         vbios_c: u32,
     );
     fn nv_rs_gp10x_thermal_target_applied_log(pci: *mut c_void, eff_c: u32, vbios_c: u32);
+    fn nv_rs_gp10x_boost3_max_mv_invalid_log(
+        pci: *mut c_void,
+        from_map: bool,
+        bad_mv: u32,
+        min_mv: u32,
+        max_mv: u32,
+    );
+    fn nv_rs_gp10x_boost3_max_mv_applied_log(
+        pci: *mut c_void,
+        cap_mv: u32,
+        top_gpc_mhz: u32,
+        top_volt_mv: u32,
+    );
     fn nv_rs_runtime_set_fast_tick(pci: *mut c_void, fast: bool);
     fn nv_rs_os_busy_us(microseconds: u32);
 }
@@ -357,6 +370,10 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).last_thermal_map_warn_gen).write(0);
             core::ptr::addr_of_mut!((*ptr).last_invalid_thermal_target_c).write(0);
             core::ptr::addr_of_mut!((*ptr).last_applied_thermal_target_c).write(0);
+            core::ptr::addr_of_mut!((*ptr).initial_rated_uv).write(rated_point.rail.target_uv);
+            core::ptr::addr_of_mut!((*ptr).last_volt_map_warn_gen).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_invalid_max_mv).write(0);
+            core::ptr::addr_of_mut!((*ptr).last_applied_max_mv).write(0);
         }
         Ok(Self { storage })
     }
@@ -403,6 +420,10 @@ struct Boost3State {
     last_thermal_map_warn_gen: u32,
     last_invalid_thermal_target_c: u32,
     last_applied_thermal_target_c: u32,
+    initial_rated_uv: u32,
+    last_volt_map_warn_gen: u32,
+    last_invalid_max_mv: u32,
+    last_applied_max_mv: u32,
 }
 
 impl Boost3State {
@@ -482,6 +503,60 @@ impl Boost3State {
                     }
                 }
                 vbios_c
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn effective_voltage_cap_uv(&mut self, io: &PmuIo<'_, '_>) -> u32 {
+        let pci = io.aperture.guard.pci_token();
+        let stock_uv = self.vrel_uv.min(gp10x_boost3::MAX_BOOST3_VOLTAGE_UV);
+        let Some((raw_mv, from_map)) = crate::adapter_start::effective_gp10x_boost3_max_mv_raw(
+            pci,
+            &mut self.last_volt_map_warn_gen,
+        ) else {
+            self.last_applied_max_mv = 0;
+            return stock_uv;
+        };
+        match gp10x_boost3::resolve_voltage_cap_uv(self.vrel_uv, self.initial_rated_uv, raw_mv) {
+            Ok(eff_uv) => {
+                self.last_invalid_max_mv = 0;
+                if raw_mv != 0 {
+                    if self.last_applied_max_mv != raw_mv {
+                        self.last_applied_max_mv = raw_mv;
+                        let cap_idx = self.ladder().cap_index_for_voltage(eff_uv);
+                        let top = self.ladder().get(cap_idx).unwrap_or(self.rated_point);
+                        io.note(0x4c47_027d, eff_uv);
+                        unsafe {
+                            nv_rs_gp10x_boost3_max_mv_applied_log(
+                                pci,
+                                raw_mv,
+                                top.clocks.gpc_khz / 2000,
+                                top.rail.target_uv / 1000,
+                            );
+                        }
+                    }
+                } else {
+                    self.last_applied_max_mv = 0;
+                }
+                eff_uv
+            }
+            Err(_) => {
+                self.last_applied_max_mv = 0;
+                if self.last_invalid_max_mv != raw_mv {
+                    self.last_invalid_max_mv = raw_mv;
+                    io.note(0x4c47_027c, raw_mv);
+                    unsafe {
+                        nv_rs_gp10x_boost3_max_mv_invalid_log(
+                            pci,
+                            from_map,
+                            raw_mv,
+                            self.initial_rated_uv.div_ceil(1000),
+                            gp10x_boost3::MAX_BOOST3_VOLTAGE_MV,
+                        );
+                    }
+                }
+                stock_uv
             }
         }
     }
@@ -1883,6 +1958,7 @@ impl Session {
             rated_peak.clocks.gpc_khz,
         )?;
         let _ = b3_box.effective_thermal_target_c(io);
+        let _ = b3_box.effective_voltage_cap_uv(io);
         Ok(Some(b3_box))
     }
 
@@ -3157,8 +3233,9 @@ impl ClockHardware {
                 return;
             };
             let eff_thermal_target_c = b3.effective_thermal_target_c(io);
+            let eff_voltage_cap_uv = b3.effective_voltage_cap_uv(io);
             let len = b3.ladder().len();
-            let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
+            let cap_idx = b3.ladder().cap_index_for_voltage(eff_voltage_cap_uv);
             let outcome = b3.gov.step_checked(
                 temp_c,
                 power_mw,

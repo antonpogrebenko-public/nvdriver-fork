@@ -81,6 +81,8 @@ pub const PMGR_PWR_CHANNEL_STATUS_SCRATCH: usize = 0x60;
 /// Hard ceiling matching stock `VoltRail[0].rel_vfe` (VBIOS `eq[0]` upper clamp,
 /// observed in mmiotrace L809692 as `0x00104ece` = 1,068,750 uV).
 pub const MAX_BOOST3_VOLTAGE_UV: u32 = 1_068_750;
+/// Highest allowed user voltage ceiling in whole millivolts (`<= MAX_BOOST3_VOLTAGE_UV`).
+pub const MAX_BOOST3_VOLTAGE_MV: u32 = MAX_BOOST3_VOLTAGE_UV / 1000;
 pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
@@ -160,6 +162,50 @@ pub const fn resolve_thermal_target_c(
         return Err(ThermalTargetError::AboveVbios);
     }
     Ok(requested_c)
+}
+
+/// Validation failure reason for `gp10x_boost3_max_mv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VoltageCapError {
+    BelowRated = 1,
+    AboveStock = 2,
+}
+
+/// Resolve an optional user voltage ceiling (`gp10x_boost3_max_mv`) against the live VFE
+/// voltage ceiling (`vrel_uv`) and the rated operating point voltage (`rated_uv`).
+///
+/// - `0`: default off (returns `min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`, identical to stock).
+/// - `< rated_uv`: rejected (`BelowRated`, never below the rated point).
+/// - `> MAX_BOOST3_VOLTAGE_UV`: rejected (`AboveStock`, only ever lower than stock).
+/// - Valid: returns `min(vrel_uv, MAX_BOOST3_VOLTAGE_UV, requested_mv * 1000)`.
+pub const fn resolve_voltage_cap_uv(
+    vrel_uv: u32,
+    rated_uv: u32,
+    requested_mv: u32,
+) -> Result<u32, VoltageCapError> {
+    let stock_uv = if vrel_uv < MAX_BOOST3_VOLTAGE_UV {
+        vrel_uv
+    } else {
+        MAX_BOOST3_VOLTAGE_UV
+    };
+    if requested_mv == 0 {
+        return Ok(stock_uv);
+    }
+    let Some(req_uv) = requested_mv.checked_mul(1000) else {
+        return Err(VoltageCapError::AboveStock);
+    };
+    if req_uv > MAX_BOOST3_VOLTAGE_UV {
+        return Err(VoltageCapError::AboveStock);
+    }
+    if req_uv < rated_uv {
+        return Err(VoltageCapError::BelowRated);
+    }
+    if req_uv < stock_uv {
+        Ok(req_uv)
+    } else {
+        Ok(stock_uv)
+    }
 }
 
 /// Strict resolution outcome for a `<BDF>=<decimal_u32>,...` GP10x override map.
@@ -2839,5 +2885,174 @@ mod tests {
         );
         assert_eq!(o.target_idx, 0);
         assert!(o.fail_closed);
+    }
+
+    #[test]
+    fn resolve_voltage_cap_accepts_rated_to_stock_and_rejects_out_of_range() {
+        let rated_uv = 843_750u32;
+        let vrel_uv = 1_068_750u32;
+        // Default off (0) -> exact stock V_rel(T).
+        assert_eq!(resolve_voltage_cap_uv(vrel_uv, rated_uv, 0), Ok(vrel_uv));
+        assert_eq!(
+            resolve_voltage_cap_uv(1_012_500, rated_uv, 0),
+            Ok(1_012_500)
+        );
+        assert_eq!(
+            resolve_voltage_cap_uv(1_200_000, rated_uv, 0),
+            Ok(MAX_BOOST3_VOLTAGE_UV)
+        );
+        // Exact boundaries: lowest whole mV >= rated (844 mV) and stock max (1068 mV).
+        assert_eq!(resolve_voltage_cap_uv(vrel_uv, rated_uv, 844), Ok(844_000));
+        assert_eq!(resolve_voltage_cap_uv(vrel_uv, rated_uv, 950), Ok(950_000));
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, 1000),
+            Ok(1_000_000)
+        );
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, MAX_BOOST3_VOLTAGE_MV),
+            Ok(1_068_000)
+        );
+        // When live V_rel(T) is lower than the user cap, V_rel(T) still wins.
+        assert_eq!(resolve_voltage_cap_uv(975_000, rated_uv, 1000), Ok(975_000));
+        // Below rated point -> rejected.
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, 1),
+            Err(VoltageCapError::BelowRated)
+        );
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, 800),
+            Err(VoltageCapError::BelowRated)
+        );
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, 843),
+            Err(VoltageCapError::BelowRated)
+        );
+        // Above stock ceiling (or u32 overflow) -> rejected.
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, MAX_BOOST3_VOLTAGE_MV + 1),
+            Err(VoltageCapError::AboveStock)
+        );
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, 1100),
+            Err(VoltageCapError::AboveStock)
+        );
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv, u32::MAX),
+            Err(VoltageCapError::AboveStock)
+        );
+    }
+
+    #[test]
+    fn governor_and_ladder_enforce_voltage_cap_together_with_power_and_thermal_controls() {
+        // Build a representative 22-point ladder from rated (1582 MHz @ 843.75 mV) to top (1897 MHz @ 1062.5 mV).
+        let mut ladder = Boost3Ladder::empty();
+        ladder.points[0] = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_062_000,
+                sys_khz: 2_835_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
+        for (i, slot) in ladder.points.iter_mut().enumerate().take(22).skip(1) {
+            *slot = OperatingPoint {
+                clocks: FllClocks {
+                    gpc_khz: 3_164_000 + (i as u32) * 30_000,
+                    xbar_khz: 3_062_000 + (i as u32) * 28_000,
+                    sys_khz: 2_835_000 + (i as u32) * 25_000,
+                },
+                rail: LogicRail {
+                    target_uv: 850_000 + ((i - 1) as u32) * 10_000,
+                    minimum_uv: 781_250,
+                },
+            };
+        }
+        ladder.len = 22;
+
+        // 950 mV cap selects entry 11 (950_000 uV) and refuses higher bins even with plenty of headroom.
+        let cap_950_uv = resolve_voltage_cap_uv(1_068_750, 843_750, 950).unwrap();
+        let cap_950_idx = ladder.cap_index_for_voltage(cap_950_uv);
+        assert_eq!(cap_950_idx, 11);
+        assert!(ladder.get(cap_950_idx).unwrap().rail.target_uv <= 950_000);
+        assert!(ladder.get(cap_950_idx + 1).unwrap().rail.target_uv > 950_000);
+
+        let mut gov = Boost3Governor::new();
+        for _ in 0..5 {
+            let idx = gov.step(
+                Some(55),
+                Some(120_000),
+                ladder.len(),
+                cap_950_idx,
+                200_000,
+                78,
+                false,
+            );
+            assert!(idx <= cap_950_idx);
+        }
+        assert_eq!(gov.current_idx(), cap_950_idx);
+
+        // Live lowering of the cap to 900 mV (entry 6) immediately clamps on the very next tick.
+        let cap_900_uv = resolve_voltage_cap_uv(1_068_750, 843_750, 900).unwrap();
+        let cap_900_idx = ladder.cap_index_for_voltage(cap_900_uv);
+        assert_eq!(cap_900_idx, 6);
+        assert_eq!(
+            gov.step(
+                Some(55),
+                Some(120_000),
+                ladder.len(),
+                cap_900_idx,
+                200_000,
+                78,
+                false
+            ),
+            cap_900_idx
+        );
+
+        // Combined: thermal target 78 C still steps down below the 900 mV cap when temp hits 78 C.
+        assert_eq!(
+            gov.step(
+                Some(78),
+                Some(160_000),
+                ladder.len(),
+                cap_900_idx,
+                200_000,
+                78,
+                false
+            ),
+            4
+        );
+        // Combined: power limit 180 W still steps down below the cap when draw hits 196 W.
+        assert_eq!(
+            gov.step(
+                Some(65),
+                Some(196_000),
+                ladder.len(),
+                cap_900_idx,
+                180_000,
+                78,
+                false
+            ),
+            2
+        );
+
+        // Cap at exact lower boundary (844 mV) holds rated index 0 (never below rated).
+        let cap_floor_uv = resolve_voltage_cap_uv(1_068_750, 843_750, 844).unwrap();
+        let cap_floor_idx = ladder.cap_index_for_voltage(cap_floor_uv);
+        assert_eq!(cap_floor_idx, 0);
+        assert_eq!(
+            gov.step(
+                Some(55),
+                Some(120_000),
+                ladder.len(),
+                cap_floor_idx,
+                200_000,
+                78,
+                false
+            ),
+            0
+        );
     }
 }

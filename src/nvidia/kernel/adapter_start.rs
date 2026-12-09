@@ -82,6 +82,12 @@ unsafe extern "C" {
         cap: usize,
         gen_out: *mut u32,
     ) -> usize;
+    fn nv_rs_gp10x_boost3_max_mv() -> u32;
+    fn nv_rs_gp10x_boost3_max_mv_map_copy(
+        out: *mut u8,
+        cap: usize,
+        gen_out: *mut u32,
+    ) -> usize;
     fn nv_rs_gp10x_param_map_warn_log(
         pci: *mut core::ffi::c_void,
         param_name: *const core::ffi::c_char,
@@ -244,6 +250,20 @@ pub(crate) fn effective_gp10x_thermal_target_c_raw(
         unsafe { nv_rs_gp10x_thermal_target_c() },
         nv_rs_gp10x_thermal_target_c_map_copy,
         b"gp10x_thermal_target_c_map\0",
+        last_warned_map_gen,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_boost3_max_mv_raw(
+    pci: *mut core::ffi::c_void,
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    resolve_gp10x_bdf_u32_strict(
+        pci,
+        unsafe { nv_rs_gp10x_boost3_max_mv() },
+        nv_rs_gp10x_boost3_max_mv_map_copy,
+        b"gp10x_boost3_max_mv_map\0",
         last_warned_map_gen,
     )
 }
