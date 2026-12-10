@@ -805,6 +805,17 @@ fn gp104_cold_post(
     Err(-5)
 }
 
+/// Whether a GP104 has completed Devinit with no cold-POST step outstanding. Until then its
+/// framebuffer registers say nothing about DRAM, and the board belongs to `gp104_runtime_vram`,
+/// which posts it or reports why it cannot.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp104_devinit_settled(guard: &mut LockedGpuRegisters) -> bool {
+    matches!(
+        guard.devinit_progress().get(),
+        DevinitProgress::Fresh | DevinitProgress::Idle
+    ) && vbios_devinit::gp104_posted(guard) == Some(true)
+}
+
 /// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]

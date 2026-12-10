@@ -2577,6 +2577,13 @@ fn try_gp107_signed_runtime(
     }
     let (fb_bytes, debug) = {
         let mut guard = unsafe { lease.lock_register_io()? };
+        // A GP104 that firmware did not POST is posted by the legacy path, which runs after this
+        // one. Reading its framebuffer geometry here would fail the open before that could happen.
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+            && !crate::devinit_bringup::gp104_devinit_settled(&mut guard)
+        {
+            return Ok(false);
+        }
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| gp107_firmware::read_pri_status(&mut guard, reg))?,
             gp107_firmware::read_pri_status(&mut guard, 0x8_7408)? & 0x0010_0000 != 0,
