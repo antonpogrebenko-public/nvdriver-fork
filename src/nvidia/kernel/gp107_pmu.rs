@@ -1494,7 +1494,11 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).rollback_retries).write(0);
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
             core::ptr::addr_of_mut!((*hardware).seq_buf).write(seq_buf);
-            core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 { nv_rs_gp10x_mclk_p0_gen() } else { 0 });
+            core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 {
+                gp10x_mclk_p0::initial_mclk_gen(nv_rs_gp10x_mclk_p0(), nv_rs_gp10x_mclk_p0_gen())
+            } else {
+                0
+            });
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);

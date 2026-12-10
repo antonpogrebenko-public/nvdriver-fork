@@ -1070,6 +1070,21 @@ pub fn settle_mclk_operation<T>(
     result
 }
 
+/// The parameter generation a new runtime starts from. The idle tick services
+/// `gp10x_mclk_p0` when the generation differs from the one it last saw, so a mode that
+/// was configured before the runtime existed (at module load, or by a write before the
+/// first open) must start as "not yet seen" or it is never serviced until rewritten.
+/// Mode 0 needs no service and starts as seen, which keeps the default path unchanged.
+///
+/// A non-zero mode is therefore serviced once by every runtime that starts under it.
+pub const fn initial_mclk_gen(mode: u32, current_gen: u32) -> u32 {
+    if mode == 0 {
+        current_gen
+    } else {
+        current_gen.wrapping_sub(1)
+    }
+}
+
 /// Turns the scope check into "switch MCLK with this `active_subp0`" or "leave MCLK alone".
 ///
 /// `NOT_SUPPORTED` is the scope guard refusing the board: it is not a failure of the boost.
@@ -1651,6 +1666,21 @@ mod tests {
         ] {
             assert_eq!(gp102_strap0_scope(&refused), None, "{refused:x?}");
         }
+    }
+
+    #[test]
+    fn a_mode_configured_before_the_runtime_starts_unserviced() {
+        // Mode 0: nothing to service, the current generation counts as seen.
+        assert_eq!(initial_mclk_gen(0, 0), 0);
+        assert_eq!(initial_mclk_gen(0, 7), 7);
+        // Modes 1..=3 set at load (generation 1) or never rewritten since (any value,
+        // including the wrapping case) differ from the current generation.
+        for mode in 1..=3 {
+            for current in [0, 1, 7, u32::MAX] {
+                assert_ne!(initial_mclk_gen(mode, current), current, "{mode} {current}");
+            }
+        }
+        assert_eq!(initial_mclk_gen(2, 0), u32::MAX);
     }
 
     #[test]
