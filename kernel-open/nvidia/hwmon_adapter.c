@@ -957,6 +957,18 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     }
 }
 
+/* Recheck for a publisher that found its slot without the lock: called
+ * with sample_lock held, it is true only while the slot is still
+ * registered for gpu_id and not being unregistered, so a publication
+ * that raced an unregister (and a re-registration for another GPU)
+ * stores nothing. */
+static bool nv_rs_hwmon_slot_still_serves(const struct nv_rs_hwmon_slot *slot,
+                                          u32 gpu_id)
+{
+    return READ_ONCE(slot->in_use) && !READ_ONCE(slot->removing) &&
+           READ_ONCE(slot->gpu_id) == gpu_id;
+}
+
 void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
 {
     int i;
@@ -965,12 +977,14 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
         struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
         if (READ_ONCE(slot->in_use)) {
             smp_rmb();
-            if (READ_ONCE(slot->gpu_id) == gpu_id) {
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
                 unsigned long flags;
 
                 spin_lock_irqsave(&slot->sample_lock, flags);
-                atomic_set(&slot->fan_pwm, clamped);
-                slot->fan_pwm_stamp = jiffies;
+                if (nv_rs_hwmon_slot_still_serves(slot, gpu_id)) {
+                    atomic_set(&slot->fan_pwm, clamped);
+                    slot->fan_pwm_stamp = jiffies;
+                }
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
                 return;
             }
@@ -1033,7 +1047,9 @@ void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *in
             if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
                 unsigned long flags;
                 spin_lock_irqsave(&slot->sample_lock, flags);
-                if (info) {
+                if (!nv_rs_hwmon_slot_still_serves(slot, gpu_id)) {
+                    /* Unregistered (and possibly reused) since the check above. */
+                } else if (info) {
                     slot->fan_curve = *info;
                     slot->fan_curve_valid = true;
                 } else {

@@ -54,7 +54,15 @@ typedef struct { int locked; } spinlock_t;
  * initializers. It does not run on registration. */
 #define __SPIN_LOCK_UNLOCKED(name) ((spinlock_t){ .locked = 0 })
 #define spin_lock_init(l) do { (l)->locked = 0; } while (0)
-#define spin_lock_irqsave(l, f) do { assert(!(l)->locked); (l)->locked = 1; (void)(f); } while (0)
+/* Runs just before a sample_lock acquisition: models a publisher that is
+ * preempted between finding its slot and taking the lock. One-shot. */
+static void (*mock_before_spin_lock)(void);
+#define spin_lock_irqsave(l, f) do { \
+        void (*hook_)(void) = mock_before_spin_lock; \
+        mock_before_spin_lock = NULL; \
+        if (hook_) hook_(); \
+        assert(!(l)->locked); (l)->locked = 1; (void)(f); \
+    } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert((l)->locked); (l)->locked = 0; (void)(f); } while (0)
 
 #define module_param(name, type, perm) \

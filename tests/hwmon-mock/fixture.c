@@ -889,6 +889,61 @@ static void test_pwm_expires_and_refreshes(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+/* The slot is unregistered and registered again for GPU 26 while a
+ * publisher for GPU 25 waits for its lock. */
+static void reuse_slot_for_another_gpu(void)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+
+    WRITE_ONCE(slot->gpu_id, 26);
+}
+
+static void test_fan_publishers_recheck_the_slot_under_the_lock(void)
+{
+    char buf[512];
+    struct nv_rs_fan_curve_info info;
+    struct nv_rs_hwmon_slot *slot;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    memset(&info, 0, sizeof(info));
+    info.sample_count = 2;
+    info.sample_temps[1] = 82;
+    info.sample_pwms[1] = 100;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 25) == 0, "register fan publisher slot");
+    slot = dev_get_drvdata(&mock_dev);
+
+    mock_before_spin_lock = reuse_slot_for_another_gpu;
+    nv_rs_hwmon_update_pwm(25, 200);
+    CHECK(read_pwm() == -ENODATA, "a pwm publication that lost its slot stores nothing");
+    WRITE_ONCE(slot->gpu_id, 25);
+    mock_before_spin_lock = reuse_slot_for_another_gpu;
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+          "a fan curve publication that lost its slot stores nothing");
+    WRITE_ONCE(slot->gpu_id, 25);
+
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_update_pwm(25, 200);
+    WRITE_ONCE(slot->removing, false);
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    /* Removal already visible before the lock: update_pwm did not test it. */
+    nv_rs_hwmon_update_pwm(25, 200);
+    WRITE_ONCE(slot->removing, false);
+    CHECK(read_pwm() == -ENODATA, "a pwm publication during removal stores nothing");
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+          "a fan curve publication during removal stores nothing");
+
+    nv_rs_hwmon_update_pwm(25, 200);
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    CHECK(read_pwm() == 200, "an undisturbed pwm publication is stored");
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) > 0,
+          "an undisturbed fan curve publication is stored");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -958,6 +1013,7 @@ int main(void)
     test_temp1_label_selection();
     test_fan_curve_summary();
     test_pwm_expires_and_refreshes();
+    test_fan_publishers_recheck_the_slot_under_the_lock();
 #else
     test_disabled_hwmon_stubs();
 #endif
