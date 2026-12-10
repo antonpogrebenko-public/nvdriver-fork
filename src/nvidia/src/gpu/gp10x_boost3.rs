@@ -1634,20 +1634,6 @@ impl Boost3Governor {
         let rated = rated_idx.min(max_idx);
         let floor = floor_idx.min(rated);
         let safe_idx = self.current_idx.min(rated);
-        if ladder_len <= 1 || thermal_denied {
-            self.current_idx = safe_idx;
-            self.floor_over_limit_ticks = 0;
-            self.power_limit_unmet = false;
-            return Boost3StepOutcome {
-                target_idx: safe_idx,
-                fail_closed: thermal_denied,
-                latched: self.latched_rated,
-                newly_latched: false,
-                recovered: false,
-                power_limit_unmet: false,
-                power_limit_unmet_entered: false,
-            };
-        }
         if self.latched_rated {
             self.current_idx = safe_idx;
             self.floor_over_limit_ticks = 0;
@@ -1682,6 +1668,22 @@ impl Boost3Governor {
                 fail_closed: true,
                 latched: self.latched_rated,
                 newly_latched,
+                recovered: false,
+                power_limit_unmet: false,
+                power_limit_unmet_entered: false,
+            };
+        }
+        // After the fault accounting above: a fault seen while the ladder has one point, or
+        // while the thermal guard denies boost, still counts toward the latch.
+        if ladder_len <= 1 || thermal_denied {
+            self.current_idx = safe_idx;
+            self.floor_over_limit_ticks = 0;
+            self.power_limit_unmet = false;
+            return Boost3StepOutcome {
+                target_idx: safe_idx,
+                fail_closed: thermal_denied,
+                latched: self.latched_rated,
+                newly_latched: false,
                 recovered: false,
                 power_limit_unmet: false,
                 power_limit_unmet_entered: false,
@@ -2012,6 +2014,40 @@ mod tests {
         assert_eq!(ladder.index_at_or_below(running.clocks.gpc_khz), 1);
         // Every point is faster than the running one: the lowest.
         assert_eq!(ladder.index_at_or_below(1_000_000), 0);
+    }
+
+    #[test]
+    fn faults_count_while_the_ladder_has_one_point_or_boost_is_thermally_denied() {
+        for (ladder_len, thermal_denied) in [(1, false), (6, true)] {
+            let mut gov = Boost3Governor::new();
+            gov.reset_at(0);
+            let step = |gov: &mut Boost3Governor, fault| {
+                gov.step_with_floor(
+                    Some(70),
+                    Some(200_000),
+                    fault,
+                    ladder_len,
+                    0,
+                    0,
+                    ladder_len - 1,
+                    250_000,
+                    84,
+                    thermal_denied,
+                )
+            };
+            // A clean tick in this state is not a fault and holds the safe index.
+            let clean = step(&mut gov, Boost3FaultKind::None);
+            assert_eq!((clean.target_idx, clean.latched), (0, false));
+            assert_eq!(gov.consecutive_failures(), 0);
+            for seen in 1..BOOST3_MAX_CONSECUTIVE_FAILURES {
+                let out = step(&mut gov, Boost3FaultKind::PowerRpcError);
+                assert!(out.fail_closed && !out.latched);
+                assert_eq!(gov.consecutive_failures(), seen);
+            }
+            let out = step(&mut gov, Boost3FaultKind::PowerRpcError);
+            assert!(out.newly_latched && out.latched && gov.is_latched());
+            assert_eq!(out.target_idx, 0);
+        }
     }
 
     #[test]
