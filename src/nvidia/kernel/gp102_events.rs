@@ -47,16 +47,26 @@ const ENODEV: i32 = -19;
 const LOCK_TRIES: u32 = 2000;
 const MAX_GP102: usize = 8;
 
-struct Io(*mut c_void);
+struct Io {
+    pci: *mut c_void,
+    /// An access was refused (the device is gone). Reads then return all ones.
+    failed: bool,
+}
+
+impl Io {
+    fn new(pci: *mut c_void) -> Self {
+        Self { pci, failed: false }
+    }
+}
 
 impl Bar0 for Io {
     fn rd(&mut self, offset: u32) -> u32 {
         let mut v = u32::MAX;
-        unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut v) };
+        self.failed |= unsafe { nv_rs_pci_read32_irq(self.pci, u64::from(offset), &mut v) } != 0;
         v
     }
     fn wr(&mut self, offset: u32, value: u32) {
-        unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
+        self.failed |= unsafe { nv_rs_pci_write32_irq(self.pci, u64::from(offset), value) } != 0;
     }
 }
 
@@ -199,7 +209,7 @@ impl Entry {
                 self.stall_off.store(true, Ordering::Release);
                 self.stall_parked.store(true, Ordering::Release);
                 self.flags.fetch_or(flags::STALL_STORM, Ordering::Relaxed);
-                Io(self.pci()).wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall());
+                Io::new(self.pci()).wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall());
                 ga10x_gsp::error(
                     self.pci(),
                     b"gp102 events: GR stall service rate limit, off (GPU, limit, window ns, 0)\0",
@@ -271,7 +281,7 @@ impl Entry {
         {
             return true;
         }
-        let mut io = Io(self.pci());
+        let mut io = Io::new(self.pci());
         let pending = io.rd(ns::PMC_INTR_STALL);
         if pending == u32::MAX || pending & self.owned_stall() != 0 {
             return false;
@@ -326,7 +336,7 @@ unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
         let e = &*ctx.cast::<Entry>();
         e.on.store(false, Ordering::Release);
         if !e.lost.load(Ordering::Acquire) {
-            e.clear_owned(&mut Io(e.pci()));
+            e.clear_owned(&mut Io::new(e.pci()));
         }
         0
     }
@@ -340,7 +350,7 @@ unsafe extern "C" fn gp102_unmask(ctx: *mut c_void) -> i32 {
             return ENODEV;
         }
         e.on.store(true, Ordering::Release);
-        let mut io = Io(e.pci());
+        let mut io = Io::new(e.pci());
         io.wr(ns::MSI_REARM, 0);
         if m != 0 {
             io.wr(ns::PMC_INTR_EN_SET_NONSTALL, m);
@@ -351,6 +361,10 @@ unsafe extern "C" fn gp102_unmask(ctx: *mut c_void) -> i32 {
             && !e.stall_off.load(Ordering::Acquire)
         {
             io.wr(ns::PMC_INTR_EN_SET_STALL, stall);
+        }
+        if io.failed {
+            // Nothing was enabled on a device that went away; `nv_rs_irq_arm` masks and disarms.
+            return ENODEV;
         }
         0
     }
@@ -363,7 +377,7 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
         if pci.is_null() {
             return NONE;
         }
-        let mut io = Io(pci);
+        let mut io = Io::new(pci);
         e.irqs.fetch_add(1, Ordering::Relaxed);
         let (start, count, trip) = ns::storm_tick(
             e.win_start.load(Ordering::Relaxed),
@@ -538,7 +552,7 @@ pub(crate) fn start(pci: *mut c_void) {
     };
     reset(e);
     e.gpu.store(gpu, Ordering::Release);
-    let mut io = Io(pci);
+    let mut io = Io::new(pci);
     let routing =
         Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), ns::GP102_CE_PRESENT);
     e.set_routing(&routing);
@@ -626,7 +640,7 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     } else {
         unsafe { nv_rs_irq_close(irq) }
     };
-    let mut io = Io(pci);
+    let mut io = Io::new(pci);
     if !abandoned {
         e.clear_owned(&mut io);
     }
