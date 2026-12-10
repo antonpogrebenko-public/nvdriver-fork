@@ -1149,8 +1149,21 @@ bool nv_rs_runtime_clock_mmio_allowed(struct nv_rs_pci *pci)
 void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
-    if (owner)
-        WRITE_ONCE(owner->runtime_fast_tick, fast);
+    unsigned long fast_tick;
+
+    if (!owner)
+        return;
+    WRITE_ONCE(owner->runtime_fast_tick, fast);
+    if (!fast)
+        return;
+    /* The pending deadline was armed with the slow period: pull it in, or the
+     * first fast tick comes up to a full slow period late. The caller is the
+     * runtime worker, whose next park already waits with the fast period. */
+    fast_tick = jiffies + msecs_to_jiffies(200);
+    mutex_lock(&owner->runtime_clock_lock);
+    if (time_after(owner->runtime_clock_tick, fast_tick))
+        owner->runtime_clock_tick = fast_tick;
+    mutex_unlock(&owner->runtime_clock_lock);
 }
 
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
