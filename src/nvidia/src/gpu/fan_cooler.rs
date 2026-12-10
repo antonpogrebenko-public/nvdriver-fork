@@ -9,7 +9,7 @@ use crate::gpu::registers::RegisterIo;
 use crate::le;
 use nv_rs_abi::NvStatus;
 
-/// GM107+ PGC6 SCI PWM period/config register (bits 12:0 = period; GP102 = 0x3e8).
+/// GM107+ PGC6 SCI PWM period/config register (bits 12:0 = period; 1000 and 1080 seen on GP102).
 pub const GM107_PWM_DIV_REG: u32 = 0x0010_eb10;
 /// GM107+ PGC6 SCI PWM programmed duty register (bits 12:0 = duty).
 pub const GM107_PWM_DUTY_REG: u32 = 0x0010_eb14;
@@ -18,7 +18,6 @@ pub const GM107_PWM_STATUS_DIV_REG: u32 = 0x0010_eb20;
 /// GM107+ PGC6 SCI PWM status duty register (bits 12:0 = actual duty).
 pub const GM107_PWM_STATUS_DUTY_REG: u32 = 0x0010_eb24;
 pub const GM107_PWM_MASK: u32 = 0x1fff;
-pub const GP102_EXPECTED_PWM_PERIOD: u32 = 0x03e8;
 
 /// GT215-GM107 PMGR tachometer control (bit 0 = enabled) and edge-count registers.
 pub const GT215_TACH_CTRL_REG: u32 = 0x0000_e720;
@@ -28,7 +27,8 @@ const DCB_GPIO_FUNC_FAN: u8 = 0x09;
 
 /// Decodes GM107/GP102 SCI PWM registers to Linux hwmon `pwm1` (`0..=255`).
 ///
-/// Requires period == `0x3e8` (verified on GP102) and rejects bus-error words.
+/// Requires a period the PMU fan gate also accepts (`gp10x_fan::is_sane_pwm_period`, which
+/// covers the 1000 and 1080 periods seen on GP102) and rejects bus-error words.
 pub fn decode_gm107_pwm_255(div_reg: u32, duty_reg: u32, inverted: bool) -> Option<u8> {
     if (div_reg >> 20) == 0xbad
         || (duty_reg >> 20) == 0xbad
@@ -39,7 +39,7 @@ pub fn decode_gm107_pwm_255(div_reg: u32, duty_reg: u32, inverted: bool) -> Opti
     }
     let period = div_reg & GM107_PWM_MASK;
     let raw_duty = duty_reg & GM107_PWM_MASK;
-    if period != GP102_EXPECTED_PWM_PERIOD || raw_duty > period {
+    if !crate::gpu::gp10x_fan::is_sane_pwm_period(period) || raw_duty > period {
         return None;
     }
     let eff_duty = if inverted {
@@ -276,8 +276,20 @@ mod tests {
             decode_gm107_pwm_255(0x1900_03e8, 0x0000_01f4, false),
             Some(128)
         );
-        // Wrong period or bus error is rejected.
-        assert_eq!(decode_gm107_pwm_255(0x0100_03ea, 0x0000_03a9, true), None);
+        // A 25 kHz board (period 1080) decodes like the 27 kHz one.
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_0438, 0x0000_021c, false),
+            Some(128)
+        );
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_0438, 0x0000_021c, true),
+            Some(128)
+        );
+        // Periods outside the fan gate's 540..=2700 window are not decoded.
+        assert_eq!(decode_gm107_pwm_255(0x1900_021b, 0x0000_0100, true), None);
+        assert_eq!(decode_gm107_pwm_255(0x1900_0a8d, 0x0000_0100, true), None);
+        assert_eq!(decode_gm107_pwm_255(0x1900_0000, 0x0000_0000, true), None);
+        // A bus error or a duty above the period is rejected.
         assert_eq!(decode_gm107_pwm_255(0xbadf_0000, 0x0000_03a7, true), None);
         assert_eq!(decode_gm107_pwm_255(0x1900_03e8, 0x0000_03e9, true), None);
 
