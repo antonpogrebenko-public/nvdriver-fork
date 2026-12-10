@@ -7,6 +7,8 @@
 //!   GR's PMC stall bit (`0x160`);
 //! - top half clears non-stall sources, masks GR's stall bit and foreign enabled stall bits,
 //!   and re-arms MSI (`0x88704 = 0`);
+//! - `stop` closes the vector; the slot itself is freed by `release_stopped`, which
+//!   `deactivate_runtime_checked` calls under the node lock the deferred worker runs under;
 //! - IRQ thread runs `rmapi_node::service_gpu_interrupts` under a tried RM API node lock,
 //!   re-enables GR's stall bit once clear, and posts non-stall slots via
 //!   `nv_rs_rmapi_engine_events`.
@@ -72,6 +74,8 @@ struct Entry {
     nonstall: AtomicU32,
     on: AtomicBool,
     lost: AtomicBool,
+    /// Stopped with its interrupt closed; the slot is freed by `release_stopped`.
+    closed: AtomicBool,
     pending: AtomicU32,
     stall_pending: AtomicBool,
     stall_deferred: AtomicBool,
@@ -110,6 +114,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     nonstall: AtomicU32::new(0),
     on: AtomicBool::new(false),
     lost: AtomicBool::new(false),
+    closed: AtomicBool::new(false),
     pending: AtomicU32::new(0),
     stall_pending: AtomicBool::new(false),
     stall_deferred: AtomicBool::new(false),
@@ -476,6 +481,7 @@ fn reset(e: &Entry) {
     e.nonstall.store(0, Ordering::Relaxed);
     e.on.store(false, Ordering::Relaxed);
     e.lost.store(false, Ordering::Relaxed);
+    e.closed.store(false, Ordering::Relaxed);
     e.pending.store(0, Ordering::Relaxed);
     e.stall_pending.store(false, Ordering::Relaxed);
     e.stall_deferred.store(false, Ordering::Relaxed);
@@ -583,9 +589,8 @@ pub(crate) fn start(pci: *mut c_void) {
         let closed = unsafe { nv_rs_irq_close(irq) };
         e.clear_owned(&mut io);
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
-        if closed == 0 {
-            release(e);
-        }
+        // The vector was live for a moment, so the deferred worker may be looking at the slot.
+        e.closed.store(closed == 0, Ordering::Release);
         return;
     }
     unsafe { nv_rs_bringup_note(pci, note::START, 0) };
@@ -609,6 +614,10 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     let Some(e) = find(pci) else {
         return;
     };
+    if e.closed.load(Ordering::Acquire) {
+        // Already closed when arming failed in `start`.
+        return;
+    }
     e.on.store(false, Ordering::Release);
     e.lost.store(abandoned, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
@@ -654,9 +663,26 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
         e.posts.load(Ordering::Relaxed),
         e.stall_serviced.load(Ordering::Relaxed),
     );
-    if closed == 0 {
+    e.closed.store(closed == 0, Ordering::Release);
+}
+
+/// Frees the slot of a GP102 whose events were stopped. The caller holds `nv_rs_rmapi_lock`,
+/// the lock `retry` runs under, so the deferred worker is never reading a slot while it is
+/// reset or after another GPU has claimed it. A slot whose interrupt could not be closed stays
+/// claimed: its handler may still run.
+pub(crate) fn release_stopped(pci: *mut c_void) {
+    if let Some(e) = stopped(pci) {
         release(e);
     }
+}
+
+fn stopped(pci: *mut c_void) -> Option<&'static Entry> {
+    find(pci).filter(|e| e.closed.load(Ordering::Acquire))
+}
+
+/// Whether `release_stopped` has a slot to free for this GPU.
+pub(crate) fn awaits_release(pci: *mut c_void) -> bool {
+    stopped(pci).is_some()
 }
 
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
