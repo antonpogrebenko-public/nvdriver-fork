@@ -889,6 +889,93 @@ static void test_pwm_expires_and_refreshes(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+/* The Boost 3.0 publisher is the only writer of these channels between
+ * mirror passes: what it publishes must be servable on its own. */
+static void test_gp10x_telemetry_publication_is_fresh_by_itself(void)
+{
+    struct nv_rs_hwmon_slot *slot;
+    u64 power_seq;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 27) == 0, "register gp10x telemetry slot");
+    slot = dev_get_drvdata(&mock_dev);
+    /* No mirror pass for longer than the maximum age (node mutex busy). */
+    mock_jiffies += 60000;
+    nv_rs_hwmon_update_gp10x_telemetry(27, 61000, 843750, U32_MAX);
+    CHECK(read_power() == 61000000, "a direct power publication is served without a mirror pass");
+    mock_jiffies += 6000;
+    CHECK(read_power() == -ENODATA, "a direct power publication expires past the maximum age");
+    nv_rs_hwmon_update_gp10x_telemetry(27, 62000, 843750, U32_MAX);
+    CHECK(read_power() == 62000000, "the next direct publication is fresh again");
+    power_seq = slot->pub_seq[NV_RS_HWMON_LIVE_POWER];
+    nv_rs_hwmon_update_gp10x_telemetry(27, 0, 0, 0);
+    CHECK(read_power() == -ENODATA, "a zero publication invalidates the reading");
+    CHECK(slot->pub_seq[NV_RS_HWMON_LIVE_POWER] == power_seq + 1,
+          "an invalidation counts as a publication");
+
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_update_gp10x_telemetry(27, 63000, 843750, U32_MAX);
+    WRITE_ONCE(slot->removing, false);
+    CHECK(read_power() == -ENODATA, "a publication during removal stores nothing");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
+/* Which valid bits a Boost 3.0 publication sets and clears, and that it
+ * touches only the slot of its own GPU. */
+static void test_gp10x_telemetry_validity_transitions(void)
+{
+    const u32 unrelated = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_MEM_CLK |
+                          NV_RS_HWMON_VALID_POWER_CAP;
+    const u32 telemetry = NV_RS_HWMON_VALID_POWER | NV_RS_HWMON_VALID_VOLT |
+                          NV_RS_HWMON_VALID_GPC_CLK;
+    struct nv_rs_hwmon_slot *target;
+    struct nv_rs_hwmon_slot *other = NULL;
+    u64 seq;
+    int i;
+
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 28) == 0, "register validity slot");
+    target = dev_get_drvdata(&mock_dev);
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++)
+        if (&nv_rs_hwmon_slots[i] != target)
+            other = &nv_rs_hwmon_slots[i];
+    /* A second published GPU, and its id must not be confused with 28. */
+    spin_lock_init(&other->sample_lock);
+    WRITE_ONCE(other->gpu_id, 29);
+    WRITE_ONCE(other->removing, false);
+    atomic_set(&other->valid_mask, (int)(unrelated | telemetry));
+    other->mirror_seq = 0;
+    WRITE_ONCE(other->in_use, true);
+    atomic_set(&target->valid_mask, (int)unrelated);
+    seq = target->mirror_seq;
+
+    nv_rs_hwmon_update_gp10x_telemetry(28, 250000, 1062500, 1961);
+    CHECK((u32)atomic_read(&target->valid_mask) == (unrelated | telemetry),
+          "a full publication validates power, voltage and clock only");
+    CHECK(atomic64_read(&target->power_uw) == 250000000 &&
+          atomic_read(&target->volt_mv) == 1062 && atomic_read(&target->gpc_mhz) == 1961,
+          "a full publication stores its values");
+    nv_rs_hwmon_update_gp10x_telemetry(28, 0, 0, 0);
+    CHECK((u32)atomic_read(&target->valid_mask) == unrelated,
+          "a zero publication clears exactly its three channels");
+    nv_rs_hwmon_update_gp10x_telemetry(28, 125000, 900000, 1582);
+    CHECK((u32)atomic_read(&target->valid_mask) == (unrelated | telemetry),
+          "recovery revalidates the channels");
+    nv_rs_hwmon_update_gp10x_telemetry(28, 0, 0, U32_MAX);
+    CHECK((u32)atomic_read(&target->valid_mask) == (unrelated | NV_RS_HWMON_VALID_GPC_CLK) &&
+          atomic_read(&target->gpc_mhz) == 1582,
+          "a publication without a clock leaves the clock channel alone");
+    nv_rs_hwmon_update_gp10x_telemetry(99, 1, 1, 1);
+    CHECK(target->mirror_seq == seq + 4, "each publication for the GPU counts once");
+    CHECK(other->mirror_seq == 0 &&
+          (u32)atomic_read(&other->valid_mask) == (unrelated | telemetry),
+          "another GPU's slot is not touched");
+    WRITE_ONCE(other->in_use, false);
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 /* The slot is unregistered and registered again for GPU 26 while a
  * publisher for GPU 25 waits for its lock. */
 static void reuse_slot_for_another_gpu(void)
@@ -1015,6 +1102,8 @@ int main(void)
     test_fan_curve_summary();
     test_pwm_expires_and_refreshes();
     test_fan_publishers_recheck_the_slot_under_the_lock();
+    test_gp10x_telemetry_publication_is_fresh_by_itself();
+    test_gp10x_telemetry_validity_transitions();
 #else
     test_disabled_hwmon_stubs();
 #endif

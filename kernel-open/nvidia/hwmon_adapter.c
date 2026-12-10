@@ -992,6 +992,21 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
     }
 }
 
+/* One live channel of a direct publication: a value that is valid is
+ * stamped fresh, and a set or a clear both count as a publication, so a
+ * poll in flight cannot overwrite either with its older sample. Caller
+ * holds sample_lock. */
+static void nv_rs_hwmon_publish_live(struct nv_rs_hwmon_slot *slot, u32 *mask,
+                                     enum nv_rs_hwmon_live_channel c, bool valid)
+{
+    *mask &= ~nv_rs_hwmon_live_bits[c];
+    if (valid) {
+        *mask |= nv_rs_hwmon_live_bits[c];
+        slot->live_stamps[c] = jiffies;
+    }
+    slot->pub_seq[c]++;
+}
+
 void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz)
 {
     int i;
@@ -1003,20 +1018,20 @@ void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u
                 unsigned long flags;
                 u32 mask;
                 spin_lock_irqsave(&slot->sample_lock, flags);
+                if (!nv_rs_hwmon_slot_still_serves(slot, gpu_id)) {
+                    /* Being removed, or reused since the check above. */
+                    spin_unlock_irqrestore(&slot->sample_lock, flags);
+                    return;
+                }
                 slot->mirror_seq++;
                 mask = (u32)atomic_read(&slot->valid_mask);
-                mask &= ~(NV_RS_HWMON_VALID_POWER | NV_RS_HWMON_VALID_VOLT);
                 atomic64_set(&slot->power_uw, (s64)power_mw * 1000LL);
                 atomic_set(&slot->volt_mv, (int)(volt_uv / 1000u));
-                if (power_mw > 0)
-                    mask |= NV_RS_HWMON_VALID_POWER;
-                if (volt_uv >= 1000u)
-                    mask |= NV_RS_HWMON_VALID_VOLT;
+                nv_rs_hwmon_publish_live(slot, &mask, NV_RS_HWMON_LIVE_POWER, power_mw > 0);
+                nv_rs_hwmon_publish_live(slot, &mask, NV_RS_HWMON_LIVE_VOLT, volt_uv >= 1000u);
                 if (gpc_mhz != U32_MAX) {
                     atomic_set(&slot->gpc_mhz, (int)gpc_mhz);
-                    mask &= ~NV_RS_HWMON_VALID_GPC_CLK;
-                    if (gpc_mhz > 0)
-                        mask |= NV_RS_HWMON_VALID_GPC_CLK;
+                    nv_rs_hwmon_publish_live(slot, &mask, NV_RS_HWMON_LIVE_GPC_CLK, gpc_mhz > 0);
                 }
                 atomic_set(&slot->valid_mask, (int)mask);
                 spin_unlock_irqrestore(&slot->sample_lock, flags);
