@@ -2292,13 +2292,18 @@ impl PreparedFirmware {
         let reservation = FirmwareReservation::claim(pci).map_err(Fatal)?;
         let allocation =
             ImageBuffer::allocate(core::mem::size_of::<ActiveAcrCycle>()).map_err(Fatal)?;
-        let encoder = match unsafe { EncoderFirmware::request(pci) } {
-            Ok(encoder) => Some(encoder),
-            Err(-2) => None,
-            Err(error) => {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_01d0, error as u32) };
-                None
+        // With no encoder image `encoder_bytes` is 0 and `start` leaves NVENC0 alone.
+        let encoder = if graphics.chip().starts_gp107_encoder() {
+            match unsafe { EncoderFirmware::request(pci) } {
+                Ok(encoder) => Some(encoder),
+                Err(-2) => None,
+                Err(error) => {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_01d0, error as u32) };
+                    None
+                }
             }
+        } else {
+            None
         };
         let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();

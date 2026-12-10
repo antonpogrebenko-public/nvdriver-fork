@@ -716,7 +716,8 @@ impl EngineArchMode {
     /// `0x65`), and the runtime retired.
     pub const fn rejects_encoder(self, engine: u32) -> bool {
         matches!(engine, 0x1b..=0x1d)
-            && matches!(self, Self::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106))
+            && self.uses_signed_pascal_runtime()
+            && !matches!(self, Self::Pascal(chip) if chip.starts_gp107_encoder())
     }
 }
 

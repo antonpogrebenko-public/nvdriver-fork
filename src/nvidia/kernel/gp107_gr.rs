@@ -33,6 +33,10 @@ pub(crate) struct NonContextInit {
 }
 
 impl NonContextInit {
+    pub(crate) const fn chip(&self) -> ChipId {
+        self.chip
+    }
+
     pub(crate) unsafe fn request(pci: *mut c_void, chip: ChipId, with_golden: bool) -> Result<Self, i32> {
         unsafe {
             let data = FirmwareBytes::request(pci, gp10x_firmware_file!(chip, "gr/sw_nonctx"))?;
