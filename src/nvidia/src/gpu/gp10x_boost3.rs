@@ -574,6 +574,7 @@ impl Gp10xTelemetryTable {
         true
     }
 
+    /// Runtime stop for `gpu_id`: drops its samples and calibration and frees its slot.
     pub fn clear(&self, gpu_id: u32) {
         let Some(slot) = self.find(gpu_id) else {
             return;
@@ -582,6 +583,9 @@ impl Gp10xTelemetryTable {
         slot.power_mw.store(0, Ordering::Relaxed);
         slot.volt_uv.store(0, Ordering::Relaxed);
         slot.boost3_active.store(false, Ordering::Release);
+        // Last: give the slot back, so GPUs that come and go at new PCI locations do not
+        // use up the table. The runtime that publishes for this GPU is the one clearing.
+        slot.gpu_id.store(u32::MAX, Ordering::Release);
     }
 
     /// `now_ns` ages the power sample: one older than `POWER_SAMPLE_MAX_AGE_NS` reads as 0
@@ -3008,6 +3012,25 @@ mod tests {
             table.snapshot(u32::MAX, NOW),
             Gp10xTelemetrySnapshot::default()
         );
+    }
+
+    #[test]
+    fn a_stopped_gpu_gives_its_telemetry_slot_back() {
+        let table = Gp10xTelemetryTable::new();
+        // More PCI locations than slots, one runtime at a time (hot-plug renumbering).
+        for gpu in 0..(MAX_GP10X_TELEMETRY_GPUS as u32 + 8) {
+            let gpu_id = (gpu + 1) << 8;
+            assert!(table.publish_vid_calibration(gpu_id, 113, 450_000, 625_000));
+            assert!(table.publish_power_volt(gpu_id, 843_750, 61_000, 250_000, 1));
+            assert_eq!(table.snapshot(gpu_id, 1).power_mw, 61_000);
+            table.clear(gpu_id);
+            assert_eq!(table.snapshot(gpu_id, 1), Gp10xTelemetrySnapshot::default());
+        }
+        // Live GPUs still fill the table and the next one is refused, as before.
+        for gpu in 0..MAX_GP10X_TELEMETRY_GPUS as u32 {
+            assert!(table.publish_power_volt((gpu + 1) << 8, 843_750, 61_000, 0, 1));
+        }
+        assert!(!table.publish_power_volt(0x00ff_0000, 843_750, 61_000, 0, 1));
     }
 
     #[test]
