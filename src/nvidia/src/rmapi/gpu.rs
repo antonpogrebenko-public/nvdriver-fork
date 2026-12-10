@@ -10754,11 +10754,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 else {
                     return false;
                 };
-                self.classes.channels.has_video_userd(memory.gpu, offset)
-                    && self.gpus.facts_mut(memory.gpu).is_some_and(|facts| {
-                        let arch = facts.arch();
-                        arch[0] == 0x130 && arch[1] == 7
-                    })
+                self.engine.uses_gp107_ramfc(memory.gpu)
+                    && self.classes.channels.has_video_userd(memory.gpu, offset)
             });
         if let Some(memory) = self.classes.memory.remove_with_video_userd(
             object.client,

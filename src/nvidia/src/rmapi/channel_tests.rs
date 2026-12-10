@@ -4740,10 +4740,23 @@ fn perf_boost_reaches_the_clock_provider_only_where_one_exists() {
     );
 }
 
+/// Every chip on the GP107 retire path keeps a caller's USERD buffer reserved while a channel
+/// still points into it: GP107, and GP102, GP104 and GP106 since they joined that path.
 #[test]
 fn gp107_caller_video_userd_remains_reserved_until_the_last_channel_is_freed() {
+    for (boot0, device) in [
+        (0x1370_00a1, 0x1cba_10de),
+        (0x1320_00a1, 0x1b06_10de),
+        (0x1340_00a1, 0x1b81_10de),
+        (0x1360_00a1, 0x1c03_10de),
+    ] {
+        caller_video_userd_remains_reserved(boot0, device);
+    }
+}
+
+fn caller_video_userd_remains_reserved(boot0: u32, device: u32) {
     let mut world = World::bare();
-    let mut facts = GpuFacts::new(0x1370_00a1, 0x1cba_10de, 0x0000_10de, 0xa1);
+    let mut facts = GpuFacts::new(boot0, device, 0x0000_10de, 0xa1);
     facts.video = v100().facts.unwrap().video;
     world.node.gpus.set_facts(GPU, facts).unwrap();
     world.engine.gp107_ramfc = true;
