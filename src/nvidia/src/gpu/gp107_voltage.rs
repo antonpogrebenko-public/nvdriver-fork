@@ -401,8 +401,11 @@ pub fn serialize_groups(rom: &[u8], out: &mut [u8]) -> Result<(), NvStatus> {
 }
 
 /// Assemble a runtime VBIOS image from a raw PROM dump by walking the PCI ROM /
-/// NPDS / NPDE image chain and placing the first `0xe0` extension image right
-/// after image 0 (skipping any `0x03` UEFI image), matching Linux v6.8 Nouveau
+/// NPDS / NPDE image chain. The output is image 0 followed by everything from the first
+/// `0xe0` extension image to the end of the chain. Only the images between image 0 and
+/// that `0xe0` image (the `0x03` UEFI image on the GTX 1080 Ti) are skipped; an image of
+/// any type after it is appended, as Nouveau's `imaged_addr` mapping addresses it. Follows
+/// Linux v6.8 Nouveau
 /// `nvkm/subdev/bios/{pcir.c:27-69,npde.c:28-59,image.c:29-83,base.c:31-47,170-178}`.
 pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatus> {
     let mut base = 0usize;
