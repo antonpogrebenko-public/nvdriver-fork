@@ -1618,6 +1618,7 @@ pub struct ThermalGuard {
     cooldown_streak: u32,
     p0_denied: bool,
     latched: bool,
+    retire: bool,
 }
 
 impl Default for ThermalGuard {
@@ -1633,7 +1634,49 @@ impl ThermalGuard {
             cooldown_streak: 0,
             p0_denied: false,
             latched: false,
+            retire: false,
         }
+    }
+
+    /// True once a trip could not be acted on and the runtime has to be stopped; see
+    /// [`Self::settle`]. It stays set for the life of the guard.
+    pub const fn retirement_requested(&self) -> bool {
+        self.retire
+    }
+
+    /// One sample for the tick. A latched MCLK failure means the memory clock is unverified,
+    /// so the soft trip counts it as possibly at P0 and the guard keeps running while the
+    /// latch refuses every transition.
+    pub fn sample(
+        &mut self,
+        temp_c: Option<u32>,
+        mclk_p0_active: bool,
+        mclk_latched: bool,
+        trip_override_c: u32,
+    ) -> ThermalAction {
+        self.step(temp_c, mclk_p0_active || mclk_latched, trip_override_c)
+    }
+
+    /// Records what came of acting on `action`. A step-down or hard-latch restore that failed
+    /// (or was refused by a latch or a dead transport) while the operating point is not known
+    /// to be the baseline leaves the GPU above the temperature limit with nothing the tick may
+    /// still do, so it requests retirement: teardown runs the readback-gated last resort.
+    /// Returns whether this call made the request.
+    pub fn settle(
+        &mut self,
+        action: ThermalAction,
+        acted: Result<(), NvStatus>,
+        at_baseline: bool,
+    ) -> bool {
+        let tripped = matches!(
+            action,
+            ThermalAction::StepDownMclkP8 | ThermalAction::HardLatch
+        );
+        if !tripped || acted.is_ok() || at_baseline || self.retire {
+            return false;
+        }
+        self.retire = true;
+        true
     }
 
     pub const fn is_latched(&self) -> bool {
@@ -3371,5 +3414,86 @@ mod tests {
         // 91 C hard latch still fires immediately under override.
         assert_eq!(g.step(Some(91), true, 60), ThermalAction::HardLatch);
         assert!(g.is_latched());
+    }
+
+    /// Models the tick: the step-down and the restore are refused while an MCLK failure is
+    /// latched, as `ClockHardware::restore_mclk_p8` and `restore` do.
+    fn thermal_tick(
+        g: &mut ThermalGuard,
+        temp_c: Option<u32>,
+        mclk_p0_active: bool,
+        mclk_latched: &mut bool,
+        step_down: Result<(), NvStatus>,
+    ) -> bool {
+        let action = g.sample(temp_c, mclk_p0_active, *mclk_latched, 0);
+        let acted = match action {
+            ThermalAction::StepDownMclkP8 | ThermalAction::HardLatch => {
+                if *mclk_latched {
+                    Err(NvStatus(0x40))
+                } else {
+                    if step_down.is_err() {
+                        *mclk_latched = true;
+                    }
+                    step_down
+                }
+            }
+            _ => Ok(()),
+        };
+        g.settle(action, acted, !mclk_p0_active && !*mclk_latched)
+    }
+
+    #[test]
+    fn thermal_guard_requests_retirement_when_the_step_down_fails() {
+        let mut g = ThermalGuard::new();
+        let mut latched = false;
+        assert!(!thermal_tick(&mut g, Some(90), true, &mut latched, Ok(())));
+        assert!(!thermal_tick(&mut g, Some(90), true, &mut latched, Ok(())));
+        let failed = Err(NvStatus(0x65));
+        assert!(thermal_tick(&mut g, Some(90), true, &mut latched, failed));
+        assert!(g.retirement_requested());
+
+        // A step-down that works is not a reason to stop the runtime.
+        let mut g = ThermalGuard::new();
+        let mut latched = false;
+        for _ in 0..3 {
+            assert!(!thermal_tick(&mut g, Some(90), true, &mut latched, Ok(())));
+        }
+        assert!(g.p0_denied() && !g.retirement_requested());
+
+        // Neither is a failed restore with the operating point already at the baseline.
+        let mut g = ThermalGuard::new();
+        let action = g.sample(Some(91), false, false, 0);
+        assert_eq!(action, ThermalAction::HardLatch);
+        assert!(!g.settle(action, Err(NvStatus(0x40)), true));
+        assert!(!g.retirement_requested());
+    }
+
+    #[test]
+    fn thermal_guard_stays_armed_while_an_mclk_failure_is_latched() {
+        // Latched and cool: sampled every tick, never a retirement.
+        let mut g = ThermalGuard::new();
+        let mut latched = true;
+        for _ in 0..120 {
+            assert!(!thermal_tick(&mut g, Some(70), false, &mut latched, Ok(())));
+        }
+        assert!(!g.retirement_requested() && !g.p0_denied());
+
+        // Latched, then a soft trip: the memory clock is unverified, so it counts as P0, and
+        // the step-down the latch refuses becomes a retirement request.
+        assert!(!thermal_tick(&mut g, Some(90), false, &mut latched, Ok(())));
+        assert!(!thermal_tick(&mut g, Some(90), false, &mut latched, Ok(())));
+        assert!(thermal_tick(&mut g, Some(90), false, &mut latched, Ok(())));
+        assert!(g.retirement_requested());
+        // The request is made once and stays.
+        assert!(!thermal_tick(&mut g, Some(91), false, &mut latched, Ok(())));
+        assert!(g.retirement_requested() && g.is_latched());
+
+        // Latched, then the 91 C hard latch (or an unreadable sensor) directly.
+        for temp_c in [Some(91), None] {
+            let mut g = ThermalGuard::new();
+            let mut latched = true;
+            assert!(thermal_tick(&mut g, temp_c, false, &mut latched, Ok(())));
+            assert!(g.retirement_requested() && g.is_latched());
+        }
     }
 }

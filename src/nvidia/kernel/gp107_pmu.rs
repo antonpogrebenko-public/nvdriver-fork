@@ -1455,7 +1455,9 @@ impl Session {
     /// by the worker like any other unrecoverable rollback.
     pub(super) fn rollback_requires_retirement(&self, clock: &mut RuntimeClock) -> bool {
         let hardware = &clock.data().hardware;
-        hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport)
+        (hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport))
+            // A thermal trip the tick could not act on: only teardown may still lower anything.
+            || hardware.thermal_guard.retirement_requested()
     }
 
     #[inline(never)]
@@ -1479,11 +1481,6 @@ impl Session {
         request: Option<[u32; 5]>,
     ) -> Result<(), NvStatus> {
         let clock = clock.data();
-        // A latched MCLK failure alone does not retire the runtime (and skips periodic
-        // rollback retries below); a latch that coincides with a poisoned PMU queue (or
-        // exhausted rollback retries) and a pending rollback is retired by the worker via
-        // `rollback_requires_retirement` like any other unrecoverable rollback.
-        if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
@@ -1491,7 +1488,10 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        // Before the latch return below: a latched MCLK failure idles every transition, but
+        // the temperature guard has to keep sampling through it.
         if clock.hardware.gp102 { clock.hardware.service_thermal_guard(&mut io, &mut self.transport); }
+        if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
         if request.is_none() && clock.hardware.has_pending_rollback() {
             return clock.hardware.retry_rollback(&mut io, &mut self.transport);
         }
@@ -2487,6 +2487,9 @@ impl ClockHardware {
         res
     }
 
+    /// Samples the die temperature once a second and acts on a trip. It keeps sampling with
+    /// an MCLK failure latched or the PMU transport dead: the step-down or restore is then
+    /// refused, and `ThermalGuard::settle` turns that into a retirement request.
     #[inline(never)]
     fn service_thermal_guard(
         &mut self,
@@ -2495,12 +2498,9 @@ impl ClockHardware {
     ) {
         let active = unsafe { nv_rs_gp10x_mclk_p0() } != 0
             || self.mclk_p0_active
-            || self.thermal_guard.p0_denied();
-        if !active
-            || self.thermal_guard.is_latched()
             || self.mclk_restore_failed
-            || transport.has_failed()
-        {
+            || self.thermal_guard.p0_denied();
+        if !active || self.thermal_guard.is_latched() {
             return;
         }
         let now = io.clock.monotonic_ns();
@@ -2516,26 +2516,36 @@ impl ClockHardware {
             .ok()
             .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
         let trip_override_c = unsafe { nv_rs_gp10x_thermal_trip_c() };
-        match self
-            .thermal_guard
-            .step(temp_c, self.mclk_p0_active, trip_override_c)
-        {
-            gp10x_mclk_p0::ThermalAction::None => {}
+        let action = self.thermal_guard.sample(
+            temp_c,
+            self.mclk_p0_active,
+            self.mclk_restore_failed,
+            trip_override_c,
+        );
+        let acted = match action {
+            gp10x_mclk_p0::ThermalAction::None => Ok(()),
             gp10x_mclk_p0::ThermalAction::StepDownMclkP8 => {
                 io.note(0x4c47_0240, temp_c.unwrap_or(0));
-                if let Err(err) = self.restore_mclk_p8(io, transport) {
-                    io.note(0x4c47_0243, err.0);
-                }
+                self.restore_mclk_p8(io, transport)
+                    .inspect_err(|err| io.note(0x4c47_0243, err.0))
             }
             gp10x_mclk_p0::ThermalAction::HardLatch => {
                 io.note(0x4c47_0242, temp_c.unwrap_or(0xffff));
-                if let Err(err) = self.restore(io, transport) {
-                    io.note(0x4c47_0244, err.0);
-                }
+                self.restore(io, transport)
+                    .inspect_err(|err| io.note(0x4c47_0244, err.0))
             }
             gp10x_mclk_p0::ThermalAction::CooldownCleared => {
                 io.note(0x4c47_0241, temp_c.unwrap_or(0));
+                Ok(())
             }
+        };
+        let at_baseline = !self.raised
+            && !self.clock_changed
+            && !self.voltage_changed
+            && !self.mclk_p0_active
+            && !self.mclk_restore_failed;
+        if self.thermal_guard.settle(action, acted, at_baseline) {
+            io.note(0x4c47_0245, temp_c.unwrap_or(0xffff));
         }
     }
 
