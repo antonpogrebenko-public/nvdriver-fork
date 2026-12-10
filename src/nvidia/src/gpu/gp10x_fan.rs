@@ -9,6 +9,7 @@
 //!   L780420-L780690 load; L1110730-L1110995 unload)
 
 use super::{gp10x_mclk_p0::PCI_ID_GTX_1080_TI, pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_FAN: u8 = 0x12;
@@ -250,20 +251,9 @@ pub fn registers_match(pwm_cfg0: u32, therm_ref: u32) -> bool {
     flags_ok && is_sane_pwm_period(period) && !therm_bus_err && (1..=0xff).contains(&therm_ref)
 }
 
-fn le16(bytes: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
-}
-
-fn le16_signed(bytes: &[u8], off: usize) -> i16 {
-    i16::from_le_bytes([bytes[off], bytes[off + 1]])
-}
-
+/// A 24-bit field; `le` has no three-byte reader.
 fn le24(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], 0])
-}
-
-fn le32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    u32::from(le::idx::u16(bytes, off)) | u32::from(bytes[off + 2]) << 16
 }
 
 fn pct_to_ufxp16_16(pct: u8) -> u32 {
@@ -274,32 +264,8 @@ fn sfxp11_5_to_24_8(raw: i16) -> i32 {
     i32::from(raw) << 3
 }
 
-fn zero_fill(out: &mut [u8]) {
-    let zero = core::hint::black_box(0u8);
-    for byte in out.iter_mut() {
-        *byte = core::hint::black_box(zero);
-    }
-}
-
-fn write_u16(out: &mut [u8], offset: usize, value: u16) {
-    for (dst, src) in out[offset..offset + 2].iter_mut().zip(value.to_le_bytes()) {
-        *dst = core::hint::black_box(src);
-    }
-}
-
-fn write_u32(out: &mut [u8], offset: usize, value: u32) {
-    for (dst, src) in out[offset..offset + 4].iter_mut().zip(value.to_le_bytes()) {
-        *dst = core::hint::black_box(src);
-    }
-}
-
-fn write_i32(out: &mut [u8], offset: usize, value: i32) {
-    write_u32(out, offset, value as u32);
-}
-
 fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
-    let dcb_off_bytes = rom.get(0x36..0x38).ok_or(FanRefusal::DcbGpio)?;
-    let dcb_off = usize::from(u16::from_le_bytes([dcb_off_bytes[0], dcb_off_bytes[1]]));
+    let dcb_off = usize::from(le::get::u16(rom, 0x36).ok_or(FanRefusal::DcbGpio)?);
     let dcb_hdr = rom
         .get(dcb_off..dcb_off.saturating_add(12))
         .filter(|_| dcb_off != 0)
@@ -307,7 +273,7 @@ fn dcb_gpio_entries(rom: &[u8]) -> Result<&[[u8; 5]], FanRefusal> {
     if dcb_hdr[0] != 0x41 || dcb_hdr[1] < 12 || dcb_hdr[6..10] != [0xcb, 0xbd, 0xdc, 0x4e] {
         return Err(FanRefusal::DcbGpio);
     }
-    let gpio_off = usize::from(u16::from_le_bytes([dcb_hdr[10], dcb_hdr[11]]));
+    let gpio_off = usize::from(le::idx::u16(dcb_hdr, 10));
     let gpio_tbl = rom
         .get(gpio_off..)
         .filter(|_| gpio_off != 0)
@@ -339,7 +305,7 @@ fn bit_perf_table<'a>(rom: &'a [u8], token: &[u8], ptr_off: usize) -> Result<&'a
     if ptr_off + 4 > token.len() {
         return Err(FanRefusal::BitOrTableHeader);
     }
-    let offset = le32(token, ptr_off) as usize;
+    let offset = le::idx::u32(token, ptr_off) as usize;
     rom.get(offset..)
         .filter(|_| offset != 0)
         .ok_or(FanRefusal::BitOrTableHeader)
@@ -421,17 +387,17 @@ impl FanTables {
         let pwm_max_pct = row[3];
         let tach_func = row[4];
         let tach_rate = row[5];
-        let scaling = le16(row, 6);
-        let offset = le16(row, 8);
+        let scaling = le::idx::u16(row, 6);
+        let offset = le::idx::u16(row, 8);
         let pwm_func = row[0x0a];
         let pwm_freq = le24(row, 0x0b);
-        let rpm_min = le16(row, 0x0e);
-        let rpm_max = le16(row, 0x10);
-        let prop_gain = le16(row, 0x12);
-        let max_fan_hold_ms = le16(row, 0x14);
+        let rpm_min = le::idx::u16(row, 0x0e);
+        let rpm_max = le::idx::u16(row, 0x10);
+        let prop_gain = le::idx::u16(row, 0x12);
+        let max_fan_hold_ms = le::idx::u16(row, 0x14);
         let flags1 = row[0x16];
         let max_fan_pwm_pct = row[0x17];
-        let trailing = le16(row, 0x18);
+        let trailing = le::idx::u16(row, 0x18);
 
         if flags0 != 0
             || pwm_min_pct > pwm_max_pct
@@ -498,24 +464,24 @@ impl FanTables {
 
         let flags0 = row[1];
         let cooler_idx = row[2];
-        let sampling_period_ms = le16(row, 3);
-        let iir_gain_min = le16(row, 5);
-        let iir_gain_max = le16(row, 7);
-        let iir_gain_short_term = le16(row, 9);
+        let sampling_period_ms = le::idx::u16(row, 3);
+        let iir_gain_min = le::idx::u16(row, 5);
+        let iir_gain_max = le::idx::u16(row, 7);
+        let iir_gain_short_term = le::idx::u16(row, 9);
         let iir_long_term_sampling_ratio = row[0x0b];
         let iir_filter_power = row[0x0c];
-        let iir_filter_width_upper = le16_signed(row, 0x0d);
-        let iir_filter_width_lower = le16_signed(row, 0x0f);
+        let iir_filter_width_upper = le::idx::u16(row, 0x0d) as i16;
+        let iir_filter_width_lower = le::idx::u16(row, 0x0f) as i16;
         let pwm_low_pct = row[0x11];
         let pwm_mid_pct = row[0x12];
         let pwm_high_pct = row[0x13];
         let curve_flags = row[0x14];
-        let tj_low = le16_signed(row, 0x15);
-        let rpm_low = le16(row, 0x17);
-        let tj_mid = le16_signed(row, 0x19);
-        let rpm_mid = le16(row, 0x1b);
-        let tj_high = le16_signed(row, 0x1d);
-        let rpm_high = le16(row, 0x1f);
+        let tj_low = le::idx::u16(row, 0x15) as i16;
+        let rpm_low = le::idx::u16(row, 0x17);
+        let tj_mid = le::idx::u16(row, 0x19) as i16;
+        let rpm_mid = le::idx::u16(row, 0x1b);
+        let tj_high = le::idx::u16(row, 0x1d) as i16;
+        let rpm_high = le::idx::u16(row, 0x1f);
         let fan_stop_power_topology_idx = row[0x31];
 
         if flags0 != 1
@@ -639,29 +605,29 @@ impl FanTables {
         if out.len() != COOLER_GROUP_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        zero_fill(out);
+        le::idx::zero(out);
         write_boardobjgrp_e32_header(out, CLASS_COOLER, 1, 1);
-        out[1] = core::hint::black_box(0xff);
+        out[1] = 0xff;
 
         let c = &self.cooler;
         let eff = self.effective_curve();
         let obj = &mut out[COOLER_HEADER_BYTES..COOLER_HEADER_BYTES + COOLER_OBJECT_BYTES];
-        obj[0x00] = core::hint::black_box(c.cooler_type);
-        obj[0x06] = core::hint::black_box(1);
-        obj[0x07] = core::hint::black_box(c.tach_rate);
-        obj[0x08] = core::hint::black_box(c.tach_pin);
-        write_u32(obj, 0x0c, u32::from(eff.rpm_min));
-        write_u32(obj, 0x10, u32::from(eff.rpm_max));
-        write_u32(obj, 0x14, pct_to_ufxp16_16(eff.pwm_min_pct));
-        write_u32(obj, 0x18, pct_to_ufxp16_16(eff.pwm_max_pct));
-        write_u32(obj, 0x1c, c.pwm_period);
-        write_u32(obj, 0x20, c.therm_ref);
-        write_u32(obj, 0x24, 0x0001_0000);
+        obj[0x00] = c.cooler_type;
+        obj[0x06] = 1;
+        obj[0x07] = c.tach_rate;
+        obj[0x08] = c.tach_pin;
+        le::idx::put_u32(obj, 0x0c, u32::from(eff.rpm_min));
+        le::idx::put_u32(obj, 0x10, u32::from(eff.rpm_max));
+        le::idx::put_u32(obj, 0x14, pct_to_ufxp16_16(eff.pwm_min_pct));
+        le::idx::put_u32(obj, 0x18, pct_to_ufxp16_16(eff.pwm_max_pct));
+        le::idx::put_u32(obj, 0x1c, c.pwm_period);
+        le::idx::put_u32(obj, 0x20, c.therm_ref);
+        le::idx::put_u32(obj, 0x24, 0x0001_0000);
         let hold_ticks = ((u64::from(c.max_fan_hold_ms) * 1_000_000) >> 10) as u32;
-        write_u32(obj, 0x28, hold_ticks);
-        write_u32(obj, 0x30, PWM_SOURCE_SCI_FAN);
-        obj[0x34] = core::hint::black_box(u8::from(c.pwm_inverted));
-        write_u32(obj, 0x38, u32::from(c.prop_gain));
+        le::idx::put_u32(obj, 0x28, hold_ticks);
+        le::idx::put_u32(obj, 0x30, PWM_SOURCE_SCI_FAN);
+        obj[0x34] = u8::from(c.pwm_inverted);
+        le::idx::put_u32(obj, 0x38, u32::from(c.prop_gain));
         Ok(())
     }
 
@@ -670,19 +636,19 @@ impl FanTables {
         if out.len() != POLICY_GROUP_BYTES {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        zero_fill(out);
+        le::idx::zero(out);
         write_boardobjgrp_e32_header(out, CLASS_POLICY, 1, 1);
-        out[1] = core::hint::black_box(0xff);
-        out[0x0c] = core::hint::black_box(1);
+        out[1] = 0xff;
+        out[0x0c] = 1;
 
         let p = &self.policy;
         let eff = self.effective_curve();
 
         let obj = &mut out[POLICY_HEADER_BYTES..POLICY_HEADER_BYTES + POLICY_OBJECT_BYTES];
-        obj[0x00] = core::hint::black_box(p.policy_type);
-        obj[0x05] = core::hint::black_box(0xff);
-        obj[0x06] = core::hint::black_box(p.cooler_idx);
-        write_u16(obj, 0x08, p.sampling_period_ms);
+        obj[0x00] = p.policy_type;
+        obj[0x05] = 0xff;
+        obj[0x06] = p.cooler_idx;
+        le::idx::put_u16(obj, 0x08, p.sampling_period_ms);
         let (iir_gain_min, iir_lt_ratio, width_lower, width_upper) = if eff.responsive_iir {
             let gain_min = p.iir_gain_min.max(CUSTOM_IIR_GAIN_MIN).min(p.iir_gain_max);
             let v_lo = sfxp11_5_to_24_8(p.iir_filter_width_lower);
@@ -709,21 +675,21 @@ impl FanTables {
                 sfxp11_5_to_24_8(p.iir_filter_width_upper),
             )
         };
-        write_u32(obj, 0x10, u32::from(iir_gain_min));
-        write_u32(obj, 0x14, u32::from(p.iir_gain_max));
-        write_u32(obj, 0x18, u32::from(p.iir_gain_short_term));
-        obj[0x1c] = core::hint::black_box(iir_lt_ratio);
-        obj[0x1d] = core::hint::black_box(p.iir_filter_power);
-        write_i32(obj, 0x20, width_lower);
-        write_i32(obj, 0x24, width_upper);
-        write_i32(obj, 0x28, eff.tj_mid_24_8);
-        write_u32(obj, 0x2c, eff.pwm_mid_16_16);
-        write_u32(obj, 0x30, eff.rpm_mid);
-        write_u32(obj, 0x34, eff.pwm_slope0_8_24);
-        write_u32(obj, 0x38, eff.rpm_slope0_24_8);
-        write_u32(obj, 0x3c, eff.pwm_slope1_8_24);
-        write_u32(obj, 0x40, eff.rpm_slope1_24_8);
-        obj[0x60] = core::hint::black_box(p.fan_stop_power_topology_idx);
+        le::idx::put_u32(obj, 0x10, u32::from(iir_gain_min));
+        le::idx::put_u32(obj, 0x14, u32::from(p.iir_gain_max));
+        le::idx::put_u32(obj, 0x18, u32::from(p.iir_gain_short_term));
+        obj[0x1c] = iir_lt_ratio;
+        obj[0x1d] = p.iir_filter_power;
+        le::idx::put_u32(obj, 0x20, width_lower as u32);
+        le::idx::put_u32(obj, 0x24, width_upper as u32);
+        le::idx::put_u32(obj, 0x28, eff.tj_mid_24_8 as u32);
+        le::idx::put_u32(obj, 0x2c, eff.pwm_mid_16_16);
+        le::idx::put_u32(obj, 0x30, eff.rpm_mid);
+        le::idx::put_u32(obj, 0x34, eff.pwm_slope0_8_24);
+        le::idx::put_u32(obj, 0x38, eff.rpm_slope0_24_8);
+        le::idx::put_u32(obj, 0x3c, eff.pwm_slope1_8_24);
+        le::idx::put_u32(obj, 0x40, eff.rpm_slope1_24_8);
+        obj[0x60] = p.fan_stop_power_topology_idx;
         Ok(())
     }
 }
@@ -926,21 +892,21 @@ impl EffectiveCurve {
     /// Populates `out` with an ABI-stable summary of this effective curve for dmesg/hwmon.
     #[inline(never)]
     pub fn fill_summary_info(&self, user_curve: Option<&FanCurve>, out: &mut FanCurveInfo) {
-        out.is_custom = core::hint::black_box(u8::from(self.is_custom));
-        out.pwm_min_pct = core::hint::black_box(self.pwm_min_pct);
-        out.pwm_max_pct = core::hint::black_box(self.pwm_max_pct);
-        out.pwm_mid_pct = core::hint::black_box(ufxp16_16_to_pct_round(self.pwm_mid_16_16));
-        out.rpm_min = core::hint::black_box(self.rpm_min);
-        out.rpm_max = core::hint::black_box(self.rpm_max);
-        out.rpm_mid = core::hint::black_box(self.rpm_mid.min(u32::from(u16::MAX)) as u16);
+        out.is_custom = u8::from(self.is_custom);
+        out.pwm_min_pct = self.pwm_min_pct;
+        out.pwm_max_pct = self.pwm_max_pct;
+        out.pwm_mid_pct = ufxp16_16_to_pct_round(self.pwm_mid_16_16);
+        out.rpm_min = self.rpm_min;
+        out.rpm_max = self.rpm_max;
+        out.rpm_mid = self.rpm_mid.min(u32::from(u16::MAX)) as u16;
         let tj_c10 = ((i64::from(self.tj_mid_24_8) * 10 + 128) >> 8)
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        out.tj_mid_c10 = core::hint::black_box(tj_c10);
+        out.tj_mid_c10 = tj_c10;
         // pwm_slope is SFXP8.24 (fraction/C << 24); * 10000 >> 24 yields hundredths of %/C.
         let s0_c100 = ((u64::from(self.pwm_slope0_8_24) * 10_000 + (1u64 << 23)) >> 24) as u32;
         let s1_c100 = ((u64::from(self.pwm_slope1_8_24) * 10_000 + (1u64 << 23)) >> 24) as u32;
-        out.pwm_slope0_c100 = core::hint::black_box(s0_c100);
-        out.pwm_slope1_c100 = core::hint::black_box(s1_c100);
+        out.pwm_slope0_c100 = s0_c100;
+        out.pwm_slope1_c100 = s1_c100;
 
         let mut temps = [0u8; FAN_CURVE_SUMMARY_SAMPLES];
         let mut count = 0usize;
@@ -984,12 +950,12 @@ impl EffectiveCurve {
         while k < FAN_CURVE_SUMMARY_SAMPLES {
             let t = if k < count { temps[k] } else { 0 };
             let p = if k < count { self.eval_pwm_pct(t) } else { 0 };
-            out.sample_temps[k] = core::hint::black_box(t);
-            out.sample_pwms[k] = core::hint::black_box(p);
+            out.sample_temps[k] = t;
+            out.sample_pwms[k] = p;
             k += 1;
         }
-        out.sample_count = core::hint::black_box(count as u8);
-        out._pad = core::hint::black_box(0);
+        out.sample_count = count as u8;
+        out._pad = 0;
     }
 }
 
@@ -1799,24 +1765,27 @@ mod tests {
         tables.serialize_cooler(&mut cooler).unwrap();
         assert_eq!(cooler[0x17], 4);
         assert_eq!(cooler[0x18], 12);
-        assert_eq!(le32(&cooler, 0x1c), 800);
-        assert_eq!(le32(&cooler, 0x20), 3000);
-        assert_eq!(le32(&cooler, 0x24), pct_to_ufxp16_16(20));
-        assert_eq!(le32(&cooler, 0x28), pct_to_ufxp16_16(95));
-        assert_eq!(le32(&cooler, 0x30), 0x58);
-        assert_eq!(le32(&cooler, 0x38), ((3000u64 * 1_000_000) >> 10) as u32);
+        assert_eq!(le::idx::u32(&cooler, 0x1c), 800);
+        assert_eq!(le::idx::u32(&cooler, 0x20), 3000);
+        assert_eq!(le::idx::u32(&cooler, 0x24), pct_to_ufxp16_16(20));
+        assert_eq!(le::idx::u32(&cooler, 0x28), pct_to_ufxp16_16(95));
+        assert_eq!(le::idx::u32(&cooler, 0x30), 0x58);
+        assert_eq!(
+            le::idx::u32(&cooler, 0x38),
+            ((3000u64 * 1_000_000) >> 10) as u32
+        );
         assert_eq!(cooler[0x44], 0);
-        assert_eq!(le32(&cooler, 0x48), 0x0800);
+        assert_eq!(le::idx::u32(&cooler, 0x48), 0x0800);
 
         let mut policy = std::vec![0u8; POLICY_GROUP_BYTES];
         tables.serialize_policy(&mut policy).unwrap();
-        assert_eq!(le32(&policy, 0x38), (70u32) << 8);
-        assert_eq!(le32(&policy, 0x3c), 0x8000);
-        assert_eq!(le32(&policy, 0x40), 2000);
+        assert_eq!(le::idx::u32(&policy, 0x38), (70u32) << 8);
+        assert_eq!(le::idx::u32(&policy, 0x3c), 0x8000);
+        assert_eq!(le::idx::u32(&policy, 0x40), 2000);
         // (2000 - 800) / (70 - 40) = 40 RPM/C -> 40 * 256 = 0x2800
-        assert_eq!(le32(&policy, 0x48), 40 << 8);
+        assert_eq!(le::idx::u32(&policy, 0x48), 40 << 8);
         // (3000 - 2000) / (85 - 70) = 66.6667 RPM/C -> round(66.6667 * 256) = 17067 = 0x42ab
-        assert_eq!(le32(&policy, 0x50), 0x42ab);
+        assert_eq!(le::idx::u32(&policy, 0x50), 0x42ab);
     }
 
     /// Exact Fan Cooler Table v1.0 bytes from ASUS GTX 1080 Ti (`1043:85f1`, VBIOS `86.02.39.00.54`).
@@ -1868,17 +1837,17 @@ mod tests {
 
         let mut cooler = std::vec![0xaa; COOLER_GROUP_BYTES];
         tables.serialize_cooler(&mut cooler).unwrap();
-        assert_eq!(le32(&cooler, 0x20), 3650);
-        assert_eq!(le32(&cooler, 0x2c), 1000);
-        assert_eq!(le32(&cooler, 0x30), EXPECTED_THERM_REF);
+        assert_eq!(le::idx::u32(&cooler, 0x20), 3650);
+        assert_eq!(le::idx::u32(&cooler, 0x2c), 1000);
+        assert_eq!(le::idx::u32(&cooler, 0x30), EXPECTED_THERM_REF);
         assert_eq!(cooler[0x44], 1);
-        assert_eq!(le32(&cooler, 0x48), 0x0b85);
+        assert_eq!(le::idx::u32(&cooler, 0x48), 0x0b85);
 
         let mut policy = std::vec![0xaa; POLICY_GROUP_BYTES];
         tables.serialize_policy(&mut policy).unwrap();
-        assert_eq!(le32(&policy, 0x38), 56 << 8);
-        assert_eq!(le32(&policy, 0x3c), pct_to_ufxp16_16(36));
-        assert_eq!(le32(&policy, 0x40), 850);
+        assert_eq!(le::idx::u32(&policy, 0x38), 56 << 8);
+        assert_eq!(le::idx::u32(&policy, 0x3c), pct_to_ufxp16_16(36));
+        assert_eq!(le::idx::u32(&policy, 0x40), 850);
         let pwm_mid = pct_to_ufxp16_16(36);
         let pwm_high = pct_to_ufxp16_16(48);
         let expected_pwm_slope0 = ((((u64::from(pwm_mid) << 8) + 256) / 512) as u32) << 8;
@@ -1886,10 +1855,10 @@ mod tests {
             ((((u64::from(pwm_high - pwm_mid) << 8) + 1792) / 3584) as u32) << 8;
         let expected_rpm_slope0 = (((850u64 << 16) + 256) / 512) as u32;
         let expected_rpm_slope1 = (((850u64 << 16) + 1792) / 3584) as u32;
-        assert_eq!(le32(&policy, 0x44), expected_pwm_slope0);
-        assert_eq!(le32(&policy, 0x48), expected_rpm_slope0);
-        assert_eq!(le32(&policy, 0x4c), expected_pwm_slope1);
-        assert_eq!(le32(&policy, 0x50), expected_rpm_slope1);
+        assert_eq!(le::idx::u32(&policy, 0x44), expected_pwm_slope0);
+        assert_eq!(le::idx::u32(&policy, 0x48), expected_rpm_slope0);
+        assert_eq!(le::idx::u32(&policy, 0x4c), expected_pwm_slope1);
+        assert_eq!(le::idx::u32(&policy, 0x50), expected_rpm_slope1);
         assert_eq!(policy[0x70], 0xff);
         assert!(policy[0x71..].iter().all(|&b| b == 0));
 
@@ -1903,7 +1872,7 @@ mod tests {
         .unwrap();
         assert_eq!(tables_1080.cooler.pwm_period, 1080);
         tables_1080.serialize_cooler(&mut cooler).unwrap();
-        assert_eq!(le32(&cooler, 0x2c), 1080);
+        assert_eq!(le::idx::u32(&cooler, 0x2c), 1080);
     }
 
     #[test]
@@ -2294,29 +2263,44 @@ mod tests {
         merged.serialize_cooler(&mut cooler).unwrap();
         merged.serialize_policy(&mut policy).unwrap();
 
-        assert_eq!(le32(&cooler, 0x1c), u32::from(eff.rpm_min));
-        assert_eq!(le32(&cooler, 0x20), u32::from(eff.rpm_max));
-        assert_eq!(le32(&cooler, 0x24), pct_to_ufxp16_16(eff.pwm_min_pct));
-        assert_eq!(le32(&cooler, 0x28), pct_to_ufxp16_16(eff.pwm_max_pct));
-        assert_eq!(le32(&cooler, 0x2c), 1000); // pwm_period untouched
-        assert_eq!(le32(&cooler, 0x30), EXPECTED_THERM_REF); // therm_ref untouched
-        assert_eq!(le32(&cooler, 0x38), ((5000u64 * 1_000_000) >> 10) as u32); // max_fan_hold untouched
-        assert_eq!(le32(&cooler, 0x48), 0x0b85); // prop_gain untouched
+        assert_eq!(le::idx::u32(&cooler, 0x1c), u32::from(eff.rpm_min));
+        assert_eq!(le::idx::u32(&cooler, 0x20), u32::from(eff.rpm_max));
+        assert_eq!(
+            le::idx::u32(&cooler, 0x24),
+            pct_to_ufxp16_16(eff.pwm_min_pct)
+        );
+        assert_eq!(
+            le::idx::u32(&cooler, 0x28),
+            pct_to_ufxp16_16(eff.pwm_max_pct)
+        );
+        assert_eq!(le::idx::u32(&cooler, 0x2c), 1000); // pwm_period untouched
+        assert_eq!(le::idx::u32(&cooler, 0x30), EXPECTED_THERM_REF); // therm_ref untouched
+        assert_eq!(
+            le::idx::u32(&cooler, 0x38),
+            ((5000u64 * 1_000_000) >> 10) as u32
+        ); // max_fan_hold untouched
+        assert_eq!(le::idx::u32(&cooler, 0x48), 0x0b85); // prop_gain untouched
 
-        assert_eq!(le32(&policy, 0x20), u32::from(CUSTOM_IIR_GAIN_MIN));
-        assert_eq!(le32(&policy, 0x24), 0xffbe);
-        assert_eq!(le32(&policy, 0x28), 0x2b23);
+        assert_eq!(le::idx::u32(&policy, 0x20), u32::from(CUSTOM_IIR_GAIN_MIN));
+        assert_eq!(le::idx::u32(&policy, 0x24), 0xffbe);
+        assert_eq!(le::idx::u32(&policy, 0x28), 0x2b23);
         assert_eq!(policy[0x2c], CUSTOM_IIR_LONG_TERM_SAMPLING_RATIO);
         assert_eq!(policy[0x2d], 1);
-        assert_eq!(le32(&policy, 0x30), CUSTOM_IIR_WIDTH_LOWER_24_8 as u32);
-        assert_eq!(le32(&policy, 0x34), CUSTOM_IIR_WIDTH_UPPER_24_8 as u32);
-        assert_eq!(le32(&policy, 0x38), eff.tj_mid_24_8 as u32);
-        assert_eq!(le32(&policy, 0x3c), eff.pwm_mid_16_16);
-        assert_eq!(le32(&policy, 0x40), eff.rpm_mid);
-        assert_eq!(le32(&policy, 0x44), eff.pwm_slope0_8_24);
-        assert_eq!(le32(&policy, 0x48), eff.rpm_slope0_24_8);
-        assert_eq!(le32(&policy, 0x4c), eff.pwm_slope1_8_24);
-        assert_eq!(le32(&policy, 0x50), eff.rpm_slope1_24_8);
+        assert_eq!(
+            le::idx::u32(&policy, 0x30),
+            CUSTOM_IIR_WIDTH_LOWER_24_8 as u32
+        );
+        assert_eq!(
+            le::idx::u32(&policy, 0x34),
+            CUSTOM_IIR_WIDTH_UPPER_24_8 as u32
+        );
+        assert_eq!(le::idx::u32(&policy, 0x38), eff.tj_mid_24_8 as u32);
+        assert_eq!(le::idx::u32(&policy, 0x3c), eff.pwm_mid_16_16);
+        assert_eq!(le::idx::u32(&policy, 0x40), eff.rpm_mid);
+        assert_eq!(le::idx::u32(&policy, 0x44), eff.pwm_slope0_8_24);
+        assert_eq!(le::idx::u32(&policy, 0x48), eff.rpm_slope0_24_8);
+        assert_eq!(le::idx::u32(&policy, 0x4c), eff.pwm_slope1_8_24);
+        assert_eq!(le::idx::u32(&policy, 0x50), eff.rpm_slope1_24_8);
         assert_eq!(policy[0x70], 0xff); // fan_stop_power_topology_idx untouched
 
         // A curve strictly below VBIOS everywhere keeps exact VBIOS payloads byte-for-byte.
@@ -2396,20 +2380,20 @@ mod tests {
 
         let mut vbios_pol = std::vec![0u8; POLICY_GROUP_BYTES];
         tables.serialize_policy(&mut vbios_pol).unwrap();
-        assert_eq!(le32(&vbios_pol, 0x20), 0x42);
-        assert_eq!(le32(&vbios_pol, 0x24), 0x1000);
+        assert_eq!(le::idx::u32(&vbios_pol, 0x20), 0x42);
+        assert_eq!(le::idx::u32(&vbios_pol, 0x24), 0x1000);
         assert_eq!(vbios_pol[0x2c], 10);
-        assert_eq!(le32(&vbios_pol, 0x30), 0x0100);
-        assert_eq!(le32(&vbios_pol, 0x34), 0x0200);
+        assert_eq!(le::idx::u32(&vbios_pol, 0x30), 0x0100);
+        assert_eq!(le::idx::u32(&vbios_pol, 0x34), 0x0200);
 
         let curve = FanCurve::parse("50:30,82:100").unwrap();
         let merged = tables.with_custom_curve(&curve);
         let mut custom_pol = std::vec![0u8; POLICY_GROUP_BYTES];
         merged.serialize_policy(&mut custom_pol).unwrap();
-        assert_eq!(le32(&custom_pol, 0x20), 0x1000);
-        assert_eq!(le32(&custom_pol, 0x24), 0x1000);
+        assert_eq!(le::idx::u32(&custom_pol, 0x20), 0x1000);
+        assert_eq!(le::idx::u32(&custom_pol, 0x24), 0x1000);
         assert_eq!(custom_pol[0x2c], 1);
-        assert_eq!(le32(&custom_pol, 0x30), 0x0080);
-        assert_eq!(le32(&custom_pol, 0x34), 0x0200);
+        assert_eq!(le::idx::u32(&custom_pol, 0x30), 0x0080);
+        assert_eq!(le::idx::u32(&custom_pol, 0x34), 0x0200);
     }
 }

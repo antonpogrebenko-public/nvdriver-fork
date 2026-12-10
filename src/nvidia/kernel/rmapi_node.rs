@@ -38,6 +38,13 @@ const EBUSY: i32 = -16;
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 
+// Kernel C functions called from more than one function in this file, declared once
+// (AGENTS.md section 4). New callers use these; do not re-declare them inside a function.
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+}
+
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
 
@@ -2717,7 +2724,6 @@ pub(crate) fn gp10x_publish_fan_curve(
     #[cfg(not(test))]
     unsafe {
         unsafe extern "C" {
-            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_hwmon_set_fan_curve(
                 gpu_id: u32,
                 info: *const nv_rs_core::gpu::gp10x_fan::FanCurveInfo,
@@ -2935,14 +2941,6 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_bringup_note(pci, 0x4c47_0213, rd(0x00_e720));
                         nv_rs_bringup_note(pci, 0x4c47_0214, rd(0x00_e728));
                         nv_rs_bringup_note(pci, 0x4c47_0217, rd(0x10_eb14));
-                        unsafe extern "C" {
-                            fn nv_rs_hwmon_set_limits(
-                                gpu_id: u32,
-                                power_cap_mw: u32,
-                                temp_max_c: u32,
-                                temp_crit_c: u32,
-                            );
-                        }
                         nv_rs_hwmon_set_limits(
                             gpu_id,
                             0,

@@ -6,6 +6,7 @@
 //! registers.
 
 use crate::gpu::registers::RegisterIo;
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 /// GM107+ PGC6 SCI PWM period/config register (bits 12:0 = period; GP102 = 0x3e8).
@@ -64,13 +65,19 @@ pub fn decode_gt215_tach_rpm(ctrl_reg: u32, count_reg: u32) -> Option<u32> {
 
 /// Reads DCB GPIO v4.1 table from BAR0 PROM (`0x300000`) to check whether the
 /// fan PWM output (`DCB_GPIO_FAN = 0x09`) is active-low (`log[0] & 1 != 0`).
+///
+/// This walks the same DCB to GPIO table chain as `gp10x_fan::dcb_gpio_entries` and is kept
+/// apart from it on purpose: it runs at runtime activation with only BAR0 word reads (no ROM image in
+/// memory), accepts GPIO entries longer than 5 bytes and returns `None` where the fan-table
+/// builder refuses with `FanRefusal::DcbGpio`. Sharing one walker would change which boards
+/// each path accepts.
 pub fn dcb_fan_pwm_inverted_from_prom(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
     const PROM_BASE: u64 = 0x30_0000;
     let mut rd_u8 = |off: u32| -> u8 {
         let w = rd32(PROM_BASE + u64::from(off & !3));
         ((w >> ((off & 3) * 8)) & 0xff) as u8
     };
-    let dcb_off = u32::from(u16::from_le_bytes([rd_u8(0x36), rd_u8(0x37)]));
+    let dcb_off = u32::from(le::u16(&[rd_u8(0x36), rd_u8(0x37)], 0));
     if dcb_off == 0 || dcb_off > 0x1_0000 {
         return None;
     }
@@ -83,10 +90,7 @@ pub fn dcb_fan_pwm_inverted_from_prom(mut rd32: impl FnMut(u64) -> u32) -> Optio
     {
         return None;
     }
-    let gpio_off = u32::from(u16::from_le_bytes([
-        rd_u8(dcb_off + 0x0a),
-        rd_u8(dcb_off + 0x0b),
-    ]));
+    let gpio_off = u32::from(le::u16(&[rd_u8(dcb_off + 0x0a), rd_u8(dcb_off + 0x0b)], 0));
     if gpio_off == 0 || gpio_off > 0x1_0000 {
         return None;
     }
