@@ -180,7 +180,7 @@ bool nv_rs_runtime_engines(void) { return runtime_engines; }
 
 static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
-MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock control for CUDA boost");
+MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable signed-PMU runtime clock control (CUDA boost) on GP107 and GP102 (GTX 1080 Ti); 0 keeps boot clocks and starts the runtime without clock control");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);

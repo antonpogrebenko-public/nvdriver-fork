@@ -2559,7 +2559,9 @@ fn try_gp107_runtime_clock(
     unsafe extern "C" {
         fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
     }
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 && !unsafe { nv_rs_gp107_pmu_runtime_clock_control() } {
+    // Applies to every chip routed here (GP102 and GP107), not only GP107: with it off the
+    // runtime starts on the no-clock path and the card stays at its boot clocks.
+    if !unsafe { nv_rs_gp107_pmu_runtime_clock_control() } {
         return Ok(false);
     }
     let pci = lease.pci_token();
