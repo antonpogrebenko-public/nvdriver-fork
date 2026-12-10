@@ -581,19 +581,29 @@ impl FanTables {
     /// that stays at or above `max(vbios(T), custom(T))` for both PWM and RPM at every
     /// temperature, clamped to the VBIOS cooler's `[pwm_min_pct, pwm_max_pct]` and
     /// `[rpm_min, rpm_max]`.
+    ///
+    /// The fit samples and validates `0..=MAX_SAMPLE_C` only. A VBIOS policy with a knot
+    /// above that horizon could be undercut there, so for such a table nothing is applied:
+    /// the VBIOS curve stays and `false` is returned.
     #[inline(never)]
-    pub fn apply_custom_curve(&mut self, curve: &FanCurve) {
+    pub fn apply_custom_curve(&mut self, curve: &FanCurve) -> bool {
         let vbios = self.vbios_curve();
         let vbios_knots = [
             sfxp11_5_to_24_8(self.policy.tj_low),
             sfxp11_5_to_24_8(self.policy.tj_mid),
             sfxp11_5_to_24_8(self.policy.tj_high),
         ];
+        // The knots are ordered (`parse_policy`), so the last one decides.
+        if vbios_knots[2] > (MAX_SAMPLE_C << 8) {
+            return false;
+        }
         let eff = merge_custom_with_vbios(&vbios, &vbios_knots, curve);
         self.custom_override = Some(eff);
+        true
     }
 
-    /// Returns a copy of `self` with `curve` merged in.
+    /// Returns a copy of `self` with `curve` merged in (unchanged when
+    /// [`Self::apply_custom_curve`] refuses).
     pub fn with_custom_curve(&self, curve: &FanCurve) -> Self {
         let mut out = *self;
         out.apply_custom_curve(curve);
@@ -975,13 +985,15 @@ impl EffectiveCurve {
     }
 }
 
+/// Highest temperature (°C) the custom-curve fit samples and validates.
+const MAX_SAMPLE_C: i32 = 120;
+
 #[inline(never)]
 fn merge_custom_with_vbios(
     vbios: &EffectiveCurve,
     vbios_knots: &[i32; 3],
     curve: &FanCurve,
 ) -> EffectiveCurve {
-    const MAX_SAMPLE_C: i32 = 120;
     const MAX_PWM_SLOPE_16_16: u64 = 0x0001_0000;
 
     let user_pwm =
@@ -2417,6 +2429,44 @@ mod tests {
         assert_eq!(steep.eval_pwm_16_16(76 << 8, 25, 85), pct_to_ufxp16_16(85));
         assert_eq!(steep.eval_pwm_16_16(30 << 8, 25, 85), pct_to_ufxp16_16(25));
         assert_dominates_vbios_and_user(&tables, &steep);
+    }
+
+    #[test]
+    fn custom_curve_is_refused_when_a_vbios_knot_lies_above_the_fit_horizon() {
+        let curve = FanCurve::parse("50:30,82:100").unwrap();
+        let tables_with_knots = |low_c: i16, mid_c: i16, high_c: i16| {
+            let mut policy_tbl = std::vec::Vec::from(OUR_VBIOS_POLICY_TABLE);
+            for (off, c) in [(0x15, low_c), (0x19, mid_c), (0x1d, high_c)] {
+                policy_tbl[5 + off..5 + off + 2].copy_from_slice(&(c * 32).to_le_bytes());
+            }
+            let rom = build_synthetic_rom(&OUR_VBIOS_COOLER_TABLE, &policy_tbl, &OUR_GPIO_ENTRIES);
+            FanTables::from_rom(
+                &rom,
+                PCI_ID_GTX_1080_TI,
+                EXPECTED_PWM_CONFIG,
+                EXPECTED_THERM_REF,
+            )
+            .unwrap()
+        };
+
+        // Knots at 119/121/122 C: the fit would not see the last two.
+        let mut above = tables_with_knots(119, 121, 122);
+        let vbios = above.effective_curve();
+        assert!(!above.apply_custom_curve(&curve));
+        assert_eq!(above.effective_curve(), vbios);
+        assert!(!above.effective_curve().is_custom);
+        let mut want = std::vec![0u8; POLICY_GROUP_BYTES];
+        let mut got = std::vec![0u8; POLICY_GROUP_BYTES];
+        tables_with_knots(119, 121, 122)
+            .serialize_policy(&mut want)
+            .unwrap();
+        above.serialize_policy(&mut got).unwrap();
+        assert_eq!(got, want);
+
+        // The last knot exactly on the horizon is still fitted.
+        let mut on = tables_with_knots(100, 110, 120);
+        assert!(on.apply_custom_curve(&curve));
+        assert!(on.effective_curve().is_custom);
     }
 
     #[test]

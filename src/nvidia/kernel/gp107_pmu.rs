@@ -593,8 +593,13 @@ impl BoardGroups {
         };
         let pci = io.aperture.guard.pci_token();
         let applied_curve = match crate::adapter_start::effective_gp10x_fan_curve(pci) {
+            // Refused for a VBIOS policy with a knot above the fit horizon: the VBIOS curve
+            // is uploaded and reported as such.
+            Ok(Some(curve)) if !tables.apply_custom_curve(&curve) => {
+                io.note(0x4c47_0234, 0);
+                None
+            }
             Ok(Some(curve)) => {
-                tables.apply_custom_curve(&curve);
                 let eff = tables.effective_curve();
                 let tj_mid_c = ((eff.tj_mid_24_8 + 128) >> 8).clamp(0, 255) as u32;
                 let mid_pct = eff.eval_pwm_pct(tj_mid_c as u8);
