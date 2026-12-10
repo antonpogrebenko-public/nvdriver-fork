@@ -5832,5 +5832,63 @@ fn managed_gpu_ptes_stay_without_gpu_fault_servicing() {
             unmapped("managed_unmap_gpu 101 40000000 40000")
         );
         assert_eq!(last_prefetch(&file), vec![Some(ProcessorId::Cpu)]);
+
+        // UVM_SET_RANGE_GROUP into a non-migratable group whose range prefers the CPU. Back on
+        // the GPU first, so the recorded policy shows the move.
+        put64(&mut mig, 0, 0x4000_0000);
+        put64(&mut mig, 8, 0x4_0000);
+        assert_eq!(run(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut mig), 0);
+        assert!(matches!(
+            last_prefetch(&file)[..],
+            [Some(ProcessorId::Gpu(_))]
+        ));
+        let mut pinned = vec![0u8; 0x10];
+        assert_eq!(
+            run(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_CREATE_RANGE_GROUP,
+                &mut pinned
+            ),
+            0
+        );
+        let pinned_id = u64::from_le_bytes(pinned[..8].try_into().unwrap());
+        let mut prevent = vec![0u8; 0x110];
+        put64(&mut prevent, 0, pinned_id);
+        put64(&mut prevent, 0x100, 1);
+        assert_eq!(
+            run(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS,
+                &mut prevent
+            ),
+            0
+        );
+        let mut prefer = vec![0u8; 0x28];
+        put64(&mut prefer, 0, 0x4000_0000);
+        put64(&mut prefer, 8, 0x4_0000);
+        prefer[16..32].copy_from_slice(&CPU_UUID);
+        put32(&mut prefer, 32, u32::MAX);
+        assert_eq!(
+            run(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_SET_PREFERRED_LOCATION,
+                &mut prefer
+            ),
+            0
+        );
+        let _ = mock.taken();
+        put64(&mut set, 0, pinned_id);
+        assert_eq!(
+            run(&mut file, &mut mock, ioctl::UVM_SET_RANGE_GROUP, &mut set),
+            0
+        );
+        assert_eq!(
+            mock.taken(),
+            unmapped("managed_unmap_gpu 101 40000000 40000")
+        );
+        assert_eq!(last_prefetch(&file), vec![Some(ProcessorId::Cpu)]);
     }
 }
