@@ -1751,6 +1751,10 @@ impl Session {
         )?;
         drop(pch_buf);
 
+        // Before PMGR_LOAD: nothing that can fail without a PMU reply may sit between the
+        // load and the code that unloads again.
+        let mut status_buf = ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let mut load = gp10x_boost3::build_pmgr_load_rpc();
         let status = transport.execute(io, &mut load)?;
         io.note(0x4c47_0273, status.0);
@@ -1758,20 +1762,19 @@ impl Session {
             return Err(status);
         }
 
-        let mut status_buf = ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
-            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
-        match Self::query_pmgr_power_mw(io, transport, ina, &mut status_buf, false, None) {
-            Ok(Some(mw)) => Ok((status_buf, mw)),
-            Ok(None) => {
-                let _ = Self::unload_pmgr_power(io, transport);
-                Err(INVALID_STATE)
-            }
-            Err(err) => {
-                if !transport.has_failed() {
-                    let _ = Self::unload_pmgr_power(io, transport);
-                }
-                Err(err)
-            }
+        let queried = Self::query_pmgr_power_mw(io, transport, ina, &mut status_buf, false, None);
+        if let Ok(Some(mw)) = queried {
+            return Ok((status_buf, mw));
+        }
+        Self::unload_pmgr_if_alive(io, transport);
+        Err(queried.err().unwrap_or(INVALID_STATE))
+    }
+
+    /// Gives PMGR (and its INA3221 polling) back when nothing will own it. A dead transport
+    /// cannot carry the request; the PMU is then reset on stop.
+    fn unload_pmgr_if_alive(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) {
+        if !transport.has_failed() {
+            let _ = Self::unload_pmgr_power(io, transport);
         }
     }
 
@@ -1880,7 +1883,35 @@ impl Session {
             }
         };
         io.note(0x4c47_0261, idle_power_mw);
+        // PMGR is loaded from here on: every exit without a Boost3Box unloads it again.
+        let ready = Self::init_boost3_with_pmgr(
+            io,
+            transport,
+            tables,
+            status,
+            rated_peak,
+            cfg,
+            pmgr_status,
+            idle_power_mw,
+        );
+        if !matches!(ready, Ok(Some(_))) {
+            Self::unload_pmgr_if_alive(io, transport);
+        }
+        ready
+    }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn init_boost3_with_pmgr(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        tables: &ClockTables<'_>,
+        status: ImageBuffer,
+        rated_peak: OperatingPoint,
+        cfg: gp10x_boost3::Boost3VbiosConfig,
+        pmgr_status: ImageBuffer,
+        idle_power_mw: u32,
+    ) -> Result<Option<(Boost3Box, Boost3FirstSample)>, NvStatus> {
         let mut vfe_set_buf = ImageBuffer::allocate(gp10x_boost3::VFE_MONITOR_SET_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let set_arr: &mut [u8; gp10x_boost3::VFE_MONITOR_SET_BYTES] =
@@ -1889,9 +1920,6 @@ impl Session {
         let set_status = transport.execute(io, set_arr)?;
         if set_status != NvStatus::OK {
             io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::PmuVfeMonitor as u32);
-            if !transport.has_failed() {
-                let _ = Self::unload_pmgr_power(io, transport);
-            }
             return if transport.has_failed() { Err(set_status) } else { Ok(None) };
         }
         drop(vfe_set_buf);
@@ -1902,14 +1930,10 @@ impl Session {
             Ok(Some(uv)) => uv,
             Ok(None) => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::PmuVfeMonitor as u32);
-                let _ = Self::unload_pmgr_power(io, transport);
                 return Ok(None);
             }
             Err(err) => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::PmuVfeMonitor as u32);
-                if !transport.has_failed() {
-                    let _ = Self::unload_pmgr_power(io, transport);
-                }
                 return if transport.has_failed() { Err(err) } else { Ok(None) };
             }
         };
@@ -1931,7 +1955,6 @@ impl Session {
             Ok(n) if n > ladder.rated_idx() + 1 => n,
             _ => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::LadderBuild as u32);
-                let _ = Self::unload_pmgr_power(io, transport);
                 return Ok(None);
             }
         };
@@ -2040,6 +2063,7 @@ impl Session {
         } else {
             (None, None)
         };
+        let pmgr_loaded = boost3.is_some();
         let clock = RuntimeClock::allocate(
             tables.fll,
             tables.rom,
@@ -2051,6 +2075,10 @@ impl Session {
             thermal_hard_latched,
             boost3,
         );
+        if clock.is_err() && pmgr_loaded {
+            // The Boost3 state went down with the failed allocation; nothing else owns PMGR.
+            Self::unload_pmgr_if_alive(io, transport);
+        }
         if board.gp102 {
             let pci = io.aperture.guard.pci_token();
             if clock.is_ok() {
@@ -2111,8 +2139,8 @@ impl Session {
         hardware.report_new_mclk_latch(pci, latched_before);
         crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
         crate::rmapi_node::gp10x_clear_vid_calibration(pci);
-        if hardware.boost3.is_some() && !self.transport.has_failed() {
-            let _ = Self::unload_pmgr_power(&mut io, &mut self.transport);
+        if hardware.boost3.is_some() {
+            Self::unload_pmgr_if_alive(&mut io, &mut self.transport);
         }
         let restored = if hardware.mclk_restore_failed {
             // Nothing after this lowers the rail: without a last resort the next owner of
