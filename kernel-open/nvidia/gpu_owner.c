@@ -391,7 +391,12 @@ static unsigned int gp10x_boost3_inject_fault = 0;
 module_param(gp10x_boost3_inject_fault, uint, 0644);
 MODULE_PARM_DESC(gp10x_boost3_inject_fault, "Test-only GP102 Boost 3.0 fault injection (0=off, 1=one-shot PMGR 0xffff, 2=persistent PMGR 0xffff, 3=implausible power, 4=one-shot transition 0x56, 5=one-shot PMGR 0xffff + step-down 0x56)");
 u32 nv_rs_gp10x_boost3_inject_fault(void) { return READ_ONCE(gp10x_boost3_inject_fault); }
-void nv_rs_gp10x_boost3_clear_inject_fault(void) { WRITE_ONCE(gp10x_boost3_inject_fault, 0); }
+/* One-shot modes are taken with a compare-and-swap, so a mode written between the
+ * worker's read and its clear is kept for the next tick instead of being lost. */
+bool nv_rs_gp10x_boost3_consume_inject_fault(u32 observed)
+{
+    return cmpxchg(&gp10x_boost3_inject_fault, observed, 0) == observed;
+}
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)

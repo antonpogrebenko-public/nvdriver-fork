@@ -115,7 +115,7 @@ unsafe extern "C" {
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_gp10x_boost3() -> u32;
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
-    fn nv_rs_gp10x_boost3_clear_inject_fault();
+    fn nv_rs_gp10x_boost3_consume_inject_fault(observed: u32) -> bool;
     fn nv_rs_gp10x_boost3_power_invalid_log(
         pci: *mut c_void,
         bad_mw: u32,
@@ -404,6 +404,12 @@ impl Drop for Boost3Box {
             core::ptr::drop_in_place(self.storage.ptr.as_ptr().cast::<Boost3State>());
         }
     }
+}
+
+/// Takes a one-shot fault-injection mode: true only if the parameter still held `mode`
+/// and this call cleared it. A mode written in between is left for the next tick.
+fn consume_inject_fault(mode: gp10x_boost3::Boost3InjectFault) -> bool {
+    unsafe { nv_rs_gp10x_boost3_consume_inject_fault(mode as u32) }
 }
 
 /// The idle power sample taken while Boost 3.0 was set up, published once the runtime
@@ -1791,11 +1797,11 @@ impl Session {
     ) -> Result<Option<u32>, NvStatus> {
         use pmu_fbq::{Io, Queue};
         if allow_inject {
-            match gp10x_boost3::Boost3InjectFault::from_param(unsafe {
+            let mode = gp10x_boost3::Boost3InjectFault::from_param(unsafe {
                 nv_rs_gp10x_boost3_inject_fault()
-            }) {
-                gp10x_boost3::Boost3InjectFault::PowerRpcOnce => {
-                    unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
+            });
+            match mode {
+                gp10x_boost3::Boost3InjectFault::PowerRpcOnce if consume_inject_fault(mode) => {
                     io.note(0x4c47_0274, pmu_fbq::GENERIC.0);
                     io.note(0x4c47_0276, 0xfe);
                     return Err(pmu_fbq::GENERIC);
@@ -1808,8 +1814,9 @@ impl Session {
                 gp10x_boost3::Boost3InjectFault::PowerImplausible => {
                     return Ok(None);
                 }
-                gp10x_boost3::Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce => {
-                    unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
+                gp10x_boost3::Boost3InjectFault::PowerRpcAndTransitionNotSupportedOnce
+                    if consume_inject_fault(mode) =>
+                {
                     if let Some(flag) = inject_56_out {
                         *flag = true;
                     }
@@ -3237,10 +3244,11 @@ impl ClockHardware {
         }
 
         // Test-only one-shot transition 0x56 fault injection (mode 4).
-        if gp10x_boost3::Boost3InjectFault::from_param(unsafe { nv_rs_gp10x_boost3_inject_fault() })
-            == gp10x_boost3::Boost3InjectFault::TransitionNotSupportedOnce
+        let inject =
+            gp10x_boost3::Boost3InjectFault::from_param(unsafe { nv_rs_gp10x_boost3_inject_fault() });
+        if inject == gp10x_boost3::Boost3InjectFault::TransitionNotSupportedOnce
+            && consume_inject_fault(inject)
         {
-            unsafe { nv_rs_gp10x_boost3_clear_inject_fault() };
             io.note(0x4c47_026f, NvStatus::NOT_SUPPORTED.0);
             if let Some(b3) = self.boost3.as_mut() {
                 let rated_idx = b3.ladder().rated_idx();

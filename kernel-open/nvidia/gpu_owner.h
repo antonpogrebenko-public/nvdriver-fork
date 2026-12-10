@@ -100,7 +100,7 @@ u32 nv_rs_gp10x_boost3(void);
 u32 nv_rs_gp10x_boost3_max_mv(void);
 size_t nv_rs_gp10x_boost3_max_mv_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_gp10x_boost3_inject_fault(void);
-void nv_rs_gp10x_boost3_clear_inject_fault(void);
+bool nv_rs_gp10x_boost3_consume_inject_fault(u32 observed);
 void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw);
 void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,
                                           u32 fallback_mw);
