@@ -974,16 +974,22 @@ fn merge_custom_with_vbios(
     const MAX_SAMPLE_C: i32 = 120;
     const MAX_PWM_SLOPE_16_16: u64 = 0x0001_0000;
 
-    let target_pwm = |t_24_8: i32| -> u32 {
-        let v = vbios.eval_pwm_16_16(t_24_8);
-        let u = curve.eval_pwm_16_16(t_24_8, vbios.pwm_min_pct, vbios.pwm_max_pct);
-        v.max(u)
-    };
+    let user_pwm =
+        |t_24_8: i32| -> u32 { curve.eval_pwm_16_16(t_24_8, vbios.pwm_min_pct, vbios.pwm_max_pct) };
+    let target_pwm = |t_24_8: i32| -> u32 { vbios.eval_pwm_16_16(t_24_8).max(user_pwm(t_24_8)) };
+    // The cooler's linear PWM to RPM map applies only where the user asks for more duty than
+    // the VBIOS curve. Where the VBIOS duty wins, its own RPM target stands: on a board whose
+    // RPM curve lies below that map (ASUS 1043:85f1), mapping the stock duty would count as a
+    // custom excess everywhere and no curve could keep the VBIOS policy.
     let target_rpm = |t_24_8: i32| -> u32 {
         let vr = vbios.eval_rpm(t_24_8);
-        let ur = rpm_for_pwm_16_16(vbios, target_pwm(t_24_8));
-        vr.max(ur)
-            .clamp(u32::from(vbios.rpm_min), u32::from(vbios.rpm_max))
+        let u = user_pwm(t_24_8);
+        if u > vbios.eval_pwm_16_16(t_24_8) {
+            vr.max(rpm_for_pwm_16_16(vbios, u))
+                .clamp(u32::from(vbios.rpm_min), u32::from(vbios.rpm_max))
+        } else {
+            vr
+        }
     };
 
     // Fast path: if the custom curve never exceeds VBIOS PWM or RPM anywhere, preserve exact VBIOS.
@@ -2194,7 +2200,12 @@ mod tests {
 
             let got_rpm = eff.eval_rpm(t);
             let want_vr = vbios.eval_rpm(t);
-            let want_ur = rpm_for_pwm_16_16(&vbios, want_v.max(want_u));
+            // The cooler's PWM to RPM map binds only where the user duty exceeds the VBIOS one.
+            let want_ur = if want_u > want_v {
+                rpm_for_pwm_16_16(&vbios, want_u)
+            } else {
+                want_vr
+            };
             assert!(
                 got_rpm >= want_vr && got_rpm >= want_ur,
                 "RPM dominance violated at {:.1}C: got={} vbios={} target={}",
@@ -2313,6 +2324,23 @@ mod tests {
         let sub_vbios = FanCurve::parse("50:0,84:10,90:50").unwrap();
         let merged_sub = evga.with_custom_curve(&sub_vbios);
         assert_matches_traced(&merged_sub);
+
+        // The same holds on the ASUS table, whose VBIOS RPM curve lies below the cooler's
+        // linear PWM to RPM map (36 % maps to 1315 RPM, the policy asks for 850 RPM there).
+        for spec in ["0:0,105:0", "56:0,84:10,90:40"] {
+            let merged = asus.with_custom_curve(&FanCurve::parse(spec).unwrap());
+            assert!(!merged.effective_curve().responsive_iir, "{spec}");
+            let mut want = std::vec![0u8; POLICY_GROUP_BYTES];
+            let mut got = std::vec![0u8; POLICY_GROUP_BYTES];
+            asus.serialize_policy(&mut want).unwrap();
+            merged.serialize_policy(&mut got).unwrap();
+            assert_eq!(got, want, "ASUS policy changed by sub-stock curve {spec}");
+            let mut want = std::vec![0u8; COOLER_GROUP_BYTES];
+            let mut got = std::vec![0u8; COOLER_GROUP_BYTES];
+            asus.serialize_cooler(&mut want).unwrap();
+            merged.serialize_cooler(&mut got).unwrap();
+            assert_eq!(got, want, "ASUS cooler changed by sub-stock curve {spec}");
+        }
 
         // Summary info includes all user knots in sorted order.
         let mut info = FanCurveInfo::zeroed();
