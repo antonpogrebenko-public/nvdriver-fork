@@ -2137,27 +2137,19 @@ impl Backend for KernelUvmBackend {
             }
         }
         if failed {
-            for i in 0..allocated {
-                for tree in trees.iter_mut() {
-                    if maps_managed_eagerly(tree, owner) {
-                        tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
-                    }
-                }
-                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                if !cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
-                }
-            }
-            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            for tree in trees.iter() {
-                if maps_managed_eagerly(tree, owner) {
-                    if !unsafe {
-                        rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                    } {
-                        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                    }
-                }
-            }
+            // Roll back as a range release does: unmap, flush the GPU TLBs, and only then return
+            // the pages (parked in the slot when a flush has to be deferred), so no cached GPU
+            // translation outlives its host page.
+            let slot = &mut table.as_mut_slice()[slot_idx];
+            *slot = ManagedRange {
+                active: true,
+                pending_free: false,
+                owner,
+                base,
+                pages: allocated as u32,
+                cpu_pages: ptr_array,
+            };
+            free_managed_range_slot(slot, false);
             return Ok(status::NO_MEMORY);
         }
         for tree in trees.iter() {
