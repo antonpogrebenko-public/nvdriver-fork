@@ -369,6 +369,7 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).last_logged_khz).write(last_logged_khz);
             core::ptr::addr_of_mut!((*ptr).fast_tick_on).write(false);
             core::ptr::addr_of_mut!((*ptr).faulted).write(false);
+            core::ptr::addr_of_mut!((*ptr).retire_requested).write(false);
             core::ptr::addr_of_mut!((*ptr).inject_transition_56).write(false);
             core::ptr::addr_of_mut!((*ptr).last_invalid_power_limit_mw).write(0);
             core::ptr::addr_of_mut!((*ptr).last_unmet_power_limit_mw).write(0);
@@ -419,6 +420,8 @@ struct Boost3State {
     last_logged_khz: u32,
     fast_tick_on: bool,
     faulted: bool,
+    /// A fail-closed step-down could not be confirmed; see `FailClosedOutcome::unconfirmed`.
+    retire_requested: bool,
     inject_transition_56: bool,
     last_invalid_power_limit_mw: u32,
     last_unmet_power_limit_mw: u32,
@@ -2140,6 +2143,8 @@ impl Session {
         (hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport))
             // A thermal trip the tick could not act on: only teardown may still lower anything.
             || hardware.thermal_guard.retirement_requested()
+            // A Boost 3.0 step-down to rated that could not be confirmed, likewise.
+            || hardware.boost3.as_ref().is_some_and(|b3| b3.retire_requested)
     }
 
     #[inline(never)]
@@ -2970,11 +2975,13 @@ impl ClockHardware {
             |(hw, io, transport)| hw.restore(io, transport),
         );
         let (hw, io, transport) = ctx;
-        // Only `Failed` leaves the operating point unconfirmed.
-        let confirmed = match outcome {
-            gp10x_boost3::FailClosedOutcome::Failed { err, .. } => Err(err),
-            _ => Ok(()),
-        };
+        let confirmed = outcome.unconfirmed().map_or(Ok(()), Err);
+        if confirmed.is_err() {
+            if let Some(b3) = hw.boost3.as_mut().filter(|b3| !b3.retire_requested) {
+                b3.retire_requested = true;
+                io.note(0x4c47_027e, hw.current.clocks.gpc_khz);
+            }
+        }
         match outcome {
             gp10x_boost3::FailClosedOutcome::AlreadyAtRated => {
                 crate::rmapi_node::gp10x_publish_power_volt(
@@ -3106,13 +3113,34 @@ impl ClockHardware {
             .map(|_| ())
     }
 
+    /// The PMU transport died during a governor tick. Above rated, the step-down cannot be
+    /// issued: it fails and requests retirement. At or below rated nothing needs lowering.
+    #[inline(never)]
+    fn boost3_transport_lost(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        eff_power_limit_mw: u32,
+    ) {
+        let pci = io.aperture.guard.pci_token();
+        let rated = self.boost3.as_ref().map_or(self.peak, |b3| b3.rated_point);
+        let _ = self.fail_closed_step_down(io, transport, rated, None);
+        if let Some(b3) = self.boost3.as_mut() {
+            b3.faulted = true;
+            b3.fast_tick_on = false;
+        }
+        unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, eff_power_limit_mw, Some(0));
+        io.note(0x4c47_026f, INVALID_STATE.0);
+    }
+
     #[inline(never)]
     fn service_boost3(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) {
-        if self.mclk_restore_failed || self.thermal_guard.is_latched() || transport.has_failed() {
+        if self.mclk_restore_failed || self.thermal_guard.is_latched() {
             return;
         }
         let Some((cfg, last_step_ns, last_refresh_ns, faulted, latched, rated)) =
@@ -3129,6 +3157,14 @@ impl ClockHardware {
         else {
             return;
         };
+        if transport.has_failed() {
+            // Whatever killed the transport, nothing on the tick can lower an above-rated
+            // point any more: the step-down reports that and asks for retirement.
+            if self.raised && gp10x_boost3::above_rated(self.current, rated) {
+                let _ = self.fail_closed_step_down(io, transport, rated, None);
+            }
+            return;
+        }
         if faulted {
             return;
         }
@@ -3234,13 +3270,7 @@ impl ClockHardware {
             None => return,
         };
         if transport.has_failed() {
-            if let Some(b3) = self.boost3.as_mut() {
-                b3.faulted = true;
-                b3.fast_tick_on = false;
-            }
-            unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-            crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, eff_power_limit_mw, Some(0));
-            io.note(0x4c47_026f, INVALID_STATE.0);
+            self.boost3_transport_lost(io, transport, eff_power_limit_mw);
             return;
         }
 
@@ -3251,13 +3281,7 @@ impl ClockHardware {
                 fault = gp10x_boost3::Boost3FaultKind::CurveRefreshError;
             }
             if transport.has_failed() {
-                if let Some(b3) = self.boost3.as_mut() {
-                    b3.faulted = true;
-                    b3.fast_tick_on = false;
-                }
-                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-                crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, eff_power_limit_mw, Some(0));
-                io.note(0x4c47_026f, INVALID_STATE.0);
+                self.boost3_transport_lost(io, transport, eff_power_limit_mw);
                 return;
             }
         }

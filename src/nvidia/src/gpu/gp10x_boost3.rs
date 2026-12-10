@@ -635,6 +635,19 @@ pub enum FailClosedOutcome {
     Failed { err: NvStatus, clocks_lowered: bool },
 }
 
+impl FailClosedOutcome {
+    /// The error of a step-down that could not be confirmed. The card may then still be
+    /// above the rated point with nothing left on the tick that can lower it (rejected
+    /// requests, or a dead PMU transport), so the runtime must be retired: teardown is
+    /// the only path that still restores, and it verifies what it restores.
+    pub fn unconfirmed(self) -> Option<NvStatus> {
+        match self {
+            Self::Failed { err, .. } => Some(err),
+            _ => None,
+        }
+    }
+}
+
 /// True when `current` is above `rated` in core clock or in rail voltage.
 pub fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
     current.clocks.gpc_khz > rated.clocks.gpc_khz || current.rail.target_uv > rated.rail.target_uv
@@ -1866,6 +1879,66 @@ mod tests {
             test_point(3_164_000, 1_050_000),
         );
         assert_eq!(mixed, test_point(3_746_000, 1_050_000));
+    }
+
+    #[test]
+    fn an_unconfirmed_step_down_asks_for_retirement() {
+        let rated = test_point(3_164_000, 843_750);
+        let boosted = test_point(3_746_000, 1_050_000);
+        let dead = |_: &mut ()| -> Result<(), NvStatus> { Err(NvStatus(0x40)) };
+
+        // Every request is rejected with the transport alive: nothing was confirmed.
+        let mut cur = boosted;
+        let out = execute_fail_closed_step_down(
+            &mut (),
+            &mut cur,
+            rated,
+            |_| false,
+            |_, _| Err(NvStatus::NOT_SUPPORTED),
+            |_, _| Err(NvStatus::NOT_SUPPORTED),
+            |_, _| unreachable!(),
+            dead,
+        );
+        assert_eq!(out.unconfirmed(), Some(NvStatus::NOT_SUPPORTED));
+        assert_eq!(cur, boosted);
+
+        // The transport dies above rated: no request can be issued at all.
+        let mut cur = boosted;
+        let out = execute_fail_closed_step_down(
+            &mut (),
+            &mut cur,
+            rated,
+            |_| true,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(out.unconfirmed(), Some(NvStatus(0x40)));
+
+        // The transport dies at rated: nothing to step down, no retirement.
+        let mut cur = rated;
+        let out = execute_fail_closed_step_down(
+            &mut (),
+            &mut cur,
+            rated,
+            |_| true,
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(out, FailClosedOutcome::AlreadyAtRated);
+        assert_eq!(out.unconfirmed(), None);
+
+        // Confirmed outcomes, including the baseline restore, ask for nothing.
+        for confirmed in [
+            FailClosedOutcome::SteppedToRated,
+            FailClosedOutcome::SteppedToRatedTwoPhase(NvStatus::NOT_SUPPORTED),
+            FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED),
+        ] {
+            assert_eq!(confirmed.unconfirmed(), None);
+        }
     }
 
     #[test]
