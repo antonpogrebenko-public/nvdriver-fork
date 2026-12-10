@@ -1316,6 +1316,17 @@ impl Boost3Ladder {
         }
     }
 
+    /// Highest ladder index whose core clock is at or below `gpc_khz`: where a point that
+    /// is already running sits in this ladder. 0 when every point is above it, so the
+    /// index never names a faster point than the running one.
+    pub fn index_at_or_below(&self, gpc_khz: u32) -> usize {
+        self.points
+            .iter()
+            .take(self.len)
+            .rposition(|point| point.clocks.gpc_khz <= gpc_khz)
+            .unwrap_or(0)
+    }
+
     /// Highest ladder index whose target voltage is `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
     pub fn cap_index_for_voltage(&self, vrel_uv: u32) -> usize {
         let limit = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
@@ -1578,6 +1589,14 @@ impl Boost3Governor {
         self.latched_rated = false;
         self.floor_over_limit_ticks = 0;
         self.power_limit_unmet = false;
+    }
+
+    /// The ladder was rebuilt: `idx` is where the running point now sits. Indices are only
+    /// meaningful within one ladder, so the governor's position has to follow a rebuild
+    /// or its next step starts from a different point than the hardware is at. The fault
+    /// and recovery history is kept.
+    pub fn rebase(&mut self, idx: usize) {
+        self.current_idx = idx;
     }
 
     /// Record a clock/voltage transition RPC error and latch the current context at rated.
@@ -1956,6 +1975,43 @@ mod tests {
         ] {
             assert_eq!(confirmed.unconfirmed(), None);
         }
+    }
+
+    #[test]
+    fn governor_follows_the_running_point_through_a_ladder_rebuild() {
+        let rated_idx = 2;
+        let mut ladder = Boost3Ladder::empty();
+        for (i, khz) in [
+            2_700_000, 2_900_000, 3_164_000, 3_300_000, 3_400_000, 3_500_000,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ladder.points[i] = test_point(khz, 800_000 + 25_000 * i as u32);
+        }
+        ladder.len = 6;
+        ladder.rated_idx = rated_idx;
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(rated_idx);
+        gov.rebase(4);
+        let running = ladder.get(4).unwrap();
+        assert_eq!(ladder.index_at_or_below(running.clocks.gpc_khz), 4);
+
+        // A warmer refresh drops the two lowest sub-rated points: every index shifts by 2.
+        ladder.points.copy_within(2..6, 0);
+        ladder.len = 4;
+        ladder.rated_idx = 0;
+        // Without a rebase, index 4 is past the end and a "hold" would name another point.
+        assert_eq!(ladder.get(gov.current_idx()), None);
+        gov.rebase(ladder.index_at_or_below(running.clocks.gpc_khz));
+        assert_eq!(gov.current_idx(), 2);
+        assert_eq!(ladder.get(gov.current_idx()), Some(running));
+
+        // The running point itself was dropped: the next lower one, never a faster one.
+        ladder.points[2] = test_point(3_450_000, 900_000);
+        assert_eq!(ladder.index_at_or_below(running.clocks.gpc_khz), 1);
+        // Every point is faster than the running one: the lowest.
+        assert_eq!(ladder.index_at_or_below(1_000_000), 0);
     }
 
     #[test]

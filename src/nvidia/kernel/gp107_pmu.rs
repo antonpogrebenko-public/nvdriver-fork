@@ -3083,6 +3083,7 @@ impl ClockHardware {
         let rom = self.rom.as_ref().ok_or(INVALID_STATE)?.bytes();
         let fll = self.fll.bytes();
         let initial_peak = self.peak;
+        let running_khz = self.current.clocks.gpc_khz;
         let Some(b3) = self.boost3.as_mut() else {
             return Ok(());
         };
@@ -3108,9 +3109,10 @@ impl ClockHardware {
         let rated_point = b3.rated_point;
         let delta = b3.cfg.factory_delta_khz;
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
-        ladder
-            .populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)
-            .map(|_| ())
+        ladder.populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)?;
+        // The rebuild can move every index: put the governor back on the running point.
+        b3.gov.rebase(ladder.index_at_or_below(running_khz));
+        Ok(())
     }
 
     /// The PMU transport died during a governor tick. Above rated, the step-down cannot be
