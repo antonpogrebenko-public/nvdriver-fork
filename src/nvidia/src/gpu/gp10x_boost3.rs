@@ -801,6 +801,23 @@ where
     }
 }
 
+/// The `(min, default, max)` power-limit envelope in mW of a VBIOS TOTAL_GPU policy entry,
+/// or `None` for one this driver does not accept. The default is the VBIOS rated power
+/// capped at `MAX_RATED_POWER_MW`. An entry whose minimum is above that cap is refused
+/// rather than clamped: a clamped minimum would advertise and accept limits the table
+/// itself excludes.
+pub fn power_envelope_mw(min_mw: u32, rated_mw: u32, max_mw: u32) -> Option<(u32, u32, u32)> {
+    if min_mw < MIN_POWER_LIMIT_MW
+        || min_mw > rated_mw
+        || rated_mw > max_mw
+        || max_mw > MAX_POWER_LIMIT_MW
+        || min_mw > MAX_RATED_POWER_MW
+    {
+        return None;
+    }
+    Some((min_mw, rated_mw.min(MAX_RATED_POWER_MW), max_mw))
+}
+
 /// Diagnostic code emitted via `io.note(0x4c47_0260, reason as u32)` on clean refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -912,15 +929,8 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
             let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
             let rated_mw = le::get::u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
             let max_mw = le::get::u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            if min_mw < MIN_POWER_LIMIT_MW
-                || min_mw > rated_mw
-                || rated_mw > max_mw
-                || max_mw > MAX_POWER_LIMIT_MW
-            {
-                return Err(Boost3Refusal::PowerPolicyTable);
-            }
-            let capped_rated_mw = rated_mw.min(MAX_RATED_POWER_MW);
-            return Ok((min_mw.min(capped_rated_mw), capped_rated_mw, max_mw));
+            return power_envelope_mw(min_mw, rated_mw, max_mw)
+                .ok_or(Boost3Refusal::PowerPolicyTable);
         }
     }
     Err(Boost3Refusal::PowerPolicyTable)
@@ -2065,6 +2075,24 @@ mod tests {
             assert!(out.newly_latched && out.latched && gov.is_latched());
             assert_eq!(out.target_idx, 0);
         }
+    }
+
+    #[test]
+    fn power_envelope_refuses_a_minimum_above_the_rated_cap() {
+        assert_eq!(
+            power_envelope_mw(125_000, 250_000, 300_000),
+            Some((125_000, 250_000, 300_000))
+        );
+        // Rated above the cap is capped; the minimum is still inside the envelope.
+        assert_eq!(
+            power_envelope_mw(250_000, 280_000, 300_000),
+            Some((250_000, 250_000, 300_000))
+        );
+        // A minimum above the cap used to be lowered to 250 W, below the table's own minimum.
+        assert_eq!(power_envelope_mw(260_000, 280_000, 300_000), None);
+        assert_eq!(power_envelope_mw(100_000, 250_000, 300_000), None);
+        assert_eq!(power_envelope_mw(125_000, 250_000, 400_000), None);
+        assert_eq!(power_envelope_mw(260_000, 250_000, 300_000), None);
     }
 
     #[test]

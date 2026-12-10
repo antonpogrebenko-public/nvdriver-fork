@@ -516,16 +516,10 @@ pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<
             let min_mw = prom_u32(&mut rd32, e + 2);
             let rated_mw = prom_u32(&mut rd32, e + 6);
             let max_mw = prom_u32(&mut rd32, e + 10);
-            if min_mw < crate::gpu::gp10x_boost3::MIN_POWER_LIMIT_MW
-                || min_mw > rated_mw
-                || rated_mw > max_mw
-                || max_mw > crate::gpu::gp10x_boost3::MAX_POWER_LIMIT_MW
-            {
-                return None;
-            }
-            let default_mw = rated_mw.min(crate::gpu::gp10x_boost3::MAX_RATED_POWER_MW);
+            let (min_mw, default_mw, max_mw) =
+                crate::gpu::gp10x_boost3::power_envelope_mw(min_mw, rated_mw, max_mw)?;
             return Some(PwrLimits {
-                min_mw: min_mw.min(default_mw),
+                min_mw,
                 default_mw,
                 max_mw,
             });
@@ -3577,6 +3571,7 @@ mod tests {
         }
         // Corrupt/out-of-range tables are rejected cleanly.
         assert_eq!(read_rom(&build_rom(100_000, 250_000, 300_000, 0x30)), None);
+        assert_eq!(read_rom(&build_rom(260_000, 280_000, 300_000, 0x30)), None);
         assert_eq!(read_rom(&build_rom(125_000, 250_000, 400_000, 0x30)), None);
         assert_eq!(read_rom(&build_rom(125_000, 250_000, 300_000, 0x20)), None);
         assert_eq!(read_prom_vbios_power_limits(|_| 0xffff_ffff), None);
