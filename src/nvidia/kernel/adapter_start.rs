@@ -93,6 +93,7 @@ unsafe extern "C" {
         param_name: *const core::ffi::c_char,
         raw: *const u8,
         len: usize,
+        falls_back: bool,
     );
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
@@ -208,7 +209,7 @@ pub(crate) fn resolve_gp10x_bdf_u32_strict(
     }
     let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
     let (res, bad_entry) = resolve_bdf_u32_param(global, slice, domain, bus, dev, func);
-    if let Some(bad) = bad_entry
+    if let Some((bad, falls_back)) = res.warning(bad_entry)
         && *last_warned_map_gen != map_gen
     {
         *last_warned_map_gen = map_gen;
@@ -218,25 +219,13 @@ pub(crate) fn resolve_gp10x_bdf_u32_strict(
                 map_param_name.as_ptr().cast(),
                 bad.as_ptr(),
                 bad.len(),
+                falls_back,
             );
         }
     }
     match res {
         BdfU32Resolution::Value { value, from_map } => Some((value, from_map)),
-        BdfU32Resolution::InvalidMapValue(bad_rhs) => {
-            if *last_warned_map_gen != map_gen {
-                *last_warned_map_gen = map_gen;
-                unsafe {
-                    nv_rs_gp10x_param_map_warn_log(
-                        pci,
-                        map_param_name.as_ptr().cast(),
-                        bad_rhs.as_ptr(),
-                        bad_rhs.len(),
-                    );
-                }
-            }
-            None
-        }
+        BdfU32Resolution::InvalidMapValue(_) => None,
     }
 }
 

@@ -1964,7 +1964,7 @@ void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32
              limit_mw, draw_mw, gpc_mhz, volt_mv);
 }
 void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,
-                                    const u8 *raw, size_t len)
+                                    const u8 *raw, size_t len, bool falls_back)
 {
     struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
     char safe[129];
@@ -1978,8 +1978,12 @@ void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_nam
         safe[i] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
     }
     safe[n] = '\0';
-    dev_warn(dev, "%s: rejecting malformed BDF map entry '%s'; falling back to stock default\n",
-             param_name, safe);
+    if (falls_back)
+        dev_warn(dev, "%s: rejecting malformed BDF map entry '%s'; falling back to stock default\n",
+                 param_name, safe);
+    else
+        dev_warn(dev, "%s: ignoring malformed BDF map entry '%s'\n",
+                 param_name, safe);
 }
 void nv_rs_gp10x_thermal_target_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_c,
                                             u32 min_c, u32 vbios_c)

@@ -107,7 +107,7 @@ void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32
 void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
                                         u32 gpc_mhz, u32 volt_mv);
 void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,
-                                    const u8 *raw, size_t len);
+                                    const u8 *raw, size_t len, bool falls_back);
 void nv_rs_gp10x_thermal_target_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_c,
                                             u32 min_c, u32 vbios_c);
 void nv_rs_gp10x_thermal_target_applied_log(struct nv_rs_pci *pci, u32 eff_c, u32 vbios_c);

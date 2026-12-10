@@ -214,6 +214,19 @@ pub enum BdfU32Resolution<'a> {
     InvalidMapValue(&'a [u8]),
 }
 
+impl<'a> BdfU32Resolution<'a> {
+    /// What to warn about, given the first malformed entry of the map: the text, and
+    /// whether this GPU falls back to the stock default because of it. Only an invalid
+    /// value for this GPU falls back; a malformed entry elsewhere is skipped and the
+    /// resolved value still applies.
+    pub fn warning(self, bad_entry: Option<&'a [u8]>) -> Option<(&'a [u8], bool)> {
+        match self {
+            Self::InvalidMapValue(bad_value) => Some((bad_value, true)),
+            Self::Value { .. } => bad_entry.map(|bad| (bad, false)),
+        }
+    }
+}
+
 fn trim_ascii(mut s: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = s.split_first() {
         if first.is_ascii_whitespace() {
@@ -3290,6 +3303,14 @@ mod tests {
                 Some(&b"01:00.0=hot"[..])
             )
         );
+
+        // Only the GPU whose own value is invalid is told it falls back to stock.
+        let (res, bad) = resolve_bdf_u32_param(78, bad_rhs, 0, 1, 0, 0);
+        assert_eq!(res.warning(bad), Some((&b"hot"[..], true)));
+        let (res, bad) = resolve_bdf_u32_param(78, bad_rhs, 0, 2, 0, 0);
+        assert_eq!(res.warning(bad), Some((&b"01:00.0=hot"[..], false)));
+        let (res, bad) = resolve_bdf_u32_param(78, b"02:00.0=76", 0, 2, 0, 0);
+        assert_eq!(res.warning(bad), None);
 
         // Malformed entry is reported while valid entries still resolve.
         let bad_bdf = b"garbage,02:00.0=74";
