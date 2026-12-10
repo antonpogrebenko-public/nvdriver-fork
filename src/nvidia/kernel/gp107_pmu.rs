@@ -406,6 +406,13 @@ impl Drop for Boost3Box {
     }
 }
 
+/// The idle power sample taken while Boost 3.0 was set up, published once the runtime
+/// clock that will clear it again exists.
+struct Boost3FirstSample {
+    power_mw: u32,
+    power_cap_mw: u32,
+}
+
 struct Boost3State {
     cfg: gp10x_boost3::Boost3VbiosConfig,
     vrel_uv: u32,
@@ -1843,8 +1850,7 @@ impl Session {
         tables: &ClockTables<'_>,
         status: ImageBuffer,
         rated_peak: OperatingPoint,
-        initial_uv: u32,
-    ) -> Result<Option<Boost3Box>, NvStatus> {
+    ) -> Result<Option<(Boost3Box, Boost3FirstSample)>, NvStatus> {
         if gp10x_boost3::Boost3Mode::from_param(unsafe { nv_rs_gp10x_boost3() })
             != gp10x_boost3::Boost3Mode::Enable
         {
@@ -1949,13 +1955,6 @@ impl Session {
                 cfg.rated_power_mw
             }
         };
-        crate::rmapi_node::gp10x_publish_power_volt(
-            pci,
-            initial_uv,
-            idle_power_mw,
-            init_power_cap_mw,
-            None,
-        );
         let mut b3_box = Boost3Box::new(
             cfg,
             vrel_uv,
@@ -1969,7 +1968,11 @@ impl Session {
         )?;
         let _ = b3_box.effective_thermal_target_c(io);
         let _ = b3_box.effective_voltage_cap_uv(io);
-        Ok(Some(b3_box))
+        let first_sample = Boost3FirstSample {
+            power_mw: idle_power_mw,
+            power_cap_mw: init_power_cap_mw,
+        };
+        Ok(Some((b3_box, first_sample)))
     }
 
     #[inline(never)]
@@ -2025,7 +2028,11 @@ impl Session {
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
-        let boost3 = if board.gp102 { Self::try_init_boost3(io, transport, tables, status, point, initial_uv)? } else { None };
+        let (boost3, first_sample) = if board.gp102 {
+            Self::try_init_boost3(io, transport, tables, status, point)?.unzip()
+        } else {
+            (None, None)
+        };
         let clock = RuntimeClock::allocate(
             tables.fll,
             tables.rom,
@@ -2041,6 +2048,16 @@ impl Session {
             let pci = io.aperture.guard.pci_token();
             if clock.is_ok() {
                 crate::rmapi_node::gp10x_publish_vid_calibration(pci, vid_period, vid_base_uv, vid_scale_uv);
+                // Only now does a runtime clock own the sample and clear it when it stops.
+                if let Some(sample) = first_sample {
+                    crate::rmapi_node::gp10x_publish_power_volt(
+                        pci,
+                        initial_uv,
+                        sample.power_mw,
+                        sample.power_cap_mw,
+                        None,
+                    );
+                }
             } else {
                 crate::rmapi_node::gp10x_clear_vid_calibration(pci);
             }
