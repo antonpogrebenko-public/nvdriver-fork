@@ -72,6 +72,7 @@ struct Entry {
     stall_pending: AtomicBool,
     stall_deferred: AtomicBool,
     stall_parked: AtomicBool,
+    stall_requeues: AtomicU32,
     stall_off: AtomicBool,
     stall_win_start: AtomicU64,
     stall_win_count: AtomicU32,
@@ -108,6 +109,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     stall_pending: AtomicBool::new(false),
     stall_deferred: AtomicBool::new(false),
     stall_parked: AtomicBool::new(false),
+    stall_requeues: AtomicU32::new(0),
     stall_off: AtomicBool::new(false),
     stall_win_start: AtomicU64::new(0),
     stall_win_count: AtomicU32::new(0),
@@ -201,7 +203,26 @@ impl Entry {
                 return;
             }
         }
-        self.flags.fetch_or(flags::STALL_PARKED, Ordering::Relaxed);
+        self.settle_stall();
+    }
+
+    /// After a service pass: re-enable the GR stall bit, or, while it is still pending, queue
+    /// another deferred pass (`retry`). Nothing else re-enables a parked bit until an unrelated
+    /// interrupt wakes the thread, and in stall-only mode nothing ever does.
+    fn settle_stall(&self) {
+        if self.rearm_stall() {
+            return;
+        }
+        match ns::stall_requeue(self.stall_requeues.load(Ordering::Acquire)) {
+            Some(count) => {
+                self.stall_requeues.store(count, Ordering::Release);
+                self.stall_deferred.store(true, Ordering::Release);
+                unsafe { nv_rs_rmapi_engine_events_later() };
+            }
+            None => {
+                self.flags.fetch_or(flags::STALL_PARKED, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Re-enables a parked GR stall bit only once its PMC stall bit is clear.
@@ -221,6 +242,7 @@ impl Entry {
             return false;
         }
         self.stall_parked.store(false, Ordering::Release);
+        self.stall_requeues.store(0, Ordering::Release);
         io.wr(ns::PMC_INTR_EN_SET_STALL, self.owned_stall);
         true
     }
@@ -427,6 +449,7 @@ fn reset(e: &mut Entry) {
     e.stall_pending.store(false, Ordering::Relaxed);
     e.stall_deferred.store(false, Ordering::Relaxed);
     e.stall_parked.store(false, Ordering::Relaxed);
+    e.stall_requeues.store(0, Ordering::Relaxed);
     e.stall_off.store(false, Ordering::Relaxed);
     e.stall_win_start.store(0, Ordering::Relaxed);
     e.stall_win_count.store(0, Ordering::Relaxed);
@@ -615,6 +638,7 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
         {
             unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
             e.stall_serviced.fetch_add(1, Ordering::Relaxed);
+            e.settle_stall();
         }
         let p = e.pending.swap(0, Ordering::AcqRel);
         if p != 0 {

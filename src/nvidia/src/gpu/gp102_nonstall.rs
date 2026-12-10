@@ -46,6 +46,18 @@ pub const STALL_LIMIT: u32 = 500;
 /// Bounded back-to-back GR stall re-service passes before parking a stubborn bit.
 pub const MAX_STALL_RETRIES: u32 = 4;
 
+/// A GR stall bit that is still pending after a service pass stays masked. The deferred worker
+/// then services it again, at most [`MAX_STALL_RETRIES`] times in a row: `Some(count)` is the
+/// new count for one more queued pass, `None` leaves the bit parked until the next interrupt.
+/// The count restarts when the bit is re-enabled.
+pub const fn stall_requeue(requeues: u32) -> Option<u32> {
+    if requeues < MAX_STALL_RETRIES {
+        Some(requeues + 1)
+    } else {
+        None
+    }
+}
+
 pub mod mode {
     pub const NONSTALL: u32 = 1;
     pub const GR_STALL: u32 = 2;

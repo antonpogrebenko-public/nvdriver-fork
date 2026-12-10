@@ -231,3 +231,20 @@ fn packing() {
     );
     assert_eq!(pack_seen(0b1011, 70_000), 0xffff_000b);
 }
+
+#[test]
+fn parked_stall_bit_is_requeued_a_bounded_number_of_times() {
+    let mut count = 0;
+    let mut passes = 0;
+    while let Some(next) = stall_requeue(count) {
+        assert_eq!(next, count + 1);
+        count = next;
+        passes += 1;
+        assert!(passes <= MAX_STALL_RETRIES, "unbounded requeue");
+    }
+    assert_eq!(passes, MAX_STALL_RETRIES);
+    assert_eq!(stall_requeue(count), None);
+    assert_eq!(stall_requeue(u32::MAX), None);
+    // A re-enabled bit starts over.
+    assert_eq!(stall_requeue(0), Some(1));
+}
