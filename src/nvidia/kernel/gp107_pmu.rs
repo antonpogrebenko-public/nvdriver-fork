@@ -684,14 +684,19 @@ impl BoardGroups {
         }
     }
 
+    /// Unloads the fan policy. The hwmon summary is cleared only once the PMU has
+    /// acknowledged the unload: until then the uploaded curve may still be running.
     fn unload_fan(
         io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
         let mut unload_rpc = gp10x_fan::build_load_rpc(false);
         let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut unload_rpc)?;
         io.note(0x4c47_0224, status.0);
-        if status == NvStatus::OK { Ok(()) } else { Err(status) }
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
+        Ok(())
     }
 
     fn note_fan_pwm(io: &mut PmuIo<'_, '_>, note_div: u32, note_duty: u32) {
@@ -1281,14 +1286,8 @@ impl Session {
         match result {
             Ok(clock) => Ok(clock),
             Err(error) => {
-                if self.fan_loaded {
-                    if !self.transport.has_failed() {
-                        let _ = BoardGroups::unload_fan(&mut io, &mut self.transport);
-                    } else {
-                        crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
-                    }
-                    self.fan_loaded = false;
-                }
+                // A policy the PMU did not release stays recorded; `stop` finishes the job.
+                self.release_fan(&mut io);
                 let cleanup = if vfe_touched && !self.transport.has_failed() {
                     BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
                 } else {
@@ -1604,6 +1603,28 @@ impl Session {
         Ok(())
     }
 
+    /// Asks the PMU to release an uploaded fan policy. Only an acknowledged unload clears
+    /// `fan_loaded` (and, in `unload_fan`, the hwmon summary). A rejected unload, or a
+    /// transport that cannot carry one, is recorded (note 0x4c470233) and makes the stop
+    /// reset the Falcon instead of detaching from a PMU that may still run the policy.
+    fn release_fan(&mut self, io: &mut PmuIo<'_, '_>) {
+        if !self.fan_loaded {
+            return;
+        }
+        let released = if self.transport.has_failed() {
+            Err(INVALID_STATE)
+        } else {
+            BoardGroups::unload_fan(io, &mut self.transport)
+        };
+        match released {
+            Ok(()) => self.fan_loaded = false,
+            Err(status) => {
+                io.note(0x4c47_0233, status.0);
+                self.reset_on_stop = true;
+            }
+        }
+    }
+
     #[inline(never)]
     pub(super) fn stop(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         let mut io = PmuIo {
@@ -1616,18 +1637,20 @@ impl Session {
         let was_fan_loaded = self.fan_loaded;
         if was_fan_loaded {
             BoardGroups::note_fan_pwm(&mut io, 0x4c47_0225, 0x4c47_0226);
-            if !self.transport.has_failed() {
-                let _ = BoardGroups::unload_fan(&mut io, &mut self.transport);
-            } else {
-                crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
-            }
-            self.fan_loaded = false;
+            self.release_fan(&mut io);
             BoardGroups::note_fan_pwm(&mut io, 0x4c47_022b, 0x4c47_022c);
         }
+        // On failure the session is kept and a retried stop finds `fan_loaded` still set
+        // for a policy that was never released, and tries the unload again.
         io.stop(&mut self.transport, self.reset_on_stop).map_err(|status| {
             io.note(0x4c47_00d3, status.0);
             errno(status)
         })?;
+        if self.fan_loaded {
+            // The unload was not acknowledged, but the PMU that ran the policy is now reset.
+            crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
+            self.fan_loaded = false;
+        }
         if was_fan_loaded {
             BoardGroups::note_fan_pwm(&mut io, 0x4c47_0231, 0x4c47_0232);
         }
