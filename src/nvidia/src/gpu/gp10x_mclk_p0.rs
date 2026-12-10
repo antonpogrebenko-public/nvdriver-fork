@@ -1164,21 +1164,24 @@ where
 /// `gp106/clk_gp106.c`).
 pub const MCLK_P8_KHZ: u32 = 405_000;
 
-/// True only when the clock registers positively read back as "DRAM on REFMPLL at or
-/// below P8": the one state in which the boot-point logic voltage is known to be enough,
-/// because it is the state the board booted in.
+/// True only when the clock registers positively read back as "DRAM on REFMPLL at P8"
+/// (within 1 %): the one state in which the boot-point logic voltage is known to be
+/// enough, because it is the state the board booted in.
 ///
-/// A failed BAR0 read (`0xbadf....`), the DRAMPLL or a transitional mux value, an
-/// undecodable coefficient and P5 (810 MHz) all answer false.
+/// A failed BAR0 read (`0xbadf....` or all ones) in any word, the DRAMPLL or a
+/// transitional mux value, an undecodable coefficient, P5 (810 MHz) and a decode well
+/// below P8 (which no traced state produces, but a half-failed read does) all answer
+/// false.
 pub fn mclk_reads_p8(mux_f0: u32, ref_coeff: u32, ref_sdm: u32) -> bool {
     if [mux_f0, ref_coeff, ref_sdm]
         .iter()
-        .any(|&value| (value >> 20) == 0xbad)
+        .any(|&value| super::gr_golden::is_pri_error(value))
     {
         return false;
     }
     mux_f0 & 3 == 1
-        && refmpll_khz(ref_coeff, ref_sdm).is_some_and(|khz| khz <= MCLK_P8_KHZ + MCLK_P8_KHZ / 100)
+        && refmpll_khz(ref_coeff, ref_sdm)
+            .is_some_and(|khz| khz.abs_diff(MCLK_P8_KHZ) <= MCLK_P8_KHZ / 100)
 }
 
 /// P0 memory clock: DRAMPLL at 5508 MHz, the state SEQ2 leaves and SEQ3 was traced from.
@@ -1748,6 +1751,15 @@ mod tests {
         assert!(!mclk_reads_p8(0xbadf_1301, 0x0004_3b01, 0x0667_1000));
         assert!(!mclk_reads_p8(1, 0xbadf_3b01, 0x0667_1000));
         assert!(!mclk_reads_p8(1, 0x0004_3b01, 0xbadf_1000));
+        // All ones in one word only: the coefficient then decodes to about 430 kHz and the
+        // SDM to 398248 kHz, both "at or below P8" and neither a P8 reading.
+        assert!(!mclk_reads_p8(1, 0xffff_ffff, 0x0667_1000));
+        assert!(!mclk_reads_p8(1, 0x0004_3b01, 0xffff_ffff));
+        // A decode far below P8 is not a P8 reading either (N 29 instead of 59: about 199 MHz).
+        assert!(!mclk_reads_p8(1, 0x0004_1d01, 0x0667_1000));
+        // An SDM whose low word alone reads 0xffff is not a PRI error word; the window
+        // refuses its 398248 kHz decode.
+        assert!(!mclk_reads_p8(1, 0x0004_3b01, 0x0667_ffff));
     }
 
     /// Runs the teardown last resort and returns the outcome with the steps it took.
