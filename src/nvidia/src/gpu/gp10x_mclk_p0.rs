@@ -286,6 +286,19 @@ pub fn mclk_khz(mux_f0: u32, ref_coeff: u32, ref_sdm: u32, dram_coeff: u32) -> O
     }
 }
 
+/// One live memory clock sample for telemetry, or `None` when there is none to publish:
+/// a register that could not be read (`read` returned `None`, or a PRI error word), a
+/// transitional mux value, an undecodable coefficient or a decode outside 200..=6500 MHz.
+pub fn live_mclk_khz(mut read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+    let mut read = |reg| read(reg).filter(|&value| !super::gr_golden::is_pri_error(value));
+    let mux_f0 = read(0x0013_73f0)?;
+    let ref_coeff = read(0x0013_2024)?;
+    let ref_sdm = read(0x0013_2034)?;
+    let dram_coeff = read(0x0013_2004)?;
+    mclk_khz(mux_f0, ref_coeff, ref_sdm, dram_coeff)
+        .filter(|khz| (200_000..=6_500_000).contains(khz))
+}
+
 struct SeqBuilder<'a> {
     out: &'a mut [u32],
     len: usize,
@@ -1281,6 +1294,38 @@ mod tests {
             i += sz;
         }
         assert!(saw_exit, "SEQ stream missing EXIT");
+    }
+
+    #[test]
+    fn live_sample_needs_every_register_read_to_succeed() {
+        let p8 = |reg| match reg {
+            0x0013_73f0 => Some(1),
+            0x0013_2024 => Some(0x0004_3b01),
+            0x0013_2034 => Some(0x0667_1000),
+            0x0013_2004 => Some(0x0001_1401),
+            _ => None,
+        };
+        assert_eq!(live_mclk_khz(p8), Some(405_000));
+        // A failed read of any one register yields no sample. A failed SDM read used to
+        // be taken as 0 and published as 398250 kHz.
+        for failed in [0x0013_73f0, 0x0013_2024, 0x0013_2034, 0x0013_2004] {
+            assert_eq!(
+                live_mclk_khz(|reg| if reg == failed { None } else { p8(reg) }),
+                None
+            );
+            for word in [0xbadf_1100, u32::MAX] {
+                assert_eq!(
+                    live_mclk_khz(|reg| if reg == failed { Some(word) } else { p8(reg) }),
+                    None,
+                    "{failed:#x} {word:#x}"
+                );
+            }
+        }
+        // Transitional mux value.
+        assert_eq!(
+            live_mclk_khz(|reg| if reg == 0x0013_73f0 { Some(0) } else { p8(reg) }),
+            None
+        );
     }
 
     #[test]

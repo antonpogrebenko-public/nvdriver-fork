@@ -2593,36 +2593,30 @@ pub(crate) unsafe fn update_live_telemetry(
                 (boot_id.boot0_arch >> 4) as u8,
                 boot_id.boot0_impl as u8,
             );
+            let checked_read = |off: u32| {
+                let mut v = 0;
+                (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+            };
             let live_mclk_khz = match profile.map(|p| p.id) {
-                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
-                    let mut v = 0;
-                    (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
-                }),
+                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(checked_read),
                 Some(ChipId::Gp100) => {
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
                     nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
                 }
-                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de && nv_rs_gp10x_mclk_p0() != 0 => {
+                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de => {
                     // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
-                    let mux_f0 = rd(0x13_73f0);
-                    let ref_coeff = rd(0x13_2024);
-                    let ref_sdm = rd(0x13_2034);
-                    let dram_coeff = rd(0x13_2004);
-                    if (mux_f0 >> 20) != 0xbad
-                        && (ref_coeff >> 20) != 0xbad
-                        && (ref_sdm >> 20) != 0xbad
-                        && (dram_coeff >> 20) != 0xbad
-                    {
-                        nv_rs_core::gpu::gp10x_mclk_p0::mclk_khz(
-                            mux_f0,
-                            ref_coeff,
-                            ref_sdm,
-                            dram_coeff,
-                        )
-                        .filter(|khz| (200_000..=6_500_000).contains(khz))
+                    let sample = if nv_rs_gp10x_mclk_p0() != 0 {
+                        nv_rs_core::gpu::gp10x_mclk_p0::live_mclk_khz(checked_read)
                     } else {
                         None
+                    };
+                    if sample.is_none() {
+                        // No sample (switch turned off again, failed or undecodable read): drop
+                        // the previous value so hwmon stops stamping it as current.
+                        f.live_mclk_khz = 0;
+                        f.live_mclk_observed = false;
                     }
+                    sample
                 }
                 _ => None,
             };
