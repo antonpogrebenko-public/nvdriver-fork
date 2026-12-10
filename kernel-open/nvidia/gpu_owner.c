@@ -1654,6 +1654,13 @@ void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err)
     else
         pr_err("nvidia_rs: %s: %d\n", what, err);
 }
+void nv_rs_gp10x_mclk_latch_log(struct nv_rs_pci *pci)
+{
+    if (!pci)
+        return;
+    dev_err(nv_rs_pci_device(pci),
+            "GP102 memory clock transition failed after its first write; memory clock state is unverified. CUDA boost and further memory clock transitions are refused and the current clocks and logic rail are held until the runtime stops (bringup notes 4c4701df, 4c4701f0)\n");
+}
 void nv_rs_open_trace(const char *where)
 {
     if (!READ_ONCE(open_trace))

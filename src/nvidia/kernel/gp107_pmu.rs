@@ -101,6 +101,7 @@ pub(super) fn verify_clock_state(
 unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
+    fn nv_rs_gp10x_mclk_latch_log(pci: *mut core::ffi::c_void);
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
@@ -1248,6 +1249,7 @@ impl Session {
         }
         let latched_before = clock.data().hardware.mclk_restore_failed;
         let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
+        clock.data().hardware.report_new_mclk_latch(io.aperture.guard.pci_token(), latched_before);
         if clock.data().hardware.mclk_restore_failed {
             // Nothing after this lowers the rail: without a last resort the next owner of
             // the GPU inherits boost voltage and possibly DRAM at P0.
@@ -1276,6 +1278,19 @@ impl Session {
 
     #[inline(never)]
     pub(super) fn service_runtime_clock(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        clock: &mut RuntimeClock,
+        request: Option<[u32; 5]>,
+    ) -> Result<(), NvStatus> {
+        let latched_before = clock.data().hardware.mclk_restore_failed;
+        let result = self.service_runtime_clock_inner(aperture, clock, request);
+        clock.data().hardware.report_new_mclk_latch(aperture.guard.pci_token(), latched_before);
+        result
+    }
+
+    #[inline(never)]
+    fn service_runtime_clock_inner(
         &mut self,
         aperture: &mut Aperture<'_>,
         clock: &mut RuntimeClock,
@@ -1507,6 +1522,16 @@ impl Drop for RuntimeClock {
 }
 
 impl ClockHardware {
+    /// Reports the MCLK failure latch at error level the one time it is set. The latch is
+    /// by design not a retirement: the runtime keeps serving at the retained clocks and
+    /// rail, and without this only bring-up notes recorded that boost is refused from now
+    /// on and that the memory clock is unverified.
+    fn report_new_mclk_latch(&self, pci: *mut core::ffi::c_void, latched_before: bool) {
+        if self.mclk_restore_failed && !latched_before {
+            unsafe { nv_rs_gp10x_mclk_latch_log(pci) };
+        }
+    }
+
     fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         if self.mclk_restore_failed {
             return Err(INVALID_STATE);
@@ -1562,16 +1587,17 @@ impl ClockHardware {
         if let Err(error) = result {
             // An exhausted rollback belongs to the runtime, even when the
             // first acquire failed and the caller owns no boost reference.
-            self.restore_with_retries(io, transport)
-                .map_err(|_| gp107_boost::RESET_REQUIRED)?;
-            return Err(error);
+            let rollback = self.restore_with_retries(io, transport);
+            return Err(gp107_boost::failed_acquire_status(error, rollback));
         }
         if mclk_p0 {
             // An untouched failure leaves `mclk_restore_failed` clear, so this restore
-            // lowers the core clocks and the rail again; a touched one refuses to.
+            // lowers the core clocks and the rail again; a touched one refuses to, and the
+            // boost point is then retained with no owner: that is `RESET_REQUIRED`, not an
+            // ordinary rejection. The latch keeps the runtime up (no retry, no retirement).
             if let Err(error) = self.raise_mclk_p0(io, transport) {
-                let _ = self.restore(io, transport);
-                return Err(error);
+                let rollback = self.restore(io, transport);
+                return Err(gp107_boost::failed_acquire_status(error, rollback));
             }
         }
         self.raised = true;

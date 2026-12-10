@@ -20,6 +20,16 @@ pub const PERMANENT: u32 = u32::MAX;
 /// NV_ERR_RESET_REQUIRED: the runtime retains an unverified operating point.
 pub const RESET_REQUIRED: NvStatus = NvStatus(0x62);
 
+/// Status of a failed acquire once its rollback has been attempted: the acquire's own
+/// error when the rollback finished, `RESET_REQUIRED` when it did not (the `Policy`
+/// contract: an unfinished rollback is never reported as an ordinary rejection).
+pub fn failed_acquire_status(error: NvStatus, rollback: Result<(), NvStatus>) -> NvStatus {
+    match rollback {
+        Ok(()) => error,
+        Err(_) => RESET_REQUIRED,
+    }
+}
+
 const CUDA_LIMIT: u32 = 0x13;
 const MAX_FINITE_SECONDS: u32 = 3600;
 const REFERENCE_ERROR: NvStatus = NvStatus(0xffff);
@@ -253,6 +263,16 @@ mod tests {
             self.demand = Some(demand);
             Ok(())
         }
+    }
+
+    #[test]
+    fn failed_acquire_reports_reset_required_only_for_an_unfinished_rollback() {
+        let error = NvStatus(0x65);
+        assert_eq!(failed_acquire_status(error, Ok(())), error);
+        assert_eq!(
+            failed_acquire_status(error, Err(NvStatus(0x40))),
+            RESET_REQUIRED
+        );
     }
 
     #[test]
