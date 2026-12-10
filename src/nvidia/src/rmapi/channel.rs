@@ -204,6 +204,25 @@ pub struct Instance {
     pub aperture: Aperture,
 }
 
+/// What [`Engine::evict_ctx`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Eviction {
+    pub status: NvStatus,
+    /// The channel's disable was issued, whatever came after it. `false` only when the engine
+    /// stopped before writing it, so the channel is still enabled as before the call.
+    pub disabled: bool,
+}
+
+impl Eviction {
+    /// The eviction got at least as far as disabling the channel.
+    pub const fn disabled(status: NvStatus) -> Self {
+        Self {
+            status,
+            disabled: true,
+        }
+    }
+}
+
 /// RAMFC inputs that are state of the GPU object, not of the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RamfcPolicy {
@@ -655,8 +674,8 @@ pub trait Engine {
         _group: u32,
         _channel: u32,
         _instance: Instance,
-    ) -> NvStatus {
-        status::NOT_SUPPORTED
+    ) -> Eviction {
+        Eviction::disabled(status::NOT_SUPPORTED)
     }
 
     /// Hardware-scrubs (zeroes) a newly allocated user VRAM range (`NV01_MEMORY_LOCAL_USER` `0x40`)
@@ -4688,10 +4707,14 @@ impl<A: RmAlloc> Table<A> {
             (ch.gpu, ch.group, ch.id, ch.instance)
         };
         let group_id = self.group(target_client, group_handle).map_or(0, |g| g.id);
-        let result = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
+        let Eviction {
+            status: result,
+            disabled,
+        } = engine.evict_ctx(gpu_id, group_id, ch_id, ch_inst);
         // The engine disabled the channel before it cleared the context pointer, whatever
-        // came of the preempt: a sibling's `stop_channel` must not re-enable it.
-        if let Some(evicted) = self.channels[ch_index].as_mut() {
+        // came of the preempt: a sibling's `stop_channel` must not re-enable it. Only when the
+        // disable itself was never written is the channel still what the record says.
+        if let Some(evicted) = self.channels[ch_index].as_mut().filter(|_| disabled) {
             evicted.enabled = false;
             evicted.enable_staged = false;
             evicted.restore_enable_pending = false;
@@ -5574,7 +5597,9 @@ mod unit_tests {
         }
     }
 
-    struct PromoteEngine;
+    struct PromoteEngine {
+        eviction: Eviction,
+    }
     impl Engine for PromoteEngine {
         fn present(&self, _: u32) -> bool {
             true
@@ -5694,8 +5719,8 @@ mod unit_tests {
         ) -> NvStatus {
             status::OK
         }
-        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
-            status::OK
+        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> Eviction {
+            self.eviction
         }
     }
 
@@ -5738,7 +5763,9 @@ mod unit_tests {
     #[test]
     fn promote_and_evict_ctx_do_not_clobber_other_clients_with_same_group_handle() {
         let mut table = Table::new();
-        let mut engine = PromoteEngine;
+        let mut engine = PromoteEngine {
+            eviction: Eviction::disabled(status::OK),
+        };
         let shared_group_handle = 0xcaf0_0001u32;
         let shared_chan_handle = 0xcaf0_0002u32;
         for (idx, client) in [0xc1d0_0001u32, 0xc1d0_0002u32].into_iter().enumerate() {
@@ -5893,6 +5920,34 @@ mod unit_tests {
                 .unwrap()
                 .bound
         );
+
+        // An engine that failed before it wrote the disable left the channel running: the
+        // record keeps saying so. A failure after the disable still marks it disabled.
+        for (eviction, still_enabled) in [
+            (
+                Eviction {
+                    status: status::INVALID_STATE,
+                    disabled: false,
+                },
+                true,
+            ),
+            (Eviction::disabled(status::INVALID_STATE), false),
+        ] {
+            for channel in table.channels.iter_mut().flatten() {
+                channel.enabled = true;
+                channel.enable_staged = true;
+            }
+            engine.eviction = eviction;
+            assert_eq!(
+                table.evict_ctx(&mut engine, 0xc1d0_0001, &evict),
+                status::INVALID_STATE
+            );
+            let evicted = table.channel(0xc1d0_0001, shared_chan_handle).unwrap();
+            assert_eq!(
+                (evicted.enabled, evicted.enable_staged),
+                (still_enabled, still_enabled)
+            );
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -6126,8 +6181,8 @@ mod unit_tests {
         ) -> NvStatus {
             status::OK
         }
-        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
-            status::OK
+        fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> Eviction {
+            Eviction::disabled(status::OK)
         }
     }
 

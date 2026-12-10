@@ -37,7 +37,7 @@ use nv_rs_core::mmu::bar1_dynamic::{
 use nv_rs_core::mmu::bar2_setup::directory_pointer;
 use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::rmapi::channel::{
-    ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
+    ContextBuffer, Engine, Eviction, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use nv_rs_core::rmapi::memory::Extent;
@@ -10770,18 +10770,19 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
+    fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> Eviction {
         // Disable channel and preempt its TSG BEFORE clearing NV_RAMIN_ENGINE_WFI_PTR
         // (instance + 0x210/0x214), so FECS cleanly saves/unloads any resident GR context
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
         let disabled = self.disable(gpu, channel);
         if self.has_gp107_graphics() && disabled != status::OK {
-            return disabled;
+            // The checked disable did not reach CCSR: the channel is as it was.
+            return Eviction { status: disabled, disabled: false };
         }
         let preempted = self.preempt_group(gpu, group, true, None);
         if self.has_gp107_graphics() {
             if preempted != status::OK {
-                return preempted;
+                return Eviction::disabled(preempted);
             }
             for (offset, value) in [(0x210, 4), (0x214, 0)] {
                 if !write_pramin_word_verified(
@@ -10791,16 +10792,16 @@ impl Engine for LiveEngine {
                     |reg, word| self.write_pascal_register(reg, word).is_ok(),
                     || self.flush_pascal_bar1().is_ok(),
                 ) {
-                    return status::INVALID_STATE;
+                    return Eviction::disabled(status::INVALID_STATE);
                 }
             }
-            return status::OK;
+            return Eviction::disabled(status::OK);
         }
         self.flush_bus();
         self.pramin_write32(instance.address + 0x210, 0x4);
         self.pramin_write32(instance.address + 0x214, 0);
         self.flush_bus();
-        status::OK
+        Eviction::disabled(status::OK)
     }
 
     fn scrub_video_memory(
@@ -13115,10 +13116,10 @@ impl Engine for LiveEnginePool {
         }
     }
 
-    fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> NvStatus {
+    fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> Eviction {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.evict_ctx(gpu, group, channel, instance),
-            None => status::INVALID_STATE,
+            None => Eviction::disabled(status::INVALID_STATE),
         }
     }
 

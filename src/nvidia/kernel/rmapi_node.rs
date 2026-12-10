@@ -2063,7 +2063,7 @@ fn stop_retained_channel(
         // VA 0. The caller records a signed-runtime channel as stopped (disabled) or, when
         // the stop is unconfirmed, as stop-pending; `stop_channel` re-enables neither when
         // a sibling leaves the group.
-        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance);
+        return engine.evict_ctx(info.gpu, info.group_id, info.id, info.instance).status;
     }
     let disabled = engine.disable(info.gpu, info.id);
     if disabled != status::OK {
