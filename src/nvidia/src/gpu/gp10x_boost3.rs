@@ -3435,6 +3435,13 @@ mod tests {
         );
         // When live V_rel(T) is lower than the user cap, V_rel(T) still wins.
         assert_eq!(resolve_voltage_cap_uv(975_000, rated_uv, 1000), Ok(975_000));
+        // A ceiling just above the cold rated voltage stops being valid once the live rated
+        // voltage has risen above it: the caller must resolve against the live value.
+        assert_eq!(resolve_voltage_cap_uv(vrel_uv, rated_uv, 850), Ok(850_000));
+        assert_eq!(
+            resolve_voltage_cap_uv(vrel_uv, rated_uv + 12_500, 850),
+            Err(VoltageCapError::BelowRated)
+        );
         // Below rated point -> rejected.
         assert_eq!(
             resolve_voltage_cap_uv(vrel_uv, rated_uv, 1),

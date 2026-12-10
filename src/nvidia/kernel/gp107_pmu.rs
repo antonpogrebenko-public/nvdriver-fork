@@ -376,7 +376,6 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).last_thermal_map_warn_gen).write(0);
             core::ptr::addr_of_mut!((*ptr).last_invalid_thermal_target_c).write(0);
             core::ptr::addr_of_mut!((*ptr).last_applied_thermal_target_c).write(0);
-            core::ptr::addr_of_mut!((*ptr).initial_rated_uv).write(rated_point.rail.target_uv);
             core::ptr::addr_of_mut!((*ptr).last_volt_map_warn_gen).write(0);
             core::ptr::addr_of_mut!((*ptr).last_invalid_max_mv).write(0);
             core::ptr::addr_of_mut!((*ptr).last_applied_max_mv).write(0);
@@ -441,7 +440,6 @@ struct Boost3State {
     last_thermal_map_warn_gen: u32,
     last_invalid_thermal_target_c: u32,
     last_applied_thermal_target_c: u32,
-    initial_rated_uv: u32,
     last_volt_map_warn_gen: u32,
     last_invalid_max_mv: u32,
     last_applied_max_mv: u32,
@@ -540,7 +538,11 @@ impl Boost3State {
             self.last_applied_max_mv = 0;
             return stock_uv;
         };
-        match gp10x_boost3::resolve_voltage_cap_uv(self.vrel_uv, self.initial_rated_uv, raw_mv) {
+        // Against the live rated voltage, which the curve refresh moves with temperature: a
+        // ceiling the rated point has risen above is not enforced (the governor never goes
+        // below rated), so it must be reported as invalid rather than as applied.
+        let rated_uv = self.rated_point.rail.target_uv;
+        match gp10x_boost3::resolve_voltage_cap_uv(self.vrel_uv, rated_uv, raw_mv) {
             Ok(eff_uv) => {
                 self.last_invalid_max_mv = 0;
                 if raw_mv != 0 {
@@ -573,7 +575,7 @@ impl Boost3State {
                             pci,
                             from_map,
                             raw_mv,
-                            self.initial_rated_uv.div_ceil(1000),
+                            rated_uv.div_ceil(1000),
                             gp10x_boost3::MAX_BOOST3_VOLTAGE_MV,
                         );
                     }
