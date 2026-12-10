@@ -230,7 +230,7 @@ static const struct kernel_param_ops gp10x_mclk_p0_ops = {
     .get = param_get_uint,
 };
 module_param_cb(gp10x_mclk_p0, &gp10x_mclk_p0_ops, &gp10x_mclk_p0, 0644);
-MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=state dump (arms and restores the 0x132128 clock counter) + no-op/FB_STOP SEQ probe, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost)");
+MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=state dump (arms and restores the 0x132128 clock counter) + no-op/FB_STOP SEQ probe, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost). A change is not applied live: modes 0-2 are serviced when the GPU is next idle (no boost owner, clocks and rail at baseline), mode 3 takes effect at the next boost acquisition, and writing 0 during a boost leaves memory at P0 until that boost is released. A non-zero mode set before a runtime starts is serviced at that runtime's first idle tick");
 u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
 u32 nv_rs_gp10x_mclk_p0_gen(void)
 {
