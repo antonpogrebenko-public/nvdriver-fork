@@ -244,8 +244,11 @@ pub fn boost_operating_point(
     Ok(OperatingPoint { clocks, rail })
 }
 
-/// Restore FLL clocks and logic-rail voltage independently so a failed clock
-/// restore never skips voltage restoration. Returns the first error seen.
+/// Restore the FLL clocks, then the logic-rail voltage. Clocks come first and gate the
+/// rail: when the clock restore fails the clocks may still be above what the baseline
+/// voltage supports, so the voltage restore is not attempted and both flags stay set for
+/// the caller's retry or retirement. A rail that stays raised is safe; a rail lowered
+/// under boost clocks is not.
 pub fn restore_clock_and_voltage<C, F, V>(
     ctx: &mut C,
     clock_changed: &mut bool,
@@ -257,32 +260,15 @@ where
     F: FnOnce(&mut C) -> Result<(), NvStatus>,
     V: FnOnce(&mut C) -> Result<(), NvStatus>,
 {
-    let clock_err = if *clock_changed {
-        match restore_clocks(ctx) {
-            Ok(()) => {
-                *clock_changed = false;
-                None
-            }
-            Err(err) => Some(err),
-        }
-    } else {
-        None
-    };
-    let voltage_err = if *voltage_changed {
-        match restore_voltage(ctx) {
-            Ok(()) => {
-                *voltage_changed = false;
-                None
-            }
-            Err(err) => Some(err),
-        }
-    } else {
-        None
-    };
-    match clock_err.or(voltage_err) {
-        Some(err) => Err(err),
-        None => Ok(()),
+    if *clock_changed {
+        restore_clocks(ctx)?;
+        *clock_changed = false;
     }
+    if *voltage_changed {
+        restore_voltage(ctx)?;
+        *voltage_changed = false;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -445,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_attempts_voltage_even_when_fll_restore_fails() {
+    fn restore_keeps_the_rail_raised_when_the_fll_restore_fails() {
         let mut log = std::vec::Vec::new();
         let mut clock_changed = true;
         let mut voltage_changed = true;
@@ -464,17 +450,16 @@ mod tests {
             },
         );
         assert_eq!(result, Err(fll_err));
-        assert_eq!(log, std::vec!["fll", "volt"]);
+        assert_eq!(log, std::vec!["fll"]);
         assert!(clock_changed);
-        assert!(!voltage_changed);
+        assert!(voltage_changed);
     }
 
     #[test]
-    fn restore_propagates_first_error_when_both_fail_and_clears_on_success() {
+    fn restore_reports_a_voltage_failure_after_the_clocks_and_clears_on_success() {
         let mut log = std::vec::Vec::new();
         let mut clock_changed = true;
         let mut voltage_changed = true;
-        let fll_err = NvStatus(0x65);
         let volt_err = NvStatus(0x40);
         let result = restore_clock_and_voltage(
             &mut log,
@@ -482,18 +467,19 @@ mod tests {
             &mut voltage_changed,
             |log| {
                 log.push("fll");
-                Err(fll_err)
+                Ok(())
             },
             |log| {
                 log.push("volt");
                 Err(volt_err)
             },
         );
-        assert_eq!(result, Err(fll_err));
+        assert_eq!(result, Err(volt_err));
         assert_eq!(log, std::vec!["fll", "volt"]);
-        assert!(clock_changed);
+        assert!(!clock_changed);
         assert!(voltage_changed);
 
+        // The retry finds the clocks restored and only lowers the rail.
         log.clear();
         let ok = restore_clock_and_voltage(
             &mut log,
@@ -509,7 +495,7 @@ mod tests {
             },
         );
         assert_eq!(ok, Ok(()));
-        assert_eq!(log, std::vec!["fll", "volt"]);
+        assert_eq!(log, std::vec!["volt"]);
         assert!(!clock_changed);
         assert!(!voltage_changed);
 

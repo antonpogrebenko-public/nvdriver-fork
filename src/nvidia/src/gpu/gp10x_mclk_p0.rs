@@ -1154,7 +1154,8 @@ pub enum TeardownOutcome {
     MclkRestoreFailed(NvStatus),
     /// The memory clock did not read back at P8. The rail was left raised.
     MclkNotAtP8,
-    /// DRAM is at P8 but the core clock or the voltage restore failed.
+    /// DRAM is at P8 but the core clock or the voltage restore failed. After a failed clock
+    /// restore the rail was left raised.
     CoreRestoreFailed(NvStatus),
 }
 
@@ -1187,9 +1188,11 @@ pub struct TeardownFlags<'a> {
 ///    once more. A failure stops here.
 /// 2. Read the memory clock back. Anything other than a positive P8 reading stops here.
 /// 3. Only then lower the core clocks and the logic rail to the boot point, clocks first
-///    (`gp107_clock_transition::restore_clock_and_voltage`).
+///    (`gp107_clock_transition::restore_clock_and_voltage`); a failed clock restore stops
+///    here.
 ///
-/// The rail is therefore never lowered while the memory clock may be above P8.
+/// The rail is therefore never lowered while the memory clock may be above P8 or the core
+/// clocks may be above the boot point.
 pub fn teardown_last_resort<Ctx, RestoreMclk, MclkAtP8, RestoreClock, RestoreVoltage>(
     ctx: &mut Ctx,
     flags: TeardownFlags<'_>,
@@ -1692,12 +1695,13 @@ mod tests {
     }
 
     #[test]
-    fn teardown_reports_a_core_restore_failure_and_still_tries_the_voltage() {
+    fn teardown_reports_a_core_restore_failure_and_leaves_the_rail_raised() {
+        // The baseline clocks were not confirmed, so the rail must not be lowered under them.
         let (outcome, events, n, clock_changed, voltage_changed) =
             teardown(false, false, Ok(()), true, Err(NvStatus(0x40)), Ok(()));
         assert_eq!(outcome, TeardownOutcome::CoreRestoreFailed(NvStatus(0x40)));
-        assert_eq!(&events[..n], &["readback", "core", "voltage"]);
-        assert!(clock_changed && !voltage_changed);
+        assert_eq!(&events[..n], &["readback", "core"]);
+        assert!(clock_changed && voltage_changed);
     }
 
     #[test]
@@ -1949,7 +1953,8 @@ mod tests {
             },
         );
         assert_eq!(res, Err(NvStatus(0x40)));
-        assert_eq!(calls, 2);
+        // The failed clock restore stops the restore before the rail.
+        assert_eq!(calls, 1);
         assert!(!failed && !raised && clock_changed && voltage_changed);
     }
 

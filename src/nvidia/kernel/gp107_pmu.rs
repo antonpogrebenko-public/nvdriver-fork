@@ -672,6 +672,30 @@ impl BoardGroups {
         Self::verify_fll(io, fll, point.clocks, true)
     }
 
+    /// Lowers the GP102 logic rail to the baseline, the last step of a restore. The FLLs are
+    /// read back at the baseline clocks first, also when this call did not restore them
+    /// (an earlier attempt did, or the raise failed before its FLL request), as the GP107
+    /// restore does: the rail never drops under clocks that are not shown to be at baseline.
+    #[inline(never)]
+    fn lower_gp102_rail(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        fll: &[u8],
+        vid: &gp107_voltage::ThermalVid,
+        baseline: OperatingPoint,
+        packet_buf: &mut ImageBuffer,
+    ) -> Result<(), NvStatus> {
+        Self::verify_fll(io, fll, baseline.clocks, true)
+            .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        // The caller's flags already track the rail; this request keeps its own record.
+        let mut voltage_set = false;
+        let duty = Self::set_verified_voltage(io, transport, vid, baseline.rail, packet, &mut voltage_set)?;
+        io.note(0x4c47_01a8, duty);
+        Ok(())
+    }
+
     #[inline(never)]
     fn request_fll(
         io: &mut PmuIo<'_, '_>,
@@ -1686,20 +1710,7 @@ impl ClockHardware {
                 Ok(())
             },
             |(io, transport, _, packet_buf, _)| {
-                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
-                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                // The teardown flags already track the rail; this restore keeps its own record.
-                let mut voltage_set = false;
-                let duty = BoardGroups::set_verified_voltage(
-                    io,
-                    transport,
-                    vid,
-                    baseline.rail,
-                    packet,
-                    &mut voltage_set,
-                )?;
-                io.note(0x4c47_01a8, duty);
-                Ok(())
+                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, packet_buf)
             },
         )
     }
@@ -1760,20 +1771,7 @@ impl ClockHardware {
                 Ok(())
             },
             |(io, transport, _, packet_buf, _)| {
-                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
-                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                // The teardown flags already track the rail; this restore keeps its own record.
-                let mut voltage_set = false;
-                let duty = BoardGroups::set_verified_voltage(
-                    io,
-                    transport,
-                    vid,
-                    baseline.rail,
-                    packet,
-                    &mut voltage_set,
-                )?;
-                io.note(0x4c47_01a8, duty);
-                Ok(())
+                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, packet_buf)
             },
         )
     }
