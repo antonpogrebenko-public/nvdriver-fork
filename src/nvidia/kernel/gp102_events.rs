@@ -67,6 +67,7 @@ struct Entry {
     owned_stall: u32,
     nonstall: AtomicU32,
     on: AtomicBool,
+    lost: AtomicBool,
     pending: AtomicU32,
     stall_pending: AtomicBool,
     stall_deferred: AtomicBool,
@@ -102,6 +103,7 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     owned_stall: 0,
     nonstall: AtomicU32::new(0),
     on: AtomicBool::new(false),
+    lost: AtomicBool::new(false),
     pending: AtomicU32::new(0),
     stall_pending: AtomicBool::new(false),
     stall_deferred: AtomicBool::new(false),
@@ -266,7 +268,9 @@ unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Entry>();
         e.on.store(false, Ordering::Release);
-        e.clear_owned(&mut Io(e.pci()));
+        if !e.lost.load(Ordering::Acquire) {
+            e.clear_owned(&mut Io(e.pci()));
+        }
         0
     }
 }
@@ -418,6 +422,7 @@ fn reset(e: &mut Entry) {
     e.owned_stall = 0;
     e.nonstall.store(0, Ordering::Relaxed);
     e.on.store(false, Ordering::Relaxed);
+    e.lost.store(false, Ordering::Relaxed);
     e.pending.store(0, Ordering::Relaxed);
     e.stall_pending.store(false, Ordering::Relaxed);
     e.stall_deferred.store(false, Ordering::Relaxed);
@@ -536,8 +541,10 @@ pub(crate) fn start(pci: *mut c_void) {
     );
 }
 
+/// `abandoned` is set when the runtime stop gave the device up (frozen BAR0 after a PCIe error,
+/// or lost): the interrupt is still closed and the slot released, but BAR0 is left alone.
 #[inline(never)]
-pub(crate) fn stop(pci: *mut c_void) {
+pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     if pci.is_null() {
         return;
     }
@@ -545,6 +552,7 @@ pub(crate) fn stop(pci: *mut c_void) {
         return;
     };
     e.on.store(false, Ordering::Release);
+    e.lost.store(abandoned, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     let closed = if irq.is_null() {
         0
@@ -552,7 +560,9 @@ pub(crate) fn stop(pci: *mut c_void) {
         unsafe { nv_rs_irq_close(irq) }
     };
     let mut io = Io(pci);
-    e.clear_owned(&mut io);
+    if !abandoned {
+        e.clear_owned(&mut io);
+    }
     let mut fl = e.flags.load(Ordering::Relaxed);
     if e.stall_parked.load(Ordering::Relaxed) {
         fl |= flags::STALL_PARKED;
@@ -573,8 +583,10 @@ pub(crate) fn stop(pci: *mut c_void) {
         nv_rs_bringup_note(pci, note::FLAGS, fl);
         nv_rs_bringup_note(pci, note::STUCK, e.stuck.load(Ordering::Relaxed));
         nv_rs_bringup_note(pci, note::FOREIGN, e.foreign.load(Ordering::Relaxed));
-        nv_rs_bringup_note(pci, note::EN_NONSTALL_AFTER, io.rd(ns::PMC_INTR_EN_NONSTALL));
-        nv_rs_bringup_note(pci, note::EN_STALL_AFTER, io.rd(ns::PMC_INTR_EN_STALL));
+        if !abandoned {
+            nv_rs_bringup_note(pci, note::EN_NONSTALL_AFTER, io.rd(ns::PMC_INTR_EN_NONSTALL));
+            nv_rs_bringup_note(pci, note::EN_STALL_AFTER, io.rd(ns::PMC_INTR_EN_STALL));
+        }
     }
     ga10x_gsp::note(
         pci,
