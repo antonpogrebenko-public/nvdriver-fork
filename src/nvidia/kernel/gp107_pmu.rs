@@ -615,14 +615,9 @@ impl BoardGroups {
                 None
             }
         };
-        let mut info = core::mem::MaybeUninit::<gp10x_fan::FanCurveInfo>::uninit();
-        let info = {
-            let eff = tables.effective_curve();
-            // SAFETY: fill_summary_info writes every field (including _pad) before returning.
-            let slot = unsafe { &mut *info.as_mut_ptr() };
-            eff.fill_summary_info(applied_curve.as_ref(), slot);
-            unsafe { info.assume_init_ref() }
-        };
+        let mut info = gp10x_fan::FanCurveInfo::zeroed();
+        tables.effective_curve().fill_summary_info(applied_curve.as_ref(), &mut info);
+        let info = &info;
         io.log_fan_curve_effective(dry_run, info);
 
         let mut cooler = ImageBuffer::allocate(gp10x_fan::COOLER_GROUP_BYTES)
