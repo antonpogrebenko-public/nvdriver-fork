@@ -37,7 +37,7 @@ use super::{
     rom_bit,
 };
 use crate::le;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_CLK: u8 = 0x0d;
@@ -446,6 +446,11 @@ impl Boost3InjectFault {
 
 pub const MAX_GP10X_TELEMETRY_GPUS: usize = 32;
 
+/// How long a cached board-power sample stays current. The governor publishes one every
+/// tick, at least once per `BOOST3_CURVE_REFRESH_NS` while idle; three missed periods mean
+/// sampling has stopped (latch, dead transport, parked runtime) and the value is history.
+pub const POWER_SAMPLE_MAX_AGE_NS: u64 = 3 * BOOST3_CURVE_REFRESH_NS;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Gp10xTelemetrySnapshot {
     pub power_mw: u32,
@@ -459,6 +464,7 @@ pub struct Gp10xTelemetrySnapshot {
 struct Gp10xTelemetrySlot {
     gpu_id: AtomicU32,
     power_mw: AtomicU32,
+    power_ns: AtomicU64,
     volt_uv: AtomicU32,
     boost3_active: AtomicBool,
     vid_period: AtomicU32,
@@ -471,6 +477,7 @@ impl Gp10xTelemetrySlot {
         Self {
             gpu_id: AtomicU32::new(u32::MAX),
             power_mw: AtomicU32::new(0),
+            power_ns: AtomicU64::new(0),
             volt_uv: AtomicU32::new(0),
             boost3_active: AtomicBool::new(false),
             vid_period: AtomicU32::new(0),
@@ -553,10 +560,12 @@ impl Gp10xTelemetryTable {
         volt_uv: u32,
         power_mw: u32,
         power_cap_mw: u32,
+        now_ns: u64,
     ) -> bool {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
         };
+        slot.power_ns.store(now_ns, Ordering::Relaxed);
         slot.power_mw.store(power_mw, Ordering::Relaxed);
         slot.volt_uv.store(volt_uv, Ordering::Relaxed);
         if power_cap_mw != 0 {
@@ -575,7 +584,9 @@ impl Gp10xTelemetryTable {
         slot.boost3_active.store(false, Ordering::Release);
     }
 
-    pub fn snapshot(&self, gpu_id: u32) -> Gp10xTelemetrySnapshot {
+    /// `now_ns` ages the power sample: one older than `POWER_SAMPLE_MAX_AGE_NS` reads as 0
+    /// (no sample), so a reader cannot keep republishing it as a live measurement.
+    pub fn snapshot(&self, gpu_id: u32, now_ns: u64) -> Gp10xTelemetrySnapshot {
         let Some(slot) = self.find(gpu_id) else {
             return Gp10xTelemetrySnapshot::default();
         };
@@ -592,8 +603,14 @@ impl Gp10xTelemetryTable {
         } else {
             (0, 0, 0)
         };
+        let power_age_ns = now_ns.wrapping_sub(slot.power_ns.load(Ordering::Relaxed));
+        let power_mw = if power_age_ns <= POWER_SAMPLE_MAX_AGE_NS {
+            slot.power_mw.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         Gp10xTelemetrySnapshot {
-            power_mw: slot.power_mw.load(Ordering::Relaxed),
+            power_mw,
             volt_uv: slot.volt_uv.load(Ordering::Relaxed),
             boost3_active: slot.boost3_active.load(Ordering::Acquire),
             vid_period,
@@ -2851,17 +2868,18 @@ mod tests {
 
     #[test]
     fn two_simulated_adapters_isolate_telemetry_and_vid_calibration() {
+        const NOW: u64 = 50_000_000_000;
         let table = Gp10xTelemetryTable::new();
         let gpu0 = 0x0000_0100; // 0000:01:00.0
         let gpu1 = 0x0000_0200; // 0000:02:00.0
 
         assert!(table.publish_vid_calibration(gpu0, 113, 450_000, 625_000));
         assert!(table.publish_vid_calibration(gpu1, 120, 500_000, 700_000));
-        assert!(table.publish_power_volt(gpu0, 1_062_500, 248_000, 250_000));
-        assert!(table.publish_power_volt(gpu1, 843_750, 95_000, 0));
+        assert!(table.publish_power_volt(gpu0, 1_062_500, 248_000, 250_000, NOW));
+        assert!(table.publish_power_volt(gpu1, 843_750, 95_000, 0, NOW));
 
-        let s0 = table.snapshot(gpu0);
-        let s1 = table.snapshot(gpu1);
+        let s0 = table.snapshot(gpu0, NOW);
+        let s1 = table.snapshot(gpu1, NOW);
         assert_eq!(
             s0,
             Gp10xTelemetrySnapshot {
@@ -2887,14 +2905,37 @@ mod tests {
 
         // Clearing gpu0 (runtime stop/unbind) must not disturb gpu1.
         table.clear(gpu0);
-        assert_eq!(table.snapshot(gpu0), Gp10xTelemetrySnapshot::default());
-        assert_eq!(table.snapshot(gpu1), s1);
+        assert_eq!(table.snapshot(gpu0, NOW), Gp10xTelemetrySnapshot::default());
+        assert_eq!(table.snapshot(gpu1, NOW), s1);
 
         // Updating gpu0 again after clear reuses its slot without disturbing gpu1.
-        assert!(table.publish_power_volt(gpu0, 900_000, 120_000, 250_000));
-        assert_eq!(table.snapshot(gpu0).power_mw, 120_000);
-        assert_eq!(table.snapshot(gpu1), s1);
-        assert_eq!(table.snapshot(u32::MAX), Gp10xTelemetrySnapshot::default());
+        assert!(table.publish_power_volt(gpu0, 900_000, 120_000, 250_000, NOW));
+        assert_eq!(table.snapshot(gpu0, NOW).power_mw, 120_000);
+        assert_eq!(table.snapshot(gpu1, NOW), s1);
+        assert_eq!(
+            table.snapshot(u32::MAX, NOW),
+            Gp10xTelemetrySnapshot::default()
+        );
+    }
+
+    #[test]
+    fn a_power_sample_nobody_refreshes_stops_reading_as_current() {
+        const T0: u64 = 50_000_000_000;
+        let table = Gp10xTelemetryTable::new();
+        let gpu = 0x0000_0100;
+        assert!(table.publish_power_volt(gpu, 843_750, 61_000, 250_000, T0));
+        assert_eq!(table.snapshot(gpu, T0).power_mw, 61_000);
+        assert_eq!(
+            table.snapshot(gpu, T0 + POWER_SAMPLE_MAX_AGE_NS).power_mw,
+            61_000
+        );
+        // Sampling stopped (latch, dead transport): the on-demand reader gets no sample.
+        let stale = table.snapshot(gpu, T0 + POWER_SAMPLE_MAX_AGE_NS + 1);
+        assert_eq!(stale.power_mw, 0);
+        assert_eq!(stale.volt_uv, 843_750);
+        // A new sample is current again.
+        assert!(table.publish_power_volt(gpu, 843_750, 63_000, 250_000, T0 + 9_000_000_000));
+        assert_eq!(table.snapshot(gpu, T0 + 9_500_000_000).power_mw, 63_000);
     }
 
     #[test]

@@ -2609,7 +2609,13 @@ pub(crate) fn gp10x_publish_power_volt(
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
-                GP10X_TELEMETRY.publish_power_volt(gpu_id, volt_uv, power_mw, power_cap_mw);
+                GP10X_TELEMETRY.publish_power_volt(
+                    gpu_id,
+                    volt_uv,
+                    power_mw,
+                    power_cap_mw,
+                    crate::clock::LinuxClock.monotonic_ns(),
+                );
                 if power_cap_mw != 0 {
                     nv_rs_hwmon_set_limits(
                         gpu_id,
@@ -2752,7 +2758,7 @@ pub(crate) unsafe fn update_live_telemetry(
             }
         }
         let cached = if boost3_scope {
-            GP10X_TELEMETRY.snapshot(gpu_id)
+            GP10X_TELEMETRY.snapshot(gpu_id, crate::clock::LinuxClock.monotonic_ns())
         } else {
             nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetrySnapshot::default()
         };
