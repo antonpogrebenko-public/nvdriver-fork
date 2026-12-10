@@ -16,6 +16,7 @@
 //!   Cycle 4 lines 3893668-4098763). No NVIDIA binary or firmware was
 //!   disassembled or decompiled.
 
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 pub const SEQ_SURFACE_OFFSET: u32 = 0x0020_6f60;
@@ -245,7 +246,7 @@ pub fn build_seq_rpc(script_bytes: u32) -> [u8; 0x20] {
     rpc[0] = 0x00;
     rpc[1] = PMU_UNIT_SEQ;
     rpc[2] = 0x00;
-    rpc[0x18..0x1c].copy_from_slice(&script_bytes.to_le_bytes());
+    le::set::u32(&mut rpc, 0x18, script_bytes);
     rpc
 }
 

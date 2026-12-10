@@ -388,18 +388,14 @@ impl BoardGroups {
         let mut raw = ImageBuffer::allocate(PROM_BYTES)?;
         for (index, chunk) in raw.bytes_mut().chunks_exact_mut(4).enumerate() {
             let word = guard.read(PROM_BASE + (index as u32) * 4)?;
-            for (dst, src) in chunk.iter_mut().zip(word.to_le_bytes()) {
-                *dst = core::hint::black_box(src);
-            }
+            nv_rs_core::le::idx::put_u32_opaque(chunk, 0, word);
         }
         let mut assembled = ImageBuffer::allocate(PROM_BYTES)?;
         let len = gp107_voltage::assemble_prom_image(raw.bytes(), assembled.bytes_mut())
             .map_err(errno)?;
         drop(raw);
         let mut image = ImageBuffer::allocate(len)?;
-        for (dst, &src) in image.bytes_mut().iter_mut().zip(&assembled.bytes()[..len]) {
-            *dst = core::hint::black_box(src);
-        }
+        nv_rs_core::le::idx::copy(image.bytes_mut(), &assembled.bytes()[..len]);
         drop(assembled);
         Self::from_image(image, fuses, true)
     }

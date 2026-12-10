@@ -1,6 +1,7 @@
 //! GP107 performance bounds and power base-clock requests from BIT P v2.
 
 use super::{gp107_voltage, rom_bit};
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 const CLOCK_DOMAINS: usize = 8;
@@ -198,7 +199,7 @@ impl<'a> ClockPstates<'a> {
             return None;
         }
         let offset = 1 + clock_slot * BASE_CLOCK_SLOT_BYTES + 2;
-        let value = u16::from_le_bytes([record[offset], record[offset + 1]]);
+        let value = le::idx::u16(record, offset);
         (value != 0).then_some(BoostClock {
             pstate_id: 0xf - record[0],
             frequency_mhz: u32::from(value) * 4,
