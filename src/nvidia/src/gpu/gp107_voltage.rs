@@ -433,6 +433,8 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
         if idx == 0 && (header[4..6] != [0xde, 0x10] || image_type != 0) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        // End of the last header that sized this image.
+        let mut headers_end = pcir + 0x18;
         if image_type == 0x70 {
             last = true;
         } else if let Some(npde) = pcir.checked_add(hdr_len).map(|end| (end + 0x0f) & !0x0f)
@@ -441,10 +443,13 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
         {
             size = usize::from(le::idx::u16(npde_hdr, 8)) * 512;
             last = npde_hdr[10] & 0x80 != 0;
+            headers_end = npde + 12;
         }
 
         let end = base.checked_add(size).ok_or_else(invalid)?;
-        if size == 0 || end > prom.len() {
+        // An image is sized and terminated by its own headers only: one that lies past the
+        // image's end belongs to a later block of the flash.
+        if size == 0 || end > prom.len() || headers_end > end {
             return Err(invalid());
         }
         if idx == 0 {
@@ -634,6 +639,40 @@ mod tests {
             assemble_prom_image(&prom, &mut out),
             Err(NvStatus::NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn assemble_prom_image_rejects_headers_outside_their_image() {
+        // One 512-byte image whose PCIR pointer leads into the next block of the flash.
+        let mut prom = std::vec![0u8; 2 * 512];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        prom[0x18..0x1a].copy_from_slice(&0x220u16.to_le_bytes());
+        prom[0x220..0x224].copy_from_slice(b"PCIR");
+        prom[0x224..0x228].copy_from_slice(&[0xde, 0x10, 0x06, 0x1b]);
+        prom[0x22a..0x22c].copy_from_slice(&0x18u16.to_le_bytes());
+        prom[0x230..0x232].copy_from_slice(&1u16.to_le_bytes());
+        prom[0x235] = 0x80;
+        let mut out = std::vec![0u8; 2 * 512];
+        assert_eq!(assemble_prom_image(&prom, &mut out), Err(invalid()));
+
+        // A PCIR at the very end of image 0 whose NPDE header falls into the next block.
+        let mut prom = std::vec![0u8; 2 * 512];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        prom[0x18..0x1a].copy_from_slice(&0x1e8u16.to_le_bytes());
+        prom[0x1e8..0x1ec].copy_from_slice(b"PCIR");
+        prom[0x1ec..0x1f0].copy_from_slice(&[0xde, 0x10, 0x06, 0x1b]);
+        prom[0x1f2..0x1f4].copy_from_slice(&0x18u16.to_le_bytes());
+        prom[0x1f8..0x1fa].copy_from_slice(&1u16.to_le_bytes());
+        prom[0x200..0x204].copy_from_slice(b"NPDE");
+        prom[0x208..0x20a].copy_from_slice(&1u16.to_le_bytes());
+        prom[0x20a] = 0x80;
+        assert_eq!(assemble_prom_image(&prom, &mut out), Err(invalid()));
+
+        // The same NPDE inside the image is accepted.
+        prom[0x18..0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+        prom.copy_within(0x1e8..0x200, 0x20);
+        prom.copy_within(0x200..0x20c, 0x40);
+        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
     }
 
     #[test]
