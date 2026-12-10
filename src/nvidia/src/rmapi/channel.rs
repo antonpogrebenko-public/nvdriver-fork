@@ -280,6 +280,13 @@ pub trait Engine {
         false
     }
 
+    /// Whether this GPU's chip has a PMU clock provider that `gp107_cuda_boost` serves. The
+    /// signed Pascal runtime also runs chips without one; their PERF_BOOST keeps the generic
+    /// reply instead of the provider's `NOT_SUPPORTED`.
+    fn has_cuda_boost_provider(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// Route a CUDA boost acquire, clear or subdevice destruction to the live GP107 PMU.
     fn gp107_cuda_boost(
         &mut self,

@@ -65,6 +65,7 @@ pub(super) struct RecordingEngine {
     pub dummy: Option<u64>,
     pascal_pool: Option<u64>,
     pub(super) gp107_ramfc: bool,
+    pub(super) cuda_boost_provider: bool,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
     userd_block_owners: BTreeMap<(u32, u32), u64>,
@@ -98,6 +99,7 @@ impl Default for RecordingEngine {
             dummy: None,
             pascal_pool: None,
             gp107_ramfc: false,
+            cuda_boost_provider: false,
             ce2_runlist: None,
             unavailable_userd_block: None,
             userd_block_owners: BTreeMap::new(),
@@ -138,6 +140,23 @@ impl Engine for RecordingEngine {
     }
     fn uses_gp107_ramfc(&self, _: u32) -> bool {
         self.gp107_ramfc
+    }
+    fn has_cuda_boost_provider(&self, _: u32) -> bool {
+        self.cuda_boost_provider
+    }
+    fn gp107_cuda_boost(
+        &mut self,
+        _: u32,
+        _: u32,
+        handle: u32,
+        flags: u32,
+        duration: u32,
+        destroy: bool,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "cuda boost {handle:x} {flags:x} {duration:x} {destroy}"
+        ));
+        self.result("cuda_boost")
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
@@ -4694,6 +4713,31 @@ fn gp107_allocates_both_pascal_copy_classes() {
             channel::ENGINE_COPY0 + 1
         );
     }
+}
+
+/// PERF_BOOST goes to the PMU clock provider only where the chip has one. A signed-runtime chip
+/// without a provider (GP104, GP106) keeps the generic `OK` every other GPU returns.
+#[test]
+fn perf_boost_reaches_the_clock_provider_only_where_one_exists() {
+    let mut world = World::new();
+    world.engine.gp107_ramfc = true;
+    world.engine.fail = Some(("cuda_boost", NvStatus::NOT_SUPPORTED));
+    world.engine.take();
+    assert_eq!(world.control(SUBDEVICE, gpu::CMD_PERF_BOOST, &[0; 8]).0, 0);
+    assert!(world.engine.take().is_empty());
+
+    world.engine.cuda_boost_provider = true;
+    let mut params = [0u8; 8];
+    params[0] = 0x11;
+    params[4] = 5;
+    assert_eq!(
+        world.control(SUBDEVICE, gpu::CMD_PERF_BOOST, &params).0,
+        NvStatus::NOT_SUPPORTED.0
+    );
+    assert_eq!(
+        world.engine.take(),
+        [format!("cuda boost {SUBDEVICE:x} 11 5 false")]
+    );
 }
 
 #[test]

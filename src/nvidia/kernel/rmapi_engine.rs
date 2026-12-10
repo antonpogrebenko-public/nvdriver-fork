@@ -709,6 +709,12 @@ impl EngineArchMode {
         matches!(self, Self::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
     }
 
+    /// Chips whose CUDA boost (PERF_BOOST) is served by the signed PMU clock runtime. The other
+    /// signed-runtime chips have no provider and answer PERF_BOOST with the generic `OK`.
+    pub const fn has_cuda_boost_provider(self) -> bool {
+        matches!(self, Self::Pascal(ChipId::Gp107))
+    }
+
     /// NVENC (engines `0x1b..=0x1d`) on a signed-runtime Pascal chip other than GP107 must be
     /// rejected before DMA is submitted: only GP107 loads the encoder firmware and binds its
     /// runlist (`encoder_ready`). Without this, GP102/GP104/GP106 fell through to the GV100
@@ -9615,10 +9621,14 @@ impl Engine for LiveEngine {
         self.arch_mode.uses_signed_pascal_runtime()
     }
 
+    fn has_cuda_boost_provider(&self, _gpu: u32) -> bool {
+        self.arch_mode.has_cuda_boost_provider()
+    }
+
     fn gp107_cuda_boost(
         &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
     ) -> NvStatus {
-        if !self.present(gpu) || self.arch_mode != EngineArchMode::Pascal(ChipId::Gp107) || !self.has_gp107_graphics() {
+        if !self.present(gpu) || !self.has_cuda_boost_provider(gpu) || !self.has_gp107_graphics() {
             return NvStatus::NOT_SUPPORTED;
         }
         NvStatus(unsafe {
@@ -12701,6 +12711,10 @@ impl Engine for LiveEnginePool {
             || self.has_unretired_gp107(gpu),
             |engine| engine.uses_gp107_ramfc(gpu),
         )
+    }
+
+    fn has_cuda_boost_provider(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|engine| engine.has_cuda_boost_provider(gpu))
     }
 
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {
