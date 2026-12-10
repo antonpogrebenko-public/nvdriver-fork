@@ -240,11 +240,11 @@ u32 nv_rs_gp10x_mclk_p0_gen(void)
 }
 static unsigned int gp10x_fan_pmu = 0;
 module_param(gp10x_fan_pmu, uint, 0644);
-MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12)");
+MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12); read when the PMU starts with the runtime, so a change applies at the next runtime start");
 u32 nv_rs_gp10x_fan_pmu(void) { return READ_ONCE(gp10x_fan_pmu); }
 static char gp10x_fan_curve[128] = "";
 module_param_string(gp10x_fan_curve, gp10x_fan_curve, sizeof(gp10x_fan_curve), 0644);
-MODULE_PARM_DESC(gp10x_fan_curve, "Optional GP102 custom PMU fan curve as comma-separated temp_c:pwm_pct points, e.g. '50:30,65:50,75:70,82:100' (2..8 monotonic points, merged as max(VBIOS, custom) and clamped to VBIOS PWM bounds; active with gp10x_fan_pmu=1 or 2; default empty=VBIOS curve)");
+MODULE_PARM_DESC(gp10x_fan_curve, "Optional GP102 custom PMU fan curve as comma-separated temp_c:pwm_pct points, e.g. '50:30,65:50,75:70,82:100' (2..8 monotonic points, merged as max(VBIOS, custom) and clamped to VBIOS PWM bounds; active with gp10x_fan_pmu=1 or 2; default empty=VBIOS curve); read when the PMU starts with the runtime, so a change applies at the next runtime start");
 size_t nv_rs_gp10x_fan_curve_copy(u8 *out, size_t cap)
 {
     size_t n, i;
@@ -263,7 +263,7 @@ size_t nv_rs_gp10x_fan_curve_copy(u8 *out, size_t cap)
 }
 static char gp10x_fan_curve_map[384] = "";
 module_param_string(gp10x_fan_curve_map, gp10x_fan_curve_map, sizeof(gp10x_fan_curve_map), 0644);
-MODULE_PARM_DESC(gp10x_fan_curve_map, "Optional per-PCI-BDF GP102 custom fan curve overrides separated by ';', e.g. '0000:01:00.0=50:30,65:50,75:70,82:100;02:00.0=off' (use 'off' or 'vbios' to keep VBIOS curve; absent entry uses gp10x_fan_curve)");
+MODULE_PARM_DESC(gp10x_fan_curve_map, "Optional per-PCI-BDF GP102 custom fan curve overrides separated by ';', e.g. '0000:01:00.0=50:30,65:50,75:70,82:100;02:00.0=off' (use 'off' or 'vbios' to keep VBIOS curve; absent entry uses gp10x_fan_curve); read when the PMU starts with the runtime, so a change applies at the next runtime start");
 size_t nv_rs_gp10x_fan_curve_map_copy(u8 *out, size_t cap)
 {
     size_t n, i;
