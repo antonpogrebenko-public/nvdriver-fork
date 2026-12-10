@@ -1065,6 +1065,11 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     (void)gpu_id; (void)sample;
 }
 
+void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
+{
+    (void)gpu_id; (void)pwm;
+}
+
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
     (void)gpu_id;

@@ -882,6 +882,7 @@ static void test_disabled_hwmon_stubs(void)
           "disabled register_dev_poll succeeds as no-op");
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
+    nv_rs_hwmon_update_pwm(77, 128);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_set_fan_curve(77, NULL);
