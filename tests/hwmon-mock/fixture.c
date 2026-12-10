@@ -857,6 +857,38 @@ static void test_fan_curve_summary(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static long read_pwm(void)
+{
+    long v = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &v);
+
+    return rc ? rc : v;
+}
+
+static void test_pwm_expires_and_refreshes(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 24) == 0, "register pwm slot");
+    mock_poll_calls = 0;
+    CHECK(read_pwm() == -ENODATA, "pwm1 returns -ENODATA before publication");
+    CHECK(mock_poll_calls == 1, "a pwm1 read asks for the on-demand refresh");
+    nv_rs_hwmon_update_pwm(24, 128);
+    CHECK(read_pwm() == 128, "pwm1 serves a fresh duty");
+    nv_rs_hwmon_update_pwm(24, 0);
+    mock_jiffies += 1000;
+    CHECK(read_pwm() == 0, "a fresh duty of 0 is a valid reading");
+    /* The publisher stops (runtime stopped or device suspended). */
+    mock_jiffies += 6000;
+    CHECK(read_pwm() == -ENODATA, "pwm1 expires past the maximum age");
+    mock_jiffies -= 6000;
+    CHECK(read_pwm() == -ENODATA, "an expired duty stays invalid until republished");
+    nv_rs_hwmon_update_pwm(24, 255);
+    CHECK(read_pwm() == 255, "pwm1 recovers on the next publication");
+    nv_rs_hwmon_update_pwm(24, -1);
+    CHECK(read_pwm() == -ENODATA, "an unreadable duty is published as -ENODATA");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -925,6 +957,7 @@ int main(void)
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
     test_fan_curve_summary();
+    test_pwm_expires_and_refreshes();
 #else
     test_disabled_hwmon_stubs();
 #endif

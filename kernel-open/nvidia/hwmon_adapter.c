@@ -120,6 +120,8 @@ struct nv_rs_hwmon_slot {
     atomic_t mem_util_pct;
     atomic_t pstate;
     atomic_t fan_pwm;
+    /* When fan_pwm was last published; written and read under sample_lock. */
+    unsigned long fan_pwm_stamp;
     bool fan_curve_valid;
     struct nv_rs_fan_curve_info fan_curve;
 };
@@ -462,6 +464,34 @@ static int nv_rs_hwmon_read_live(struct nv_rs_hwmon_slot *slot, int idx,
     return 0;
 }
 
+/* pwm1 is a live reading like the channels above: it asks for a refresh
+ * and is served only while its last publication is inside the served-age
+ * window, so a duty published before the runtime stopped or the device
+ * suspended expires instead of being reported as current. A published
+ * duty of 0 is a valid reading. */
+static int nv_rs_hwmon_read_pwm(struct nv_rs_hwmon_slot *slot, long *val)
+{
+    unsigned long flags;
+    int pwm;
+
+    nv_rs_hwmon_maybe_refresh(slot);
+    spin_lock_irqsave(&slot->sample_lock, flags);
+    pwm = atomic_read(&slot->fan_pwm);
+    if (READ_ONCE(slot->removing)) {
+        pwm = -1;
+    } else if (pwm >= 0 && !nv_rs_hwmon_age_fresh(slot, slot->fan_pwm_stamp)) {
+        /* Stays invalid until the next publication, so a jiffies
+         * wraparound cannot revive it. */
+        atomic_set(&slot->fan_pwm, -1);
+        pwm = -1;
+    }
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+    if (pwm < 0)
+        return -ENODATA;
+    *val = pwm;
+    return 0;
+}
+
 static int nv_rs_hwmon_read(struct device *dev,
                             enum hwmon_sensor_types type,
                             u32 attr,
@@ -515,13 +545,8 @@ static int nv_rs_hwmon_read(struct device *dev,
             return nv_rs_hwmon_read_live(slot, NV_RS_HWMON_LIVE_VOLT, val);
         return -EOPNOTSUPP;
     case hwmon_pwm:
-        if (attr == hwmon_pwm_input) {
-            int pwm = atomic_read(&slot->fan_pwm);
-            if (pwm < 0)
-                return -ENODATA;
-            *val = pwm;
-            return 0;
-        }
+        if (attr == hwmon_pwm_input)
+            return nv_rs_hwmon_read_pwm(slot, val);
         return -EOPNOTSUPP;
     default:
         return -EOPNOTSUPP;
@@ -781,6 +806,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     atomic_set(&slot->mem_util_pct, 0);
     atomic_set(&slot->pstate, 0);
     atomic_set(&slot->fan_pwm, -1);
+    slot->fan_pwm_stamp = 0;
     slot->fan_curve_valid = false;
     memset(&slot->fan_curve, 0, sizeof(slot->fan_curve));
 
@@ -940,7 +966,12 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
         if (READ_ONCE(slot->in_use)) {
             smp_rmb();
             if (READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+
+                spin_lock_irqsave(&slot->sample_lock, flags);
                 atomic_set(&slot->fan_pwm, clamped);
+                slot->fan_pwm_stamp = jiffies;
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
                 return;
             }
         }
