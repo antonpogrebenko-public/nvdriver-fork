@@ -43,10 +43,16 @@ impl From<NvStatus> for Error {
     }
 }
 
-/// gp102_fb_vpr_scrub_required (fb/gp102.c:35-41).
+/// gp102_fb_vpr_scrub_required (fb/gp102.c:35-41). Unlike Nouveau, a readback that is a PRI
+/// error word or all ones is an error: such a word can have bit 4 clear, which would read as
+/// "not locked" and skip the scrubber (or pass the check after it).
 pub fn scrub_required<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
     io.write32(VPR_INFO, 2)?;
-    Ok(io.read32(VPR_INFO)? & 0x10 != 0)
+    let info = io.read32(VPR_INFO)?;
+    if super::gr_golden::is_pri_error(info) {
+        return Err(crate::rmapi::status::INVALID_STATE);
+    }
+    Ok(info & 0x10 != 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +330,9 @@ mod tests {
         halts: bool,
         releases: bool,
         mailbox: u32,
+        /// What index 2 of `VPR_INFO` reads instead of the lock state: always, or once started.
+        vpr_fault: Option<u32>,
+        vpr_fault_after_start: Option<u32>,
         top: [u32; 6],
     }
 
@@ -339,6 +348,8 @@ mod tests {
                 halts: true,
                 releases: true,
                 mailbox: 0,
+                vpr_fault: None,
+                vpr_fault_after_start: None,
                 top: [
                     // GR: type 0, a chain of three entries.
                     0x8000_0003,
@@ -358,7 +369,10 @@ mod tests {
             Ok(match offset {
                 0 => 0x1320_00a1,
                 PMC_ENABLE => self.pmc,
-                VPR_INFO if self.vpr_index == 2 => 0x2a | (u32::from(self.locked) << 4),
+                VPR_INFO if self.vpr_index == 2 => self
+                    .vpr_fault
+                    .or(self.vpr_fault_after_start.filter(|_| self.started))
+                    .unwrap_or(0x2a | (u32::from(self.locked) << 4)),
                 VPR_INFO => self.vpr_index,
                 0x2_2700..0x2_2800 => *self.top.get(((offset - TOP) / 4) as usize).unwrap_or(&0),
                 o if o == NVDEC + 0xd00 => u32::from(self.debug) << 20,
@@ -435,6 +449,27 @@ mod tests {
         assert_eq!(device.writes, [(VPR_INFO, 2)]);
         device.locked = false;
         assert_eq!(scrub_required(&mut device), Ok(false));
+    }
+
+    /// A PRI error word or a dead bus is not an answer, whatever its bit 4 says.
+    #[test]
+    fn scrub_required_refuses_a_failed_readback() {
+        for word in [0xbadf_1100, 0xbad0_0200, 0xbadf_5040, u32::MAX] {
+            let mut device = Device::new();
+            device.vpr_fault = Some(word);
+            assert_eq!(
+                scrub_required(&mut device),
+                Err(crate::rmapi::status::INVALID_STATE),
+                "{word:#x}"
+            );
+        }
+        // The check after a scrubber run reports the same thing instead of success.
+        let mut device = Device::new();
+        device.vpr_fault_after_start = Some(0xbadf_1100);
+        assert_eq!(
+            scrub(&mut device, &blob(0x100)),
+            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+        );
     }
 
     #[test]
