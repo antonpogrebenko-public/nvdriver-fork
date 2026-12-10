@@ -1142,6 +1142,29 @@ pub fn mclk_reads_p8(mux_f0: u32, ref_coeff: u32, ref_sdm: u32) -> bool {
         && refmpll_khz(ref_coeff, ref_sdm).is_some_and(|khz| khz <= MCLK_P8_KHZ + MCLK_P8_KHZ / 100)
 }
 
+/// P0 memory clock: DRAMPLL at 5508 MHz, the state SEQ2 leaves and SEQ3 was traced from.
+///
+/// Evidence class: original-driver mmiotrace observation (P0 bundle `0x132024=0x00053201`,
+/// `0x132034=0x0e5f1000`, `0x132004=0x00011401`), decoded with `mclk_khz`.
+pub const MCLK_P0_KHZ: u32 = 5_508_000;
+
+/// True only when the clock registers positively read back as "DRAM on DRAMPLL at P0"
+/// (within 1 %): the one state the P0 -> P5 script (SEQ3) was observed to start from.
+///
+/// A failed BAR0 read, REFMPLL (P8 or P5), a transitional mux value and an undecodable
+/// coefficient all answer false.
+pub fn mclk_reads_p0(mux_f0: u32, ref_coeff: u32, ref_sdm: u32, dram_coeff: u32) -> bool {
+    if [mux_f0, ref_coeff, ref_sdm, dram_coeff]
+        .iter()
+        .any(|&value| super::gr_golden::is_pri_error(value))
+    {
+        return false;
+    }
+    mux_f0 & 3 == 2
+        && mclk_khz(mux_f0, ref_coeff, ref_sdm, dram_coeff)
+            .is_some_and(|khz| khz.abs_diff(MCLK_P0_KHZ) <= MCLK_P0_KHZ / 100)
+}
+
 /// How the teardown last resort for a latched MCLK failure ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TeardownOutcome {
@@ -1174,7 +1197,8 @@ impl TeardownOutcome {
 
 pub struct TeardownFlags<'a> {
     pub transport_failed: bool,
-    /// DRAM was left at P0 by a failure that predates this teardown.
+    /// The bookkeeping says DRAM was left at P0 by a failure that predates this teardown.
+    /// The registers have the last word: see `teardown_last_resort` step 1.
     pub retry_mclk: bool,
     pub clock_changed: &'a mut bool,
     pub voltage_changed: &'a mut bool,
@@ -1184,8 +1208,11 @@ pub struct TeardownFlags<'a> {
 /// the GPU does not inherit a raised rail when that can be shown to be avoidable.
 ///
 /// Order, with every step conditional on the one before:
-/// 1. `retry_mclk` (DRAM was left at P0 by an earlier failure): run the P0 -> P8 scripts
-///    once more. A failure stops here.
+/// 1. `retry_mclk` (DRAM was left at P0 by an earlier failure) and the memory clock reads
+///    back at P0: run the P0 -> P8 scripts once more. A failure stops here. The flag alone
+///    is not enough: a restore that failed after SEQ3 leaves it set with DRAM at P5 or P8,
+///    and SEQ3 was only ever observed from P0. Without a positive P0 reading no script
+///    runs and step 2 decides.
 /// 2. Read the memory clock back. Anything other than a positive P8 reading stops here.
 /// 3. Only then lower the core clocks and the logic rail to the boot point, clocks first
 ///    (`gp107_clock_transition::restore_clock_and_voltage`); a failed clock restore stops
@@ -1193,15 +1220,17 @@ pub struct TeardownFlags<'a> {
 ///
 /// The rail is therefore never lowered while the memory clock may be above P8 or the core
 /// clocks may be above the boot point.
-pub fn teardown_last_resort<Ctx, RestoreMclk, MclkAtP8, RestoreClock, RestoreVoltage>(
+pub fn teardown_last_resort<Ctx, MclkAtP0, RestoreMclk, MclkAtP8, RestoreClock, RestoreVoltage>(
     ctx: &mut Ctx,
     flags: TeardownFlags<'_>,
+    mclk_at_p0: MclkAtP0,
     restore_mclk: RestoreMclk,
     mclk_at_p8: MclkAtP8,
     restore_clock: RestoreClock,
     restore_voltage: RestoreVoltage,
 ) -> TeardownOutcome
 where
+    MclkAtP0: FnOnce(&mut Ctx) -> bool,
     RestoreMclk: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
     MclkAtP8: FnOnce(&mut Ctx) -> bool,
     RestoreClock: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
@@ -1210,7 +1239,7 @@ where
     if flags.transport_failed {
         return TeardownOutcome::TransportPoisoned;
     }
-    if flags.retry_mclk {
+    if flags.retry_mclk && mclk_at_p0(ctx) {
         if let Err(status) = restore_mclk(ctx) {
             return TeardownOutcome::MclkRestoreFailed(status);
         }
@@ -1619,8 +1648,29 @@ mod tests {
         at_p8: bool,
         core: Result<(), NvStatus>,
         voltage: Result<(), NvStatus>,
-    ) -> (TeardownOutcome, [&'static str; 4], usize, bool, bool) {
-        let mut events = [""; 4];
+    ) -> (TeardownOutcome, [&'static str; 5], usize, bool, bool) {
+        teardown_from(
+            transport_failed,
+            retry_mclk,
+            true,
+            mclk,
+            at_p8,
+            core,
+            voltage,
+        )
+    }
+
+    /// As `teardown`, with the P0 reading that gates the script replay given explicitly.
+    fn teardown_from(
+        transport_failed: bool,
+        retry_mclk: bool,
+        at_p0: bool,
+        mclk: Result<(), NvStatus>,
+        at_p8: bool,
+        core: Result<(), NvStatus>,
+        voltage: Result<(), NvStatus>,
+    ) -> (TeardownOutcome, [&'static str; 5], usize, bool, bool) {
+        let mut events = [""; 5];
         let mut n = 0usize;
         let mut clock_changed = true;
         let mut voltage_changed = true;
@@ -1631,6 +1681,11 @@ mod tests {
                 retry_mclk,
                 clock_changed: &mut clock_changed,
                 voltage_changed: &mut voltage_changed,
+            },
+            |(ev, len)| {
+                ev[**len] = "phase";
+                **len += 1;
+                at_p0
             },
             |(ev, len)| {
                 ev[**len] = "mclk";
@@ -1661,7 +1716,10 @@ mod tests {
         let (outcome, events, n, clock_changed, voltage_changed) =
             teardown(false, true, Ok(()), true, Ok(()), Ok(()));
         assert_eq!(outcome, TeardownOutcome::Restored);
-        assert_eq!(&events[..n], &["mclk", "readback", "core", "voltage"]);
+        assert_eq!(
+            &events[..n],
+            &["phase", "mclk", "readback", "core", "voltage"]
+        );
         assert!(!clock_changed && !voltage_changed);
 
         // DRAM was never taken to P0: no script, but the readback still decides.
@@ -1676,14 +1734,14 @@ mod tests {
         let (outcome, events, n, clock_changed, voltage_changed) =
             teardown(false, true, Err(NvStatus(0x65)), true, Ok(()), Ok(()));
         assert_eq!(outcome, TeardownOutcome::MclkRestoreFailed(NvStatus(0x65)));
-        assert_eq!(&events[..n], &["mclk"]);
+        assert_eq!(&events[..n], &["phase", "mclk"]);
         assert!(clock_changed && voltage_changed);
 
         // The scripts report success but the clock does not read back at P8.
         let (outcome, events, n, clock_changed, voltage_changed) =
             teardown(false, true, Ok(()), false, Ok(()), Ok(()));
         assert_eq!(outcome, TeardownOutcome::MclkNotAtP8);
-        assert_eq!(&events[..n], &["mclk", "readback"]);
+        assert_eq!(&events[..n], &["phase", "mclk", "readback"]);
         assert!(clock_changed && voltage_changed);
 
         // A poisoned transport can run neither the scripts nor the voltage request.
@@ -1692,6 +1750,48 @@ mod tests {
         assert_eq!(outcome, TeardownOutcome::TransportPoisoned);
         assert_eq!(n, 0);
         assert!(clock_changed && voltage_changed);
+    }
+
+    #[test]
+    fn teardown_replays_the_scripts_only_from_a_positive_p0_readback() {
+        // A restore that failed after SEQ3 left the flag set with DRAM already at P8: no
+        // script runs and the P8 readback lets the rail down.
+        let (outcome, events, n, clock_changed, voltage_changed) =
+            teardown_from(false, true, false, Ok(()), true, Ok(()), Ok(()));
+        assert_eq!(outcome, TeardownOutcome::Restored);
+        assert_eq!(&events[..n], &["phase", "readback", "core", "voltage"]);
+        assert!(!clock_changed && !voltage_changed);
+
+        // The same failure with DRAM at P5 (or unreadable): no script, and the rail stays.
+        let (outcome, events, n, clock_changed, voltage_changed) =
+            teardown_from(false, true, false, Ok(()), false, Ok(()), Ok(()));
+        assert_eq!(outcome, TeardownOutcome::MclkNotAtP8);
+        assert_eq!(&events[..n], &["phase", "readback"]);
+        assert!(clock_changed && voltage_changed);
+    }
+
+    #[test]
+    fn p0_readback_is_positive_only_for_drampll_at_5508_mhz() {
+        // P0 bundle of the trace.
+        assert!(mclk_reads_p0(2, 0x0005_3201, 0x0e5f_1000, 0x0001_1401));
+        // P8 and P5 on REFMPLL, and transitional or unset mux values.
+        assert!(!mclk_reads_p0(1, 0x0004_3b01, 0x0667_1000, 0x0001_1401));
+        assert!(!mclk_reads_p0(1, 0x0002_3b01, 0x0667_1000, 0x0001_1401));
+        assert!(!mclk_reads_p0(3, 0x0005_3201, 0x0e5f_1000, 0x0001_1401));
+        assert!(!mclk_reads_p0(0, 0x0005_3201, 0x0e5f_1000, 0x0001_1401));
+        // DRAMPLL selected but not at the P0 frequency (N halved), or undecodable.
+        assert!(!mclk_reads_p0(2, 0x0005_3201, 0x0e5f_1000, 0x0001_0a01));
+        assert!(!mclk_reads_p0(2, 0x0005_3201, 0x0e5f_1000, 0));
+        // Failed BAR0 reads in any of the four words.
+        assert!(!mclk_reads_p0(
+            0xbadf_1302,
+            0x0005_3201,
+            0x0e5f_1000,
+            0x0001_1401
+        ));
+        assert!(!mclk_reads_p0(2, 0xbadf_3201, 0x0e5f_1000, 0x0001_1401));
+        assert!(!mclk_reads_p0(2, 0x0005_3201, 0xffff_ffff, 0x0001_1401));
+        assert!(!mclk_reads_p0(2, 0x0005_3201, 0x0e5f_1000, 0xffff_ffff));
     }
 
     #[test]

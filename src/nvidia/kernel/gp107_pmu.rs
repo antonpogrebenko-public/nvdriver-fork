@@ -1722,7 +1722,9 @@ impl ClockHardware {
     /// The P0 -> P8 scripts are replayed only when DRAM was left at P0 by a failure that
     /// predates this teardown: `restore()` has just run them if the latch is new, and a
     /// latch without `mclk_p0_active` means SEQ2 never completed, a state SEQ3 was never
-    /// observed from. In every case the rail moves only on a positive P8 readback.
+    /// observed from. `mclk_p0_active` also stays set when a restore failed after SEQ3
+    /// (DRAM at P5 or P8), so the replay additionally needs the clock registers to read
+    /// P0. In every case the rail moves only on a positive P8 readback.
     #[inline(never)]
     fn teardown_last_resort(
         &mut self,
@@ -1747,6 +1749,19 @@ impl ClockHardware {
                 retry_mclk,
                 clock_changed: &mut self.clock_changed,
                 voltage_changed: &mut self.voltage_changed,
+            },
+            |(io, _, _, _, _)| {
+                let (Ok(mux_f0), Ok(ref_coeff), Ok(ref_sdm), Ok(dram_coeff)) = (
+                    io.register(0x0013_73f0),
+                    io.register(0x0013_2024),
+                    io.register(0x0013_2034),
+                    io.register(0x0013_2004),
+                ) else {
+                    return false;
+                };
+                io.note(0x4c47_01f3, mux_f0);
+                io.note(0x4c47_01f4, dram_coeff);
+                gp10x_mclk_p0::mclk_reads_p0(mux_f0, ref_coeff, ref_sdm, dram_coeff)
             },
             |(io, transport, seq_buf, _, mclk_active_flag)| {
                 Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
