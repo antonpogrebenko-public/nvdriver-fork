@@ -1709,6 +1709,10 @@ impl ThermalGuard {
     /// - `None` (invalid sensor) or `>= 91 C` on 1 sample: hard-latches until reload.
     /// - `>= stepdown_c` for 3 consecutive samples while `mclk_p0_active`: requests P0 -> P8
     ///   step-down and denies P0 until 30 consecutive samples at `<= cooldown_c`.
+    ///
+    /// The cooldown only lifts the denial. It does not raise the memory clock again: a boost
+    /// that is still held stays at P8, and P0 returns with the next boost acquisition. A
+    /// re-raise under load is a P8 -> P0 transition the stock trace does not show.
     pub fn step(
         &mut self,
         temp_c: Option<u32>,

@@ -282,7 +282,7 @@ size_t nv_rs_gp10x_fan_curve_map_copy(u8 *out, size_t cap)
 }
 static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
-MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; 30..90 accepted, e.g. 60 for idle testing; any other value is ignored and the default applies)");
+MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; 30..90 accepted, e.g. 60 for idle testing; any other value is ignored and the default applies). After a trip, memory P0 is denied until the die has cooled for 30 s and then returns at the next boost acquisition, not during the running one");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
