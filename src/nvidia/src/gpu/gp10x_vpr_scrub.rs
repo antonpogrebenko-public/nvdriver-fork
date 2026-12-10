@@ -22,7 +22,16 @@ const BLOCK: usize = 0x100;
 
 pub trait Io: RegisterIo {
     fn delay_us(&mut self, microseconds: u32);
+    /// A delay of at least this long that gives up the CPU. `scrub` runs in a context that may
+    /// sleep.
+    fn sleep_ms(&mut self, milliseconds: u32);
 }
+
+/// The halt wait of gm200_flcn_fw_boot is 2000 ms. The first millisecond is polled every 10 us
+/// without sleeping, which covers a scrubber that halts promptly; the rest is one sleeping poll
+/// per millisecond, so a scrubber that never halts does not hold a CPU for two seconds.
+const HALT_BUSY_POLLS: u32 = 100;
+const HALT_SLEEP_POLLS: u32 = 1999;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -274,12 +283,16 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     io.write32(engine.base + 0x104, scrubber.plain_base)?;
     io.write32(engine.base + 0x100, 2)?;
     let mut halted = false;
-    for _ in 0..200_000 {
+    for poll in 0..HALT_BUSY_POLLS + HALT_SLEEP_POLLS {
         if io.read32(engine.base + 0x100)? & 0x10 != 0 {
             halted = true;
             break;
         }
-        io.delay_us(10);
+        if poll < HALT_BUSY_POLLS {
+            io.delay_us(10);
+        } else {
+            io.sleep_ms(1);
+        }
     }
     let mailbox = io.read32(engine.base + 0x040)?;
     io.read32(engine.base + 0x044)?;
@@ -333,6 +346,8 @@ mod tests {
         /// What index 2 of `VPR_INFO` reads instead of the lock state: always, or once started.
         vpr_fault: Option<u32>,
         vpr_fault_after_start: Option<u32>,
+        busy_us: u32,
+        slept_ms: u32,
         top: [u32; 6],
     }
 
@@ -350,6 +365,8 @@ mod tests {
                 mailbox: 0,
                 vpr_fault: None,
                 vpr_fault_after_start: None,
+                busy_us: 0,
+                slept_ms: 0,
                 top: [
                     // GR: type 0, a chain of three entries.
                     0x8000_0003,
@@ -399,7 +416,12 @@ mod tests {
     }
 
     impl Io for Device {
-        fn delay_us(&mut self, _: u32) {}
+        fn delay_us(&mut self, microseconds: u32) {
+            self.busy_us += microseconds;
+        }
+        fn sleep_ms(&mut self, milliseconds: u32) {
+            self.slept_ms += milliseconds;
+        }
     }
 
     /// The layout of the linux-firmware file: container header, heavy-secure header at
@@ -628,6 +650,20 @@ mod tests {
         device.halts = false;
         assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
         assert_falcon_back_in_reset(&device);
+    }
+
+    /// A scrubber that halts at once is never slept on. One that never halts is busy-polled for
+    /// a millisecond and then slept on for the rest of the two seconds.
+    #[test]
+    fn halt_wait_sleeps_after_the_first_millisecond() {
+        let mut device = Device::new();
+        assert_eq!(scrub(&mut device, &blob(0x100)), Ok(()));
+        assert_eq!((device.busy_us, device.slept_ms), (0, 0));
+
+        let mut device = Device::new();
+        device.halts = false;
+        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        assert_eq!((device.busy_us, device.slept_ms), (1000, 1999));
     }
 
     /// The gm200_flcn_disable sequence ends the write log and NVDEC's PMC bit is clear.

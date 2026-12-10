@@ -955,6 +955,14 @@ impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
     }
+    fn sleep_ms(&mut self, milliseconds: u32) {
+        // Timed, not counted: a tick returns early when a signal is pending.
+        let mut clock = crate::clock::LinuxClock;
+        let start = clock.monotonic_ns();
+        while clock.monotonic_ns().wrapping_sub(start) < u64::from(milliseconds) * 1_000_000 {
+            unsafe { nv_rs_os_schedule_tick() };
+        }
+    }
 }
 
 /// Runs the NVDEC scrubber when the VBIOS left the video protected region locked, before the
