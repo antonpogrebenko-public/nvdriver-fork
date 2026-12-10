@@ -1925,7 +1925,7 @@ void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
 }
 void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
 {
-    pr_warn("nvidia_rs: gp10x_power_limit gpu=0x%08x: rejecting out-of-range limit %u mW (allowed %u..=%u mW)\n",
+    pr_warn_ratelimited("nvidia_rs: gp10x_power_limit gpu=0x%08x: rejecting out-of-range limit %u mW (allowed %u..=%u mW)\n",
             gpu_id, req_mw, min_mw, max_mw);
 }
 void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,

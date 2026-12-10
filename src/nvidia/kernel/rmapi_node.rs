@@ -6415,7 +6415,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                             signal_gpu_activity(gid);
                         }
                     }
-                } else if cmd == 0x2080_e61e {
+                } else if cmd == 0x2080_e61e
+                    // The setter answers INVALID_ARGUMENT only for a limit outside the envelope;
+                    // short params and an unsupported policy index fail with other statuses.
+                    && st == nv_rs_core::rmapi::status::INVALID_ARGUMENT.0
+                {
                     if let Some(gid) =
                         (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
                     {

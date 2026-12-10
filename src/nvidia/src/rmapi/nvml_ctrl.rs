@@ -3071,6 +3071,36 @@ mod tests {
         assert_eq!(slot, 15_000);
     }
 
+    /// The kernel logs "rejecting out-of-range limit" for INVALID_ARGUMENT only, so no
+    /// other refusal of this control may use that status.
+    #[test]
+    fn limit_set_answers_invalid_argument_only_for_a_limit_outside_the_envelope() {
+        let limits = GV100_PWR_LIMITS;
+        let mut slot = limits.default_mw;
+        let mut req = [0u8; 12];
+        put(&mut req, 4, limits.default_mw);
+
+        // Valid wattage, unsupported policy index.
+        req[0] = 0x13;
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::NOT_SUPPORTED
+        );
+        // Short parameter block.
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req[..8]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // Only the range failure.
+        req[0] = 0;
+        put(&mut req, 4, limits.max_mw + 1);
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(slot, limits.default_mw);
+    }
+
     #[test]
     fn gv11b_power_limits_follow_dvfs_envelope() {
         use crate::gpu::gv11b_dvfs::{
