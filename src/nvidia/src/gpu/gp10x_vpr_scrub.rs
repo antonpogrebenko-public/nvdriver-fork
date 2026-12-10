@@ -142,6 +142,11 @@ impl<'a> Scrubber<'a> {
         if data_size == 0 || data_size & 3 != 0 || data_base & 3 != 0 {
             return None;
         }
+        // The image is written and patched a word at a time from this offset. Unaligned, a word
+        // could straddle the end of the signature slot (`word` would index past it).
+        if secure_offset & 3 != 0 {
+            return None;
+        }
         range(image, 0, plain_size)?;
         range(image, secure_offset, secure_size)?;
         range(image, data_base, data_size)?;
@@ -468,6 +473,23 @@ mod tests {
         let mut partial = blob.clone();
         partial[0x148 + 6 * 4..][..4].copy_from_slice(&0x1f0u32.to_le_bytes());
         assert_eq!(Scrubber::parse(&partial), None);
+    }
+
+    /// Secure code that does not start on a word is refused: its words would not line up with
+    /// the signature slot, and the last one could reach past the slot's end.
+    #[test]
+    fn unaligned_secure_code_offset_is_refused() {
+        let aligned = blob(0x200);
+        assert!(Scrubber::parse(&aligned).is_some());
+        for offset in [0xfdu32, 0xfe, 0xff] {
+            let mut blob = aligned.clone();
+            blob[0x148 + 5 * 4..][..4].copy_from_slice(&offset.to_le_bytes());
+            assert_eq!(Scrubber::parse(&blob), None, "{offset:#x}");
+        }
+        // The same image with the offset moved by a whole word still parses.
+        let mut blob = aligned.clone();
+        blob[0x148 + 5 * 4..][..4].copy_from_slice(&0xfcu32.to_le_bytes());
+        assert!(Scrubber::parse(&blob).is_some());
     }
 
     #[test]
