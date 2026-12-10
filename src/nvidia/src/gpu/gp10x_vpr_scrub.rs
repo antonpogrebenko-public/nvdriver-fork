@@ -287,11 +287,17 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
 }
 
 /// Runs the scrubber and checks that it released the region (fb/base.c:162-171). The
-/// caller has seen `scrub_required`. NVDEC is left enabled and halted, as Nouveau leaves it.
+/// caller has seen `scrub_required`. After a completed run NVDEC is left enabled and halted, as
+/// Nouveau leaves it. After a failed boot it is put back into reset, which Nouveau does not do
+/// (nvkm_falcon_fw_boot only drops its claim): a scrubber that never halted, or halted with an
+/// error, is not left out of reset in an unknown state. The boot error is what is reported.
 pub fn scrub<I: Io>(io: &mut I, blob: &[u8]) -> Result<(), Error> {
     let scrubber = Scrubber::parse(blob).ok_or(Error::Image)?;
     let engine = top_engine(io, TOP_NVDEC)?.ok_or(Error::NoEngine)?;
-    boot(io, &scrubber, engine)?;
+    if let Err(error) = boot(io, &scrubber, engine) {
+        let _ = disable(io, engine);
+        return Err(error);
+    }
     if scrub_required(io)? {
         return Err(Error::StillLocked);
     }
@@ -577,6 +583,7 @@ mod tests {
 
         device.mailbox = 0x1d;
         assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Mailbox(0x1d)));
+        assert_falcon_back_in_reset(&device);
 
         let mut device = Device::new();
         device.releases = false;
@@ -585,5 +592,19 @@ mod tests {
         let mut device = Device::new();
         device.halts = false;
         assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        assert_falcon_back_in_reset(&device);
+    }
+
+    /// The gm200_flcn_disable sequence ends the write log and NVDEC's PMC bit is clear.
+    fn assert_falcon_back_in_reset(device: &Device) {
+        assert_eq!(
+            device.writes[device.writes.len() - 3..],
+            [
+                (NVDEC + 0x048, 0),
+                (NVDEC + 0x014, u32::MAX),
+                (PMC_ENABLE, 0x4000_2121),
+            ]
+        );
+        assert_eq!(device.pmc & (1 << 15), 0);
     }
 }
