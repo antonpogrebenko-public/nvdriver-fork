@@ -1009,6 +1009,15 @@ pub struct ScopeProbe {
     pub fuse_subp0: u32,
 }
 
+impl ScopeProbe {
+    /// The strap word is a failed BAR0 access (`0xbadf....`, all ones), not a strap. Its
+    /// bits 5:2 can then read as 0, the one strap in scope, so the caller reports a
+    /// register access failure instead of taking the answer (and does not cache it).
+    pub const fn strap_read_failed(&self) -> bool {
+        super::gr_golden::is_pri_error(self.strap)
+    }
+}
+
 /// Scope guard of the MCLK switch: `Some(active_subp0)` only for a GTX 1080 Ti
 /// (`10de:1b06`, GP102, six FBPs) with RAM strap 0 and the traced subpartition layout.
 ///
@@ -1017,7 +1026,8 @@ pub struct ScopeProbe {
 /// Nouveau derives the type from the VBIOS `M0203` table indexed by the same strap
 /// (`nvkm_fb_bios_memtype()`), so no positive GDDR5X register check is made here.
 ///
-/// The fuse word is refused when it reads as a failed BAR0 access (`0xbadf....`, all
+/// A strap word that reads as a failed BAR0 access is refused (`strap_read_failed`). The
+/// fuse word is refused when it reads as a failed BAR0 access (`0xbadf....`, all
 /// ones) or when it gives any layout other than `TRACED_ACTIVE_SUBP0`: the scripts for
 /// another set of fused-off subpartitions were never observed. Its bits above 5 are not
 /// interpreted.
@@ -1026,13 +1036,14 @@ pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
     let strap = (probe.strap & 0x3c) >> 2;
     if chip != 0x132
         || probe.pci_id != PCI_ID_GTX_1080_TI
+        || probe.strap_read_failed()
         || strap != 0
         || probe.fbp_count != FBP_COUNT as u32
     {
         return None;
     }
     let fuse = probe.fuse_subp0;
-    if fuse == u32::MAX || (fuse >> 20) == 0xbad {
+    if super::gr_golden::is_pri_error(fuse) {
         return None;
     }
     let active_subp0 = !(fuse as u8) & FBP_MASK;
@@ -1640,6 +1651,30 @@ mod tests {
         ] {
             assert_eq!(gp102_strap0_scope(&refused), None, "{refused:x?}");
         }
+    }
+
+    #[test]
+    fn scope_guard_refuses_a_failed_strap_read() {
+        // Bits 5:2 of these PRI error words are 0, the in-scope strap.
+        for strap in [0xbadf_1100, 0xbadf_0000, 0xbad0_0200] {
+            let probe = ScopeProbe { strap, ..IN_SCOPE };
+            assert_eq!((strap & 0x3c) >> 2, 0);
+            assert!(probe.strap_read_failed(), "{strap:#x}");
+            assert_eq!(gp102_strap0_scope(&probe), None, "{strap:#x}");
+        }
+        let probe = ScopeProbe {
+            strap: u32::MAX,
+            ..IN_SCOPE
+        };
+        assert!(probe.strap_read_failed());
+        assert_eq!(gp102_strap0_scope(&probe), None);
+        // A real strap word, in scope or not, is not a read failure.
+        assert!(!IN_SCOPE.strap_read_failed());
+        assert!(!ScopeProbe {
+            strap: IN_SCOPE.strap | 0x4,
+            ..IN_SCOPE
+        }
+        .strap_read_failed());
     }
 
     #[test]

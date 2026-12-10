@@ -1910,6 +1910,11 @@ impl ClockHardware {
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
         };
+        if probe.strap_read_failed() {
+            // Not a refusal of the board: the caller propagates it and asks again later.
+            io.note(0x4c47_01ef, probe.strap);
+            return Err(IO_ERROR);
+        }
         let Some(active_subp0) = gp10x_mclk_p0::gp102_strap0_scope(&probe) else {
             // The refused identity, so a log shows which term of the guard said no.
             io.note(0x4c47_01eb, probe.pci_id);
