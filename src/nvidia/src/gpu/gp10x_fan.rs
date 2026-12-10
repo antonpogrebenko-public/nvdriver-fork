@@ -651,16 +651,10 @@ impl FanTables {
         le::idx::put_u16(obj, 0x08, p.sampling_period_ms);
         let (iir_gain_min, iir_lt_ratio, width_lower, width_upper) = if eff.responsive_iir {
             let gain_min = p.iir_gain_min.max(CUSTOM_IIR_GAIN_MIN).min(p.iir_gain_max);
-            let v_lo = sfxp11_5_to_24_8(p.iir_filter_width_lower);
-            let v_hi = sfxp11_5_to_24_8(p.iir_filter_width_upper);
-            let eff_lo = if v_lo > 0 {
-                v_lo.min(CUSTOM_IIR_WIDTH_LOWER_24_8)
-            } else {
-                v_lo
-            };
-            let eff_hi = v_hi
-                .min(CUSTOM_IIR_WIDTH_UPPER_24_8)
-                .max(eff_lo + CUSTOM_IIR_WIDTH_LOWER_24_8);
+            let (eff_lo, eff_hi) = custom_iir_widths(
+                sfxp11_5_to_24_8(p.iir_filter_width_lower),
+                sfxp11_5_to_24_8(p.iir_filter_width_upper),
+            );
             (
                 gain_min,
                 CUSTOM_IIR_LONG_TERM_SAMPLING_RATIO,
@@ -692,6 +686,22 @@ impl FanTables {
         obj[0x60] = p.fan_stop_power_topology_idx;
         Ok(())
     }
+}
+
+/// IIR filter deadband (lower, upper; SFXP24.8 °C) for a custom curve: the VBIOS widths
+/// tightened to the custom limits, with the upper width kept one lower limit above the
+/// lower one. The result is never wider than the VBIOS deadband: where that gap does not
+/// fit under the VBIOS upper width, the VBIOS pair is kept as it is.
+fn custom_iir_widths(v_lo: i32, v_hi: i32) -> (i32, i32) {
+    let eff_lo = if v_lo > 0 {
+        v_lo.min(CUSTOM_IIR_WIDTH_LOWER_24_8)
+    } else {
+        v_lo
+    };
+    if v_hi < eff_lo + CUSTOM_IIR_WIDTH_LOWER_24_8 {
+        return (v_lo, v_hi);
+    }
+    (eff_lo, v_hi.min(CUSTOM_IIR_WIDTH_UPPER_24_8))
 }
 
 fn ufxp16_16_to_pct_round(v: u32) -> u8 {
@@ -2441,5 +2451,31 @@ mod tests {
         assert_eq!(custom_pol[0x2c], 1);
         assert_eq!(le::idx::u32(&custom_pol, 0x30), 0x0080);
         assert_eq!(le::idx::u32(&custom_pol, 0x34), 0x0200);
+
+        // The custom deadband is never wider than the VBIOS one. An upper width of 0.25 C
+        // over a lower width of 0 leaves no room for the 0.5 C gap: the VBIOS pair stays.
+        assert_eq!(custom_iir_widths(0, 0x40), (0, 0x40));
+        assert_eq!(custom_iir_widths(0x40, 0x60), (0x40, 0x60));
+        assert_eq!(custom_iir_widths(-0x100, -0x90), (-0x100, -0x90));
+        // Room for the gap: tightened as before.
+        assert_eq!(custom_iir_widths(0x100, 0x200), (0x80, 0x200));
+        assert_eq!(custom_iir_widths(0x80, 0x1000), (0x80, 0x400));
+        assert_eq!(custom_iir_widths(0, 0x80), (0, 0x80));
+        // And through the serializer, from raw VBIOS widths lower = 0, upper = 8.
+        policy_tbl[5 + 0x0d..5 + 0x0f].copy_from_slice(&8i16.to_le_bytes());
+        policy_tbl[5 + 0x0f..5 + 0x11].copy_from_slice(&0i16.to_le_bytes());
+        let rom = build_synthetic_rom(&OUR_VBIOS_COOLER_TABLE, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let narrow = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap()
+        .with_custom_curve(&curve);
+        assert!(narrow.effective_curve().responsive_iir);
+        narrow.serialize_policy(&mut custom_pol).unwrap();
+        assert_eq!(le::idx::u32(&custom_pol, 0x30), 0);
+        assert_eq!(le::idx::u32(&custom_pol, 0x34), 0x0040);
     }
 }
