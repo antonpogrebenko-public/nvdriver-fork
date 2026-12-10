@@ -799,9 +799,15 @@ impl FanCurve {
 
     /// Evaluates the piecewise-linear user curve at `temp_24_8` (SFXP24.8 °C), clamped to
     /// `[pwm_min_pct, pwm_max_pct]`, returning UFXP16.16 PWM fraction.
+    ///
+    /// The segment is interpolated between the knots as written and the result is clamped.
+    /// Clamping the knots first would flatten a segment whose end lies outside the bounds
+    /// and return less than the requested duty inside them.
     pub fn eval_pwm_16_16(&self, temp_24_8: i32, pwm_min_pct: u8, pwm_max_pct: u8) -> u32 {
         let pts = self.points();
-        let clamp_pct = |p: u8| pct_to_ufxp16_16(p.clamp(pwm_min_pct, pwm_max_pct));
+        let clamp_16_16 =
+            |v: u32| v.clamp(pct_to_ufxp16_16(pwm_min_pct), pct_to_ufxp16_16(pwm_max_pct));
+        let clamp_pct = |p: u8| clamp_16_16(pct_to_ufxp16_16(p));
         let first_t = i32::from(pts[0].temp_c) << 8;
         if temp_24_8 <= first_t {
             return clamp_pct(pts[0].pwm_pct);
@@ -816,13 +822,13 @@ impl FanCurve {
             let t0 = i32::from(pts[i].temp_c) << 8;
             let t1 = i32::from(pts[i + 1].temp_c) << 8;
             if temp_24_8 <= t1 {
-                let p0 = clamp_pct(pts[i].pwm_pct);
-                let p1 = clamp_pct(pts[i + 1].pwm_pct);
+                let p0 = pct_to_ufxp16_16(pts[i].pwm_pct);
+                let p1 = pct_to_ufxp16_16(pts[i + 1].pwm_pct);
                 let dt = (t1 - t0) as u64;
                 let dx = (temp_24_8 - t0) as u64;
                 let num = dx * u64::from(p1 - p0);
                 // Ceil keeps the target at or above the exact linear segment.
-                return p0 + num.div_ceil(dt) as u32;
+                return clamp_16_16(p0 + num.div_ceil(dt) as u32);
             }
             i += 1;
         }
@@ -2361,6 +2367,18 @@ mod tests {
         assert_eq!(eff.eval_pwm_pct(40), 25);
         assert_eq!(eff.eval_pwm_pct(80), 85);
         assert_eq!(eff.eval_pwm_pct(95), 85);
+
+        // A segment that ends above the cooler maximum keeps its requested slope inside
+        // the bounds: 40:25 to 80:100 is 62.5 % at 60 C, not the 55 % that interpolating
+        // between the clamped knots (25 and 85) gives.
+        let steep = FanCurve::parse("40:25,80:100").unwrap();
+        assert_eq!(
+            steep.eval_pwm_16_16(60 << 8, 25, 85),
+            (pct_to_ufxp16_16(25) + pct_to_ufxp16_16(100)).div_ceil(2)
+        );
+        assert_eq!(steep.eval_pwm_16_16(76 << 8, 25, 85), pct_to_ufxp16_16(85));
+        assert_eq!(steep.eval_pwm_16_16(30 << 8, 25, 85), pct_to_ufxp16_16(25));
+        assert_dominates_vbios_and_user(&tables, &steep);
     }
 
     #[test]
