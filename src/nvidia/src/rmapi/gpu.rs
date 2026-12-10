@@ -12351,7 +12351,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
                     return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
                 }
-                if gtx_1080_ti {
+                // The recorded list stands in for the generic one, under the same condition:
+                // without the display fuse neither is available.
+                if gtx_1080_ti && stage.is_some() {
                     return kernel_ce::gtx_1080_ti_engines(params);
                 }
                 match stage {

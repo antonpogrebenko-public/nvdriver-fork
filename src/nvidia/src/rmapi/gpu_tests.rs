@@ -21976,14 +21976,17 @@ fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
 
 #[test]
 fn gp102_recorded_engine_list_is_board_scoped() {
-    for (boot, pci) in [
-        (0x1320_00a1, 0x1b06_10de),
-        (0x1320_00a1, 0x1b00_10de),
-        (0x1340_00a1, 0x1b81_10de),
-        (0x1360_00a1, 0x1c03_10de),
-        (0x1370_00a1, 0x1c82_10de),
-        (0x1370_00a1, 0x1cba_10de),
-        (0x1340_00a1, 0x1b06_10de),
+    for (boot, pci, fuse_read) in [
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1320_00a1, 0x1b00_10de, true),
+        (0x1340_00a1, 0x1b81_10de, true),
+        (0x1360_00a1, 0x1c03_10de, true),
+        (0x1370_00a1, 0x1c82_10de, true),
+        (0x1370_00a1, 0x1cba_10de, true),
+        (0x1340_00a1, 0x1b06_10de, true),
+        // Swept, but the display fuse was never read: no list, as on the generic path.
+        (0x1320_00a1, 0x1b06_10de, false),
+        (0x1320_00a1, 0x1b00_10de, false),
     ] {
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
@@ -21995,8 +21998,13 @@ fn gp102_recorded_engine_list_is_board_scoped() {
         registers[0] = 0xa;
         registers[1] = 1;
         node.gpu_attach_registers(0, &registers).unwrap();
+        if !fuse_read {
+            node.gpus.facts_mut(0xb300).unwrap().display_fuse = None;
+        }
         let mut expected = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
-        if pci == 0x1b06_10de && boot == 0x1320_00a1 {
+        if !fuse_read {
+            assert!(node.gpus.facts(0xb300).unwrap().engine_stage().is_none());
+        } else if pci == 0x1b06_10de && boot == 0x1320_00a1 {
             expected[..4].copy_from_slice(&10u32.to_le_bytes());
             for (i, engine) in [1u32, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26]
                 .iter()
@@ -22036,7 +22044,12 @@ fn gp102_recorded_engine_list_is_board_scoped() {
         };
         let mut params = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
         let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
-        assert_eq!((rc, word(&reply, 28)), (0, 0));
+        let status = if fuse_read {
+            0
+        } else {
+            status::NOT_SUPPORTED.0
+        };
+        assert_eq!((rc, word(&reply, 28)), (0, status));
         assert_eq!(params, expected, "boot={boot:08x} pci={pci:08x}");
     }
 }
