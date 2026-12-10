@@ -2561,6 +2561,11 @@ pub(crate) unsafe fn update_live_telemetry(
             let _ = nv_rs_pci_read32(pci, off, &mut v);
             v
         };
+        // For readings where a refused access (frozen or removed BAR0) must not pass as 0.
+        let checked_read = |off: u32| {
+            let mut v = 0;
+            (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+        };
         let raw_temp = rd(0x2_0400);
         if (raw_temp >> 20) != 0xbad && raw_temp != u32::MAX {
             let c = (raw_temp & 0x1ff) as i32;
@@ -2604,10 +2609,6 @@ pub(crate) unsafe fn update_live_telemetry(
                 (boot_id.boot0_arch >> 4) as u8,
                 boot_id.boot0_impl as u8,
             );
-            let checked_read = |off: u32| {
-                let mut v = 0;
-                (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
-            };
             let live_mclk_khz = match profile.map(|p| p.id) {
                 Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(checked_read),
                 Some(ChipId::Gp100) => {
@@ -2661,9 +2662,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_power_mw = 0;
         }
         let fan_pwm = if let Some(inverted) = f.fan_pwm_inverted {
-            let div = rd(u64::from(nv_rs_core::gpu::fan_cooler::GM107_PWM_DIV_REG));
-            let duty = rd(u64::from(nv_rs_core::gpu::fan_cooler::GM107_PWM_DUTY_REG));
-            let pwm = nv_rs_core::gpu::fan_cooler::decode_gm107_pwm_255(div, duty, inverted);
+            let pwm = nv_rs_core::gpu::fan_cooler::read_gm107_pwm_255(checked_read, inverted);
             f.live_fan_pwm = pwm;
             pwm
         } else {

@@ -50,6 +50,15 @@ pub fn decode_gm107_pwm_255(div_reg: u32, duty_reg: u32, inverted: bool) -> Opti
     Some(((eff_duty * 255 + period / 2) / period).min(255) as u8)
 }
 
+/// Reads the SCI PWM period and duty and decodes them to `pwm1`. `read` returns `None` for
+/// an access the bus refused (frozen or removed BAR0); nothing is decoded then, because a
+/// duty that reads as 0 after a refused access is not a duty of 0.
+pub fn read_gm107_pwm_255(mut read: impl FnMut(u32) -> Option<u32>, inverted: bool) -> Option<u8> {
+    let div = read(GM107_PWM_DIV_REG)?;
+    let duty = read(GM107_PWM_DUTY_REG)?;
+    decode_gm107_pwm_255(div, duty, inverted)
+}
+
 /// Decodes GT215-GM107 tachometer RPM (`tach * 60 / 2` when `ctrl` bit 0 is set).
 pub fn decode_gt215_tach_rpm(ctrl_reg: u32, count_reg: u32) -> Option<u32> {
     if (ctrl_reg >> 20) == 0xbad
@@ -292,6 +301,21 @@ mod tests {
         // A bus error or a duty above the period is rejected.
         assert_eq!(decode_gm107_pwm_255(0xbadf_0000, 0x0000_03a7, true), None);
         assert_eq!(decode_gm107_pwm_255(0x1900_03e8, 0x0000_03e9, true), None);
+
+        // A refused duty read publishes nothing; a duty that really reads 0 is decoded.
+        let regs = |duty: Option<u32>| {
+            move |reg: u32| match reg {
+                GM107_PWM_DIV_REG => Some(0x1900_03e8),
+                GM107_PWM_DUTY_REG => duty,
+                _ => None,
+            }
+        };
+        assert_eq!(read_gm107_pwm_255(regs(None), false), None);
+        assert_eq!(read_gm107_pwm_255(regs(None), true), None);
+        assert_eq!(read_gm107_pwm_255(|_| None, true), None);
+        assert_eq!(read_gm107_pwm_255(regs(Some(0)), false), Some(0));
+        assert_eq!(read_gm107_pwm_255(regs(Some(0)), true), Some(255));
+        assert_eq!(read_gm107_pwm_255(regs(Some(0x3a7)), true), Some(17));
 
         assert_eq!(decode_gt215_tach_rpm(0, 100), None);
         assert_eq!(decode_gt215_tach_rpm(1, 50), Some(1500));
