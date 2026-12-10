@@ -34,7 +34,7 @@
 //! Not modelled: the MIG filter `_nv041750rm` and the decompression-engine substitution
 //! `_nv039783rm` of the handler, neither of which changed an entry in the executed cases.
 use super::class_db::{self, DisplayFuse, Stage};
-use crate::rmapi::status;
+use crate::{le, rmapi::status};
 use nv_rs_abi::NvStatus;
 
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
@@ -467,14 +467,9 @@ pub(crate) fn gtx_1080_ti_engines(params: &mut [u8]) -> NvStatus {
     if params.len() < ENGINES_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
-    for (word, &engine) in params[4..]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(ENGINES.iter())
-    {
-        *word = core::hint::black_box(engine).to_le_bytes();
+    le::set::u32(params, 0, ENGINES.len() as u32);
+    for (index, &engine) in ENGINES.iter().enumerate() {
+        le::idx::put_u32_opaque(params, 4 + index * 4, engine);
     }
     status::OK
 }

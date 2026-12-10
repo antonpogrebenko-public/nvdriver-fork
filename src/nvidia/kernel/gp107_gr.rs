@@ -450,7 +450,7 @@ impl Topology {
     fn floorsweeping(&self) -> GrFloorsweeping {
         let mut tpc_masks = [0; 8];
         for (gpc, dst) in tpc_masks.iter_mut().enumerate().take(self.gpcs as usize) {
-            *dst = core::hint::black_box(self.tpc_mask(gpc));
+            *dst = self.tpc_mask(gpc);
         }
         GrFloorsweeping { gpc_mask: (1 << self.gpcs) - 1, tpc_masks }
     }
@@ -636,7 +636,7 @@ impl Topology {
             }
         }
         for index in 0..8usize {
-            let word = u32::from_le_bytes([skip[index * 4], skip[index * 4 + 1], skip[index * 4 + 2], skip[index * 4 + 3]]);
+            let word = nv_rs_core::le::idx::u32(&skip, index * 4);
             guard.write(0x4064d0 + index as u32 * 4, word)?;
         }
         guard.write(0x406500, 0)?;

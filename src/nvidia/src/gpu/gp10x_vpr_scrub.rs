@@ -10,6 +10,7 @@
 //! falcon/base.c:174-209 and :242-252, engine/nvdec/gm107.c:24-33,
 //! subdev/top/gk104.c:45-68 and :90, subdev/mc/nv04.c:33-46.
 use super::registers::RegisterIo;
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 pub const VPR_INFO: u32 = 0x10_0cd0;
@@ -80,10 +81,6 @@ pub fn top_engine<I: RegisterIo>(io: &mut I, kind: u32) -> Result<Option<Engine>
     Ok(None)
 }
 
-fn word(bytes: &[u8]) -> u32 {
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
 /// A heavy-secure image without a boot loader, as nvkm_falcon_fw_ctor_hs reads it
 /// (falcon/fw.c:205-296, the 0x10de container).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +100,7 @@ pub struct Scrubber<'a> {
 
 impl<'a> Scrubber<'a> {
     pub fn parse(blob: &'a [u8]) -> Option<Self> {
-        let at = |offset: usize| blob.get(offset..offset.checked_add(4)?).map(word);
+        let at = |offset: usize| le::get::u32(blob, offset);
         let range = |bytes: &'a [u8], offset: u32, size: u32| {
             bytes.get(offset as usize..(offset as usize).checked_add(size as usize)?)
         };
@@ -168,8 +165,8 @@ impl<'a> Scrubber<'a> {
     fn word(&self, offset: usize, debug: bool) -> u32 {
         let signature = self.signatures[usize::from(debug)];
         match offset.checked_sub(self.patch) {
-            Some(index) if index < signature.len() => word(&signature[index..]),
-            _ => word(&self.image[offset..]),
+            Some(index) if index < signature.len() => le::idx::u32(signature, index),
+            _ => le::idx::u32(self.image, offset),
         }
     }
 }
