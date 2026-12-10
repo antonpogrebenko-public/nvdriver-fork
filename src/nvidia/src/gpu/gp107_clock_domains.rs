@@ -5,6 +5,7 @@
 //! for performance policy and _nv020305rm serializes the board object group.
 
 use super::{pmu_pmgr::write_boardobjgrp_e32_header, rom_bit};
+use crate::le;
 use nv_rs_abi::NvStatus;
 
 const CLASS: u8 = 0x01;
@@ -276,8 +277,8 @@ impl<'a> ClockDomains<'a> {
                 // Two signed 16-bit factory overclock delta limits.
                 let limits = u32::from_le_bytes([record[3], record[4], record[5], record[6]]);
                 if index == 0 && gpc_factory_delta_khz != 0 {
-                    let min_khz = i32::from(i16::from_le_bytes([record[3], record[4]])) * 1000;
-                    let max_khz = i32::from(i16::from_le_bytes([record[5], record[6]])) * 1000;
+                    let min_khz = i32::from(le::idx::u16(record, 3) as i16) * 1000;
+                    let max_khz = i32::from(le::idx::u16(record, 5) as i16) * 1000;
                     if !(min_khz..=max_khz).contains(&gpc_factory_delta_khz) {
                         return Err(NvStatus::INVALID_ARGUMENT);
                     }

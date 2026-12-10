@@ -36,6 +36,7 @@ use super::{
     gp10x_mclk_p0::PCI_ID_GTX_1080_TI,
     rom_bit,
 };
+use crate::le;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nv_rs_abi::NvStatus;
 
@@ -740,21 +741,6 @@ pub struct Boost3VbiosConfig {
     pub ina3221: Ina3221Config,
 }
 
-fn read_u16(bytes: &[u8], off: usize) -> Option<u16> {
-    let s = bytes.get(off..off + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
-    let s = bytes.get(off..off + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_i32(bytes: &[u8], off: usize) -> Option<i32> {
-    let s = bytes.get(off..off + 4)?;
-    Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
 /// Scope check for GP102 GTX 1080 Ti (`10de:1b06`, `arch == 0x130 && impl == 0x2`).
 pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     if pci_id != PCI_ID_GTX_1080_TI {
@@ -765,7 +751,7 @@ pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
 }
 
 fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refusal> {
-    let Some(ptr) = read_u32(perf, BIT_P_FACTORY_OC_PTR).filter(|&p| p != 0) else {
+    let Some(ptr) = le::get::u32(perf, BIT_P_FACTORY_OC_PTR).filter(|&p| p != 0) else {
         return Ok(0);
     };
     let Some(tbl) = rom.get(ptr as usize..) else {
@@ -785,7 +771,9 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
     if entry0[0] != 1 {
         return Err(Boost3Refusal::FactoryOcTable);
     }
-    let delta_khz = read_i32(entry0, 1).ok_or(Boost3Refusal::FactoryOcTable)?;
+    let delta_khz = le::get::u32(entry0, 1)
+        .map(|raw| raw as i32)
+        .ok_or(Boost3Refusal::FactoryOcTable)?;
     if !(0..=MAX_FACTORY_DELTA_KHZ).contains(&delta_khz) || delta_khz % 1000 != 0 {
         return Err(Boost3Refusal::FactoryOcTable);
     }
@@ -793,7 +781,7 @@ fn parse_factory_oc_delta_khz(rom: &[u8], perf: &[u8]) -> Result<i32, Boost3Refu
 }
 
 fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal> {
-    let ptr = read_u32(perf, BIT_P_VOLT_RAIL_PTR)
+    let ptr = le::get::u32(perf, BIT_P_VOLT_RAIL_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::VoltRailTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::VoltRailTable)?;
@@ -813,7 +801,7 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
 }
 
 fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
-    let ptr = read_u32(perf, BIT_P_POWER_POLICY_PTR)
+    let ptr = le::get::u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
@@ -827,9 +815,9 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
     let entries = tbl.get(hsz..end).ok_or(Boost3Refusal::PowerPolicyTable)?;
     for entry in entries.chunks_exact(esz) {
         if entry[0] == POWER_POLICY_TYPE_TOTAL_GPU && entry[1] == 0 {
-            let min_mw = read_u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let rated_mw = read_u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let max_mw = read_u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
+            let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
+            let rated_mw = le::get::u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
+            let max_mw = le::get::u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
             if min_mw < MIN_POWER_LIMIT_MW
                 || min_mw > rated_mw
                 || rated_mw > max_mw
@@ -845,7 +833,7 @@ fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boo
 }
 
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
-    let ptr = read_u32(perf, BIT_P_THERM_POLICY_PTR)
+    let ptr = le::get::u32(perf, BIT_P_THERM_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::ThermalPolicyTable)? as usize;
     let tbl = rom.get(ptr..).ok_or(Boost3Refusal::ThermalPolicyTable)?;
@@ -866,7 +854,7 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal>
     if entry[0] != 1 {
         return Err(Boost3Refusal::ThermalPolicyTable);
     }
-    let raw = read_u16(entry, 2).ok_or(Boost3Refusal::ThermalPolicyTable)?;
+    let raw = le::get::u16(entry, 2).ok_or(Boost3Refusal::ThermalPolicyTable)?;
     let target_c = u32::from(raw >> 5);
     if !(MIN_THERMAL_TARGET_C..=DEFAULT_THERMAL_TARGET_C).contains(&target_c) {
         return Err(Boost3Refusal::ThermalPolicyTable);
@@ -876,13 +864,13 @@ fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal>
 
 fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3Refusal> {
     // DCB 4.1 header -> I2C table (+0x04) and EXTDEV table (+0x12) (Nouveau bios/{i2c,extdev}.c).
-    let dcb_ptr = usize::from(read_u16(rom, 0x36).ok_or(Boost3Refusal::Ina3221Vbios)?);
+    let dcb_ptr = usize::from(le::get::u16(rom, 0x36).ok_or(Boost3Refusal::Ina3221Vbios)?);
     let dcb = rom.get(dcb_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
     if dcb.len() < 0x16 || dcb[0] != 0x41 || dcb[1] < 0x16 {
         return Err(Boost3Refusal::Ina3221Vbios);
     }
-    let i2c_ptr = usize::from(read_u16(dcb, 4).ok_or(Boost3Refusal::Ina3221Vbios)?);
-    let ext_ptr = usize::from(read_u16(dcb, 0x12).ok_or(Boost3Refusal::Ina3221Vbios)?);
+    let i2c_ptr = usize::from(le::get::u16(dcb, 4).ok_or(Boost3Refusal::Ina3221Vbios)?);
+    let ext_ptr = usize::from(le::get::u16(dcb, 0x12).ok_or(Boost3Refusal::Ina3221Vbios)?);
     let i2c = rom.get(i2c_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
     let ext = rom.get(ext_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
     if i2c.len() < 6 || i2c[0] != 0x41 || i2c[1] < 6 || i2c[3] < 4 {
@@ -893,7 +881,7 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
     }
 
     // BIT 'P' +0x28 Power Sensors / ICCSENSE v2.0 (Nouveau bios/iccsense.c + PMGR_27 mmiotrace).
-    let ps_ptr = read_u32(perf, BIT_P_ICCSENSE_PTR)
+    let ps_ptr = le::get::u32(perf, BIT_P_ICCSENSE_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::Ina3221Vbios)? as usize;
     let ps = rom.get(ps_ptr..).ok_or(Boost3Refusal::Ina3221Vbios)?;
@@ -935,7 +923,8 @@ fn parse_ina3221_vbios(rom: &[u8], perf: &[u8]) -> Result<Ina3221Config, Boost3R
         let ccb_row = i2c
             .get(ccb_off..ccb_off + usize::from(i2c[3]))
             .ok_or(Boost3Refusal::Ina3221Vbios)?;
-        let drive_port = u32::from(read_u16(ccb_row, 0).ok_or(Boost3Refusal::Ina3221Vbios)? & 0x1f);
+        let drive_port =
+            u32::from(le::get::u16(ccb_row, 0).ok_or(Boost3Refusal::Ina3221Vbios)? & 0x1f);
         if drive_port >= super::pmgr_i2c::PMGR_I2C_MAX_PORTS {
             return Err(Boost3Refusal::Ina3221Vbios);
         }
@@ -1008,10 +997,7 @@ pub fn build_clk_load_fll_rpc() -> [u8; CLK_LOAD_RPC_BYTES] {
 /// Initialize stock `PERF` `VFE_EQU_MONITOR_SET` (`unit 0x13 fn 0x0d`, mmiotrace L808915-L809173).
 /// Registers `rel_vfe_idx` in monitor slot 0 (output type `2` = voltage uV).
 pub fn init_vfe_monitor_set_rpc(out: &mut [u8; VFE_MONITOR_SET_BYTES], rel_vfe_idx: u8) {
-    let zero = core::hint::black_box(0u8);
-    for b in out.iter_mut() {
-        *b = core::hint::black_box(zero);
-    }
+    le::idx::zero(out);
     out[1] = UNIT_PERF;
     out[2] = FUNC_VFE_MONITOR_SET;
     out[0x10] = 0x01; // Monitor slot 0 mask.
@@ -1021,10 +1007,7 @@ pub fn init_vfe_monitor_set_rpc(out: &mut [u8; VFE_MONITOR_SET_BYTES], rel_vfe_i
 
 /// Initialize stock `PERF` `VFE_EQU_MONITOR_GET` (`unit 0x13 fn 0x0e`, mmiotrace L809356-L809692).
 pub fn init_vfe_monitor_get_rpc(out: &mut [u8; VFE_MONITOR_GET_BYTES]) {
-    let zero = core::hint::black_box(0u8);
-    for b in out.iter_mut() {
-        *b = core::hint::black_box(zero);
-    }
+    le::idx::zero(out);
     out[1] = UNIT_PERF;
     out[2] = FUNC_VFE_MONITOR_GET;
     out[0x50] = 0x01; // Query slot 0 mask.
@@ -1032,7 +1015,7 @@ pub fn init_vfe_monitor_get_rpc(out: &mut [u8; VFE_MONITOR_GET_BYTES]) {
 
 /// Parse slot 0 voltage in microvolts from a completed `VFE_EQU_MONITOR_GET` reply.
 pub fn parse_vfe_monitor_get_uv(reply: &[u8; VFE_MONITOR_GET_BYTES]) -> Option<u32> {
-    let uv = u32::from_le_bytes([reply[0x10], reply[0x11], reply[0x12], reply[0x13]]);
+    let uv = le::idx::u32(reply, 0x10);
     if (MIN_BOOST3_VREL_UV..=MAX_BOOST3_VOLTAGE_UV).contains(&uv) {
         Some(uv)
     } else if uv > MAX_BOOST3_VOLTAGE_UV && uv <= 1_200_000 {
@@ -1043,35 +1026,22 @@ pub fn parse_vfe_monitor_get_uv(reply: &[u8; VFE_MONITOR_GET_BYTES]) -> Option<u
     }
 }
 
-fn zero_bytes(buf: &mut [u8]) {
-    let zero = core::hint::black_box(0u8);
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(zero);
-    }
-}
-
-fn write_bytes(out: &mut [u8], offset: usize, src: &[u8]) {
-    for (dst, &byte) in out[offset..offset + src.len()].iter_mut().zip(src) {
-        *dst = core::hint::black_box(byte);
-    }
-}
-
 /// Serialize `PMGR` class `0x2a` (`I2C_DEVICE`) with a single INA3221 at slot 0.
 pub fn serialize_pmgr_i2c_device_group(cfg: Ina3221Config, out: &mut [u8]) -> Result<(), NvStatus> {
     if out.len() != PMGR_I2C_DEVICE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes(out);
+    le::idx::zero(out);
     // BOARDOBJGRP_E32 header: type=1, class=0x2a, objSlots=1, mask=0x1.
-    write_bytes(out, 0x00, &[0x01, 0xff, PMGR_CLASS_I2C_DEVICE, 0x00]);
-    write_bytes(out, 0x04, &1u32.to_le_bytes());
-    write_bytes(out, 0x08, &1u32.to_le_bytes());
+    le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_I2C_DEVICE, 0x00]);
+    le::idx::put_u32(out, 0x04, 1);
+    le::idx::put_u32(out, 0x08, 1);
     // Entry 0 (+0x10): INA3221 (0x4e), 8-bit addr (addr_7bit << 1), flags 0x0c28, logical port.
     out[0x10] = 0x4e;
     let addr8 = u16::from(cfg.addr_7bit) << 1;
-    write_bytes(out, 0x16, &addr8.to_le_bytes());
-    write_bytes(out, 0x18, &0x0000_0c28u32.to_le_bytes());
-    write_bytes(out, 0x1c, &cfg.port.to_le_bytes());
+    le::idx::put_u16(out, 0x16, addr8);
+    le::idx::put_u32(out, 0x18, 0x0000_0c28);
+    le::idx::put_u32(out, 0x1c, cfg.port);
     Ok(())
 }
 
@@ -1080,27 +1050,27 @@ pub fn serialize_pmgr_pwr_device_group(cfg: Ina3221Config, out: &mut [u8]) -> Re
     if out.len() != PMGR_PWR_DEVICE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes(out);
+    le::idx::zero(out);
     // BOARDOBJGRP_E32 header: type=1, class=0x27, objSlots=1, mask=0x1.
-    write_bytes(out, 0x00, &[0x01, 0xff, PMGR_CLASS_PWR_DEVICE, 0x00]);
-    write_bytes(out, 0x04, &1u32.to_le_bytes());
-    write_bytes(out, 0x08, &1u32.to_le_bytes());
+    le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_DEVICE, 0x00]);
+    le::idx::put_u32(out, 0x04, 1);
+    le::idx::put_u32(out, 0x08, 1);
     // Entry 0 (+0x20): RM_PMU_PMGR_PWR_DEVICE_INA3221_BOARDOBJ_SET (mmiotrace L759629).
     let base = 0x20;
     out[base] = 0x4e;
-    write_bytes(out, base + 0x04, &0x0000_1000u32.to_le_bytes()); // powerCorrFactor = 1.0 (UFXP20.12)
+    le::idx::put_u32(out, base + 0x04, 0x0000_1000); // powerCorrFactor = 1.0 (UFXP20.12)
     out[base + 0x0c] = 0; // i2cDevIdx = 0
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
         if mohm > 0 && mohm <= 255 {
             let off = base + 0x0e + ch * 4;
             out[off] = 1; // rShunt type = mOhm
             let ufxp8_8 = (mohm as u16) << 8;
-            write_bytes(out, off + 2, &ufxp8_8.to_le_bytes());
+            le::idx::put_u16(out, off + 2, ufxp8_8);
         }
     }
-    write_bytes(out, base + 0x1a, &0x7407u16.to_le_bytes()); // INA3221 config: 3ch continuous, 16-avg
-    write_bytes(out, base + 0x20, &2u32.to_le_bytes()); // maskEnable
-    write_bytes(out, base + 0x24, &0x0000_1000u32.to_le_bytes()); // currCorrectM = 1.0
+    le::idx::put_u16(out, base + 0x1a, 0x7407); // INA3221 config: 3ch continuous, 16-avg
+    le::idx::put_u32(out, base + 0x20, 2); // maskEnable
+    le::idx::put_u32(out, base + 0x24, 0x0000_1000); // currCorrectM = 1.0
     Ok(())
 }
 
@@ -1112,7 +1082,7 @@ pub fn serialize_pmgr_pwr_channel_group(
     if out.len() != PMGR_PWR_CHANNEL_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes(out);
+    le::idx::zero(out);
     let mut mask = 0u32;
     let mut slots = 0u32;
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
@@ -1126,15 +1096,15 @@ pub fn serialize_pmgr_pwr_channel_group(
     }
     // Header (+0x00..+0x30): type=1, class=0x28, PMGR_PWR_MONITOR_TYPE_2X (0x02),
     // samplingPeriodms=100, sampleCount=1, physical & readable masks = active channels.
-    write_bytes(out, 0x00, &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
-    write_bytes(out, 0x04, &slots.to_le_bytes());
-    write_bytes(out, 0x08, &mask.to_le_bytes());
+    le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
+    le::idx::put_u32(out, 0x04, slots);
+    le::idx::put_u32(out, 0x08, mask);
     out[0x0c] = 0x02;
-    write_bytes(out, 0x12, &100u16.to_le_bytes());
-    write_bytes(out, 0x14, &1u32.to_le_bytes());
-    write_bytes(out, 0x18, &mask.to_le_bytes());
-    write_bytes(out, 0x1c, &mask.to_le_bytes());
-    write_bytes(out, 0x20, &[0xff; 5]);
+    le::idx::put_u16(out, 0x12, 100);
+    le::idx::put_u32(out, 0x14, 1);
+    le::idx::put_u32(out, 0x18, mask);
+    le::idx::put_u32(out, 0x1c, mask);
+    le::idx::copy(&mut out[0x20..0x25], &[0xff; 5]);
 
     const RAILS: [u8; 3] = [0xff, 0xfc, 0xfa];
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
@@ -1144,13 +1114,13 @@ pub fn serialize_pmgr_pwr_channel_group(
         let base = 0x30 + ch * 0x150;
         out[base] = 0x03; // PWR_CHANNEL_TYPE_SENSOR
         out[base + 0x04] = RAILS[ch];
-        write_bytes(out, base + 0x0c, &0x0000_1000u32.to_le_bytes()); // pwrCorrSlope = 1.0
-        write_bytes(out, base + 0x18, &0x0000_1000u32.to_le_bytes()); // currCorrSlope = 1.0
+        le::idx::put_u32(out, base + 0x0c, 0x0000_1000); // pwrCorrSlope = 1.0
+        le::idx::put_u32(out, base + 0x18, 0x0000_1000); // currCorrSlope = 1.0
         out[base + 0x30] = 0; // pwrDevIdx = 0 (INA3221)
         out[base + 0x31] = ch as u8; // pwrDevProvIdx = 0/1/2
     }
     // Empty PWR_CHRELATIONSHIP E32 sub-group at +0x2a30.
-    write_bytes(out, 0x2a30, &[0x01, 0xff, 0xff, 0x00]);
+    le::idx::copy(&mut out[0x2a30..0x2a34], &[0x01, 0xff, 0xff, 0x00]);
     Ok(())
 }
 
@@ -1178,7 +1148,7 @@ pub fn init_pmgr_channel_status_request(
     if out.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    zero_bytes(out);
+    le::idx::zero(out);
     let mut mask = 0u32;
     let mut slots = 0u32;
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
@@ -1187,10 +1157,10 @@ pub fn init_pmgr_channel_status_request(
             slots = (ch as u32) + 1;
         }
     }
-    write_bytes(out, 0x00, &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
-    write_bytes(out, 0x04, &slots.to_le_bytes());
-    write_bytes(out, 0x08, &mask.to_le_bytes());
-    write_bytes(out, 0x0c10, &[0x01, 0xff, 0xff, 0x00]);
+    le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
+    le::idx::put_u32(out, 0x04, slots);
+    le::idx::put_u32(out, 0x08, mask);
+    le::idx::copy(&mut out[0x0c10..0x0c14], &[0x01, 0xff, 0xff, 0x00]);
     Ok(())
 }
 
@@ -1208,18 +1178,8 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
             continue;
         }
         let base = 0x10 + ch * 0x60;
-        let pwrmw = u32::from_le_bytes([
-            status[base + 0x0c],
-            status[base + 0x0d],
-            status[base + 0x0e],
-            status[base + 0x0f],
-        ]);
-        let volt_uv = u32::from_le_bytes([
-            status[base + 0x14],
-            status[base + 0x15],
-            status[base + 0x16],
-            status[base + 0x17],
-        ]);
+        let pwrmw = le::idx::u32(status, base + 0x0c);
+        let volt_uv = le::idx::u32(status, base + 0x14);
         if (9_000_000..=15_000_000).contains(&volt_uv) {
             valid_bus = true;
         }

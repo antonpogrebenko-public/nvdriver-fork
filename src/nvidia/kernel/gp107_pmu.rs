@@ -2414,7 +2414,7 @@ impl RuntimeClock {
         }
         let rom_image = if boost3.is_some() {
             let mut image = allocation(rom.len())?;
-            for (byte, source) in image.bytes_mut().iter_mut().zip(rom) { *byte = core::hint::black_box(*source); }
+            nv_rs_core::le::idx::copy(image.bytes_mut(), rom);
             Some(image)
         } else { None };
         let storage = allocation(core::mem::size_of::<RuntimeClockData>())?;
