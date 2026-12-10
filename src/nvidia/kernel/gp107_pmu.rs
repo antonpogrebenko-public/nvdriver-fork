@@ -2819,10 +2819,30 @@ impl ClockHardware {
         {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let cur = self.current;
-        if target == cur {
+        if target == self.current {
             return Ok(());
         }
+        // A failure after the first request leaves the point unverified, not unchanged.
+        let mut current = self.current;
+        let mut ctx = (&mut *self, io, transport);
+        let applied = gp10x_boost3::track_transition(
+            &mut ctx,
+            &mut current,
+            target,
+            |(hw, io, transport), cur, target| hw.apply_operating_point(io, transport, cur, target),
+        );
+        self.current = current;
+        applied
+    }
+
+    #[inline(never)]
+    fn apply_operating_point(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        cur: OperatingPoint,
+        target: OperatingPoint,
+    ) -> Result<(), NvStatus> {
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         if target.rail.target_uv > cur.rail.target_uv {
@@ -2855,7 +2875,6 @@ impl ClockHardware {
             let ascending = target.clocks.gpc_khz >= cur.clocks.gpc_khz;
             BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, ascending, packet)?;
         }
-        self.current = target;
         Ok(())
     }
 
@@ -3148,9 +3167,7 @@ impl ClockHardware {
         }
         if latched {
             // Context is latched at rated after repeated failures; ensure clocks are never boosted.
-            if self.current.clocks.gpc_khz > rated.clocks.gpc_khz
-                || self.current.rail.target_uv > rated.rail.target_uv
-            {
+            if gp10x_boost3::above_rated(self.current, rated) {
                 let _ = self.fail_closed_step_down(io, transport, rated, None);
             }
             return;

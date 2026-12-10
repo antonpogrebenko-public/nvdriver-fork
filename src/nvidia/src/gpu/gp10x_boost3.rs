@@ -635,6 +635,55 @@ pub enum FailClosedOutcome {
     Failed { err: NvStatus, clocks_lowered: bool },
 }
 
+/// True when `current` is above `rated` in core clock or in rail voltage.
+pub fn above_rated(current: OperatingPoint, rated: OperatingPoint) -> bool {
+    current.clocks.gpc_khz > rated.clocks.gpc_khz || current.rail.target_uv > rated.rail.target_uv
+}
+
+/// The point to assume after a transition from `cur` to `target` failed part-way: per
+/// field, the higher of the two. Which requests took effect is not known (the rail may be
+/// raised before a rejected FLL request, and an FLL request may be accepted before its
+/// readback times out), so the cache must not understate either.
+pub fn unverified_point(cur: OperatingPoint, target: OperatingPoint) -> OperatingPoint {
+    OperatingPoint {
+        clocks: FllClocks {
+            gpc_khz: cur.clocks.gpc_khz.max(target.clocks.gpc_khz),
+            xbar_khz: cur.clocks.xbar_khz.max(target.clocks.xbar_khz),
+            sys_khz: cur.clocks.sys_khz.max(target.clocks.sys_khz),
+        },
+        rail: if target.rail.target_uv > cur.rail.target_uv {
+            target.rail
+        } else {
+            cur.rail
+        },
+    }
+}
+
+/// Runs the requests of one transition (`apply(ctx, from, to)`) and keeps the cached
+/// operating point honest: `target` on success, `unverified_point` on any failure, so a
+/// later fail-closed step-down sees an above-rated point and issues real requests.
+pub fn track_transition<C, A>(
+    ctx: &mut C,
+    current: &mut OperatingPoint,
+    target: OperatingPoint,
+    apply: A,
+) -> Result<(), NvStatus>
+where
+    A: FnOnce(&mut C, OperatingPoint, OperatingPoint) -> Result<(), NvStatus>,
+{
+    let from = *current;
+    match apply(ctx, from, target) {
+        Ok(()) => {
+            *current = target;
+            Ok(())
+        }
+        Err(err) => {
+            *current = unverified_point(from, target);
+            Err(err)
+        }
+    }
+}
+
 /// Execute the escalating fail-closed step-down sequence when power/thermal telemetry or a
 /// transition RPC fails while boosted above the rated operating point:
 /// 1. Normal transition to `rated` (descending clocks, then rated voltage).
@@ -658,9 +707,7 @@ where
     V: FnMut(&mut C, LogicRail) -> Result<(), NvStatus>,
     R: FnMut(&mut C) -> Result<(), NvStatus>,
 {
-    if current.clocks.gpc_khz <= rated.clocks.gpc_khz
-        && current.rail.target_uv <= rated.rail.target_uv
-    {
+    if !above_rated(*current, rated) {
         return FailClosedOutcome::AlreadyAtRated;
     }
     if is_transport_failed(ctx) {
@@ -1752,6 +1799,74 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    fn test_point(gpc_khz: u32, target_uv: u32) -> OperatingPoint {
+        OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz,
+                xbar_khz: gpc_khz - 100_000,
+                sys_khz: gpc_khz - 300_000,
+            },
+            rail: LogicRail {
+                target_uv,
+                minimum_uv: 775_000,
+            },
+        }
+    }
+
+    #[test]
+    fn a_half_applied_raise_is_stepped_down_for_real() {
+        let rated = test_point(3_164_000, 843_750);
+        let boosted = test_point(3_746_000, 1_050_000);
+
+        // The rail is raised, then the FLL request fails: the cache must not stay at rated.
+        let mut cur = rated;
+        let mut log = std::vec::Vec::new();
+        let failed = track_transition(&mut log, &mut cur, boosted, |log, from, to| {
+            assert_eq!((from, to), (rated, boosted));
+            log.push("raise rail");
+            Err(NvStatus::NOT_SUPPORTED)
+        });
+        assert_eq!(failed, Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(cur, boosted);
+        assert!(above_rated(cur, rated));
+
+        // So the fail-closed step-down issues a real transition instead of "already at rated".
+        let out = execute_fail_closed_step_down(
+            &mut log,
+            &mut cur,
+            rated,
+            |_| false,
+            |log, to| {
+                assert_eq!(to, rated);
+                log.push("transition to rated");
+                Ok(())
+            },
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(out, FailClosedOutcome::SteppedToRated);
+        assert_eq!(cur, rated);
+        assert_eq!(log, std::vec!["raise rail", "transition to rated"]);
+
+        // A failed step down keeps the higher point; success records the target.
+        let mut cur = boosted;
+        assert!(track_transition(&mut (), &mut cur, rated, |_, _, _| Err(NvStatus(0x40))).is_err());
+        assert_eq!(cur, boosted);
+        assert_eq!(
+            track_transition(&mut (), &mut cur, rated, |_, _, _| Ok(())),
+            Ok(())
+        );
+        assert_eq!(cur, rated);
+
+        // Mixed fields: each takes the higher value.
+        let mixed = unverified_point(
+            test_point(3_746_000, 843_750),
+            test_point(3_164_000, 1_050_000),
+        );
+        assert_eq!(mixed, test_point(3_746_000, 1_050_000));
+    }
 
     #[test]
     fn scope_guard_accepts_only_gp102_1080ti() {
