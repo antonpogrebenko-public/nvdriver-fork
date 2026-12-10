@@ -1151,6 +1151,11 @@ void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm)
     (void)gpu_id; (void)pwm;
 }
 
+void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz)
+{
+    (void)gpu_id; (void)power_mw; (void)volt_uv; (void)gpc_mhz;
+}
+
 void nv_rs_hwmon_mark_polled(u32 gpu_id)
 {
     (void)gpu_id;
