@@ -1586,6 +1586,9 @@ const GP100_THERM_TEMP_MASK: u32 = 0x0001_fff8;
 pub const THERMAL_COOLDOWN_DEFAULT_C: u32 = 84;
 pub const THERMAL_STEPDOWN_DEFAULT_C: u32 = 90;
 pub const THERMAL_HARD_LATCH_C: u32 = 91;
+/// Lowest accepted `gp10x_thermal_trip_c` test override (driver policy, not a VBIOS value).
+pub const THERMAL_TRIP_OVERRIDE_MIN_C: u32 = 30;
+const THERMAL_COOLDOWN_GAP_C: u32 = THERMAL_STEPDOWN_DEFAULT_C - THERMAL_COOLDOWN_DEFAULT_C;
 pub const THERMAL_STEPDOWN_SAMPLES: u32 = 3;
 pub const THERMAL_COOLDOWN_SAMPLES: u32 = 30;
 pub const THERMAL_SAMPLE_INTERVAL_NS: u64 = 1_000_000_000;
@@ -1687,11 +1690,17 @@ impl ThermalGuard {
         self.p0_denied || self.latched
     }
 
+    /// Soft-trip and cooldown thresholds. An override outside
+    /// `THERMAL_TRIP_OVERRIDE_MIN_C..=THERMAL_STEPDOWN_DEFAULT_C` is ignored: a lower one
+    /// puts the cooldown threshold below any temperature the die reaches, so a trip would
+    /// never clear, and a higher one would put the soft trip behind the 91 C hard latch.
     pub const fn thresholds(trip_override_c: u32) -> (u32, u32) {
-        if trip_override_c == 0 {
+        if trip_override_c < THERMAL_TRIP_OVERRIDE_MIN_C
+            || trip_override_c > THERMAL_STEPDOWN_DEFAULT_C
+        {
             (THERMAL_STEPDOWN_DEFAULT_C, THERMAL_COOLDOWN_DEFAULT_C)
         } else {
-            (trip_override_c, trip_override_c.saturating_sub(6))
+            (trip_override_c, trip_override_c - THERMAL_COOLDOWN_GAP_C)
         }
     }
 
@@ -3398,6 +3407,12 @@ mod tests {
         let mut g = ThermalGuard::new();
         assert_eq!(ThermalGuard::thresholds(0), (90, 84));
         assert_eq!(ThermalGuard::thresholds(60), (60, 54));
+        assert_eq!(ThermalGuard::thresholds(30), (30, 24));
+        assert_eq!(ThermalGuard::thresholds(90), (90, 84));
+        // Out of range: 6 would need a cooldown at 0 C, 95 lies behind the hard latch.
+        for ignored in [1, 6, 29, 91, 95, u32::MAX] {
+            assert_eq!(ThermalGuard::thresholds(ignored), (90, 84));
+        }
 
         assert_eq!(g.step(Some(60), true, 60), ThermalAction::None);
         assert_eq!(g.step(Some(60), true, 60), ThermalAction::None);
