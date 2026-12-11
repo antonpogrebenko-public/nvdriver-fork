@@ -2599,7 +2599,7 @@ pub(crate) fn gp10x_stored_power_limit_mw(pci: *mut core::ffi::c_void) -> u32 {
 #[inline(never)]
 pub(crate) fn gp10x_publish_power_volt(
     pci: *mut core::ffi::c_void,
-    volt_uv: u32,
+    volt_uv: Option<u32>,
     power_mw: u32,
     power_cap_mw: u32,
     gpc_mhz: Option<u32>,
@@ -2609,6 +2609,8 @@ pub(crate) fn gp10x_publish_power_volt(
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
+                // `None` invalidates in0_input. Power, the cap, and the clock still publish.
+                let volt_uv = nv_rs_core::gpu::gp107_voltage::hwmon_volt_word(volt_uv);
                 GP10X_TELEMETRY.publish_power_volt(
                     gpu_id,
                     volt_uv,
@@ -2822,14 +2824,11 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.live_volt_uv = uv;
             }
         } else if cached.vid_period != 0 {
-            let raw_period = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_PERIOD_REGISTER));
-            let raw_duty = rd(u64::from(nv_rs_core::gpu::gp107_voltage::VID_DUTY_REGISTER));
-            f.live_volt_uv = nv_rs_core::gpu::gp107_voltage::decode_vid_uv(
+            f.live_volt_uv = nv_rs_core::gpu::gp107_voltage::read_vid_uv(
                 cached.vid_period,
                 cached.vid_base_uv,
                 cached.vid_scale_uv,
-                raw_period,
-                raw_duty,
+                checked_read,
             )
             .unwrap_or(0);
         } else if boost3_scope {

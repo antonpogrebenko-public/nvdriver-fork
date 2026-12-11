@@ -2136,7 +2136,7 @@ impl Session {
                 if let Some(sample) = first_sample {
                     crate::rmapi_node::gp10x_publish_power_volt(
                         pci,
-                        initial_uv,
+                        Some(initial_uv),
                         sample.power_mw,
                         sample.power_cap_mw,
                         None,
@@ -2186,7 +2186,7 @@ impl Session {
         let restored = hardware.restore(&mut io, &mut self.transport);
         let pci = io.aperture.guard.pci_token();
         hardware.report_new_mclk_latch(pci, latched_before);
-        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
+        crate::rmapi_node::gp10x_publish_power_volt(pci, Some(0), 0, 0, None);
         crate::rmapi_node::gp10x_clear_vid_calibration(pci);
         let _ = self.release_pmgr(&mut io);
         let restored = if hardware.mclk_restore_failed {
@@ -2900,7 +2900,7 @@ impl ClockHardware {
                 let eff_cap_mw = b3.effective_power_limit_mw(io_ref);
                 crate::rmapi_node::gp10x_publish_power_volt(
                     pci,
-                    self.baseline.rail.target_uv,
+                    Some(self.baseline.rail.target_uv),
                     idle_mw,
                     eff_cap_mw,
                     Some(self.baseline.clocks.gpc_khz / 2000),
@@ -3032,7 +3032,7 @@ impl ClockHardware {
         } else {
             crate::rmapi_node::gp10x_publish_power_volt(
                 pci,
-                point.rail.target_uv,
+                Some(point.rail.target_uv),
                 0,
                 eff_power_cap_mw,
                 gpc_mhz,
@@ -3056,7 +3056,7 @@ impl ClockHardware {
         if !self.raised {
             crate::rmapi_node::gp10x_publish_power_volt(
                 pci,
-                self.current.rail.target_uv,
+                Some(self.current.rail.target_uv),
                 power_mw.unwrap_or(0),
                 eff_power_cap_mw,
                 None,
@@ -3069,7 +3069,7 @@ impl ClockHardware {
             let volt_uv = self.current.rail.target_uv;
             crate::rmapi_node::gp10x_publish_power_volt(
                 pci,
-                volt_uv,
+                Some(volt_uv),
                 mw,
                 eff_power_cap_mw,
                 None,
@@ -3127,7 +3127,7 @@ impl ClockHardware {
             gp10x_boost3::FailClosedOutcome::AlreadyAtRated => {
                 crate::rmapi_node::gp10x_publish_power_volt(
                     pci,
-                    hw.current.rail.target_uv,
+                    Some(hw.current.rail.target_uv),
                     power_mw.unwrap_or(0),
                     eff_power_cap_mw,
                     Some(hw.current.clocks.gpc_khz / 2000),
@@ -3185,7 +3185,7 @@ impl ClockHardware {
                 };
                 crate::rmapi_node::gp10x_publish_power_volt(
                     pci,
-                    volt_uv,
+                    Some(volt_uv),
                     0,
                     eff_power_cap_mw,
                     gpc_mhz,
@@ -3274,7 +3274,7 @@ impl ClockHardware {
             b3.fast_tick_on = false;
         }
         unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-        crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, eff_power_limit_mw, Some(0));
+        crate::rmapi_node::gp10x_publish_power_volt(pci, Some(0), 0, eff_power_limit_mw, Some(0));
         io.note(0x4c47_026f, INVALID_STATE.0);
     }
 
@@ -3337,7 +3337,7 @@ impl ClockHardware {
                 let eff_cap_mw = b3.effective_power_limit_mw(io);
                 crate::rmapi_node::gp10x_publish_power_volt(
                     pci,
-                    self.baseline.rail.target_uv,
+                    Some(self.baseline.rail.target_uv),
                     mw,
                     eff_cap_mw,
                     None,
@@ -3518,12 +3518,19 @@ impl ClockHardware {
             }
         }
 
-        crate::rmapi_node::gp10x_publish_power_volt(
-            pci,
+        // The requested rail is not a VID measurement. `None` leaves in0_input
+        // invalid after a decode failure; power and clock still publish.
+        let tick = gp107_voltage::steady_tick_publish(
             self.current.rail.target_uv,
             power_mw.unwrap_or(0),
-            eff_power_limit_mw,
             None,
+        );
+        crate::rmapi_node::gp10x_publish_power_volt(
+            pci,
+            tick.volt_uv,
+            tick.power_mw,
+            eff_power_limit_mw,
+            tick.gpc_mhz,
         );
 
         if target != self.current {

@@ -155,6 +155,55 @@ pub fn decode_vid_uv(
     (500_000..=1_200_000).contains(&uv).then_some(uv)
 }
 
+/// One steady Boost 3.0 tick's hwmon publication.
+///
+/// `volt_uv` is the `in0_input` argument: `Some` is a live VID measurement,
+/// `None` is an explicit invalidation. Power and clock are published either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SteadyTickPublish {
+    pub volt_uv: Option<u32>,
+    pub power_mw: u32,
+    pub gpc_mhz: Option<u32>,
+}
+
+/// Voltage word for `nv_rs_hwmon_update_gp10x_telemetry`.
+/// `None` is 0, which that adapter treats as ENODATA (`volt_uv >= 1000` is valid).
+pub fn hwmon_volt_word(measured: Option<u32>) -> u32 {
+    measured.unwrap_or(0)
+}
+
+/// Publication of one steady tick.
+///
+/// `requested_uv` is the rail the governor asked for (`current.rail.target_uv`),
+/// not a VID measurement. It is not published: doing so would revive a voltage
+/// a VID decode failure already cleared. Power and clock still publish.
+pub fn steady_tick_publish(
+    _requested_uv: u32,
+    power_mw: u32,
+    gpc_mhz: Option<u32>,
+) -> SteadyTickPublish {
+    SteadyTickPublish {
+        volt_uv: None,
+        power_mw,
+        gpc_mhz,
+    }
+}
+
+/// Reads the PTHERM VID period and duty and decodes them.
+///
+/// `read` returns `None` for an access the bus refused (frozen or removed BAR0).
+/// A refused word is not a register value of 0: duty 0 decodes to `base_uv`.
+pub fn read_vid_uv(
+    period_cfg: u32,
+    base_uv: u32,
+    scale_uv: u32,
+    mut read: impl FnMut(u32) -> Option<u32>,
+) -> Option<u32> {
+    let raw_period = read(VID_PERIOD_REGISTER)?;
+    let raw_duty = read(VID_DUTY_REGISTER)?;
+    decode_vid_uv(period_cfg, base_uv, scale_uv, raw_period, raw_duty)
+}
+
 fn invalid() -> NvStatus {
     NvStatus::INVALID_ARGUMENT
 }
@@ -523,6 +572,40 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn cleared_voltage_stays_invalid_across_a_steady_tick() {
+        // 843_750 µV and 120_000 mW are rails and power samples already used by
+        // the Boost 3.0 telemetry tests. 1582 MHz is a GP10x hwmon clock sample.
+        let requested_uv = 843_750;
+        let tick = steady_tick_publish(requested_uv, 120_000, Some(1582));
+        assert_eq!(hwmon_volt_word(tick.volt_uv), 0);
+        assert_eq!(tick.power_mw, 120_000);
+        assert_eq!(tick.gpc_mhz, Some(1582));
+        // A live VID sample is what validates in0_input. 850_000 µV is the
+        // decode of period 160, duty 64 in the Boost 3.0 VID test.
+        assert_eq!(hwmon_volt_word(Some(850_000)), 850_000);
+    }
+
+    #[test]
+    fn refused_vid_duty_read_decodes_to_none() {
+        // Calibration from the GP10x telemetry test: duty 0 is base_uv, in range.
+        const PERIOD: u32 = 120;
+        const BASE: u32 = 500_000;
+        const SCALE: u32 = 700_000;
+        let regs = |duty: Option<u32>| {
+            move |reg: u32| match reg {
+                VID_PERIOD_REGISTER => Some(PERIOD),
+                VID_DUTY_REGISTER => duty,
+                _ => None,
+            }
+        };
+        assert_eq!(
+            read_vid_uv(PERIOD, BASE, SCALE, regs(Some(0))),
+            decode_vid_uv(PERIOD, BASE, SCALE, PERIOD, 0),
+        );
+        assert_eq!(read_vid_uv(PERIOD, BASE, SCALE, regs(None)), None);
+    }
 
     #[test]
     fn thermal_vid_accepts_only_voltages_in_the_pwm_table() {
