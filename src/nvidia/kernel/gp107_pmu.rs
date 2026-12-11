@@ -1268,7 +1268,13 @@ impl Session {
 
     pub(super) fn failed_at_default_clocks(&self, clock: &mut RuntimeClock) -> bool {
         let hardware = &clock.data().hardware;
-        self.transport.has_failed() && !hardware.clock_changed && !hardware.voltage_changed
+        gp10x_mclk_p0::failed_at_default_clocks(gp10x_mclk_p0::DefaultClockState {
+            transport_failed: self.transport.has_failed(),
+            clock_changed: hardware.clock_changed,
+            voltage_changed: hardware.voltage_changed,
+            mclk_p0_active: hardware.mclk_p0_active,
+            mclk_restore_failed: hardware.mclk_restore_failed,
+        })
     }
 
     pub(super) fn rollback_requires_retirement(&self, clock: &mut RuntimeClock) -> bool {

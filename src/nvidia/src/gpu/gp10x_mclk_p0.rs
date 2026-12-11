@@ -1070,6 +1070,27 @@ pub fn settle_mclk_operation<T>(
     result
 }
 
+/// Hardware clock, rail, and MCLK state checked to decide whether a PMU transport failure
+/// left the operating point intact at boot defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DefaultClockState {
+    pub transport_failed: bool,
+    pub clock_changed: bool,
+    pub voltage_changed: bool,
+    pub mclk_p0_active: bool,
+    pub mclk_restore_failed: bool,
+}
+
+/// True only when the PMU transport has failed while core clocks, logic rail, and DRAM
+/// all remain intact at their boot defaults.
+pub const fn failed_at_default_clocks(state: DefaultClockState) -> bool {
+    state.transport_failed
+        && !state.clock_changed
+        && !state.voltage_changed
+        && !state.mclk_p0_active
+        && !state.mclk_restore_failed
+}
+
 /// The parameter generation a new runtime starts from. The idle tick services
 /// `gp10x_mclk_p0` when the generation differs from the one it last saw, so a mode that
 /// was configured before the runtime existed (at module load, or by a write before the
@@ -1982,6 +2003,58 @@ mod tests {
         // The latch is sticky: a later success or untouched failure does not clear it.
         assert_eq!(settle_mclk_operation(false, &mut failed, Ok(())), Ok(()));
         assert!(failed);
+    }
+
+    #[test]
+    fn failed_at_default_clocks_stays_false_when_mclk_latched_or_active() {
+        // Read-only PMU transport failure at boot defaults disables runtime clock control.
+        let base = DefaultClockState {
+            transport_failed: true,
+            ..DefaultClockState::default()
+        };
+        assert!(failed_at_default_clocks(base));
+        assert!(!failed_at_default_clocks(DefaultClockState {
+            transport_failed: false,
+            ..base
+        }));
+        assert!(!failed_at_default_clocks(DefaultClockState {
+            clock_changed: true,
+            ..base
+        }));
+        assert!(!failed_at_default_clocks(DefaultClockState {
+            voltage_changed: true,
+            ..base
+        }));
+
+        // Failed mode-2 probe: touched hardware, transport failed, core clock/voltage untouched,
+        // MCLK latched. Must return false so the caller keeps clock_available=true and the 1 Hz
+        // tick armed.
+        let mut mclk_restore_failed = false;
+        let _ = settle_mclk_operation::<()>(true, &mut mclk_restore_failed, Err(NvStatus(0x65)));
+        assert!(mclk_restore_failed);
+        assert!(!failed_at_default_clocks(DefaultClockState {
+            mclk_restore_failed,
+            ..base
+        }));
+
+        // Active P0 memory clock is also not at default clocks.
+        assert!(!failed_at_default_clocks(DefaultClockState {
+            mclk_p0_active: true,
+            ..base
+        }));
+
+        // A successful mode-2 probe leaves DRAM at P8 unlatched; a later read-only transport
+        // failure is still at default clocks.
+        let mut clean_latch = false;
+        assert_eq!(
+            settle_mclk_operation(true, &mut clean_latch, Ok(())),
+            Ok(())
+        );
+        assert!(!clean_latch);
+        assert!(failed_at_default_clocks(DefaultClockState {
+            mclk_restore_failed: clean_latch,
+            ..base
+        }));
     }
 
     /// The boost path: scope refusal before the rail moves, then a restore that must run.
