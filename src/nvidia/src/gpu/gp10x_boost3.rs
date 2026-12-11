@@ -1457,7 +1457,13 @@ impl Boost3Ladder {
             .unwrap_or(0)
     }
 
-    /// Highest ladder index whose target voltage is `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
+    /// Highest ladder index at or above the rated index whose target voltage is
+    /// `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`, floored at the rated index (`rated_idx` clamped
+    /// to the last populated entry, or `0` if empty).
+    ///
+    /// The rated index is returned even when its target voltage exceeds the `V_rel` limit
+    /// (`min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`), including when sub-rated entries below it fall
+    /// within the limit.
     pub fn cap_index_for_voltage(&self, vrel_uv: u32) -> usize {
         let limit = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let floor = self.rated_idx.min(self.len.saturating_sub(1));
@@ -4683,5 +4689,46 @@ mod tests {
         assert_eq!(pmgr.record_unload(Ok(())), Ok(()));
         assert!(!pmgr.is_owned());
         assert!(!pmgr.requires_falcon_reset());
+    }
+
+    #[test]
+    fn cap_index_for_voltage_returns_rated_index_even_above_vrel_limit() {
+        // precedence not decided; needs REA/bench
+        let mut ladder = Boost3Ladder::empty();
+        let voltages_uv = [790_000, 820_000, 850_000, 900_000, 950_000];
+        for (i, &target_uv) in voltages_uv.iter().enumerate() {
+            ladder.points[i] = OperatingPoint {
+                clocks: FllClocks {
+                    gpc_khz: 2_800_000 + (i as u32) * 150_000,
+                    xbar_khz: 2_700_000 + (i as u32) * 140_000,
+                    sys_khz: 2_500_000 + (i as u32) * 120_000,
+                },
+                rail: LogicRail {
+                    target_uv,
+                    minimum_uv: 781_250,
+                },
+            };
+        }
+        ladder.len = voltages_uv.len();
+        ladder.rated_idx = 2; // 850_000 uV
+
+        // Even when vrel_uv is below the rated point (and sub-rated points fit under vrel_uv),
+        // cap_index_for_voltage currently returns rated_idx rather than stepping below rated.
+        assert_eq!(ladder.cap_index_for_voltage(825_000), ladder.rated_idx());
+        assert!(ladder.get(ladder.rated_idx()).unwrap().rail.target_uv > 825_000);
+        assert_eq!(ladder.cap_index_for_voltage(750_000), ladder.rated_idx());
+
+        // Above the rated point, it selects the highest index at or below min(vrel_uv, MAX).
+        assert_eq!(ladder.cap_index_for_voltage(910_000), 3);
+
+        // Even when the rated point itself exceeds MAX_BOOST3_VOLTAGE_UV (with a monotonic
+        // ladder), rated_idx is still returned.
+        ladder.points[2].rail.target_uv = MAX_BOOST3_VOLTAGE_UV + 25_000;
+        ladder.points[3].rail.target_uv = MAX_BOOST3_VOLTAGE_UV + 50_000;
+        ladder.points[4].rail.target_uv = MAX_BOOST3_VOLTAGE_UV + 75_000;
+        assert_eq!(
+            ladder.cap_index_for_voltage(MAX_BOOST3_VOLTAGE_UV + 50_000),
+            ladder.rated_idx()
+        );
     }
 }
