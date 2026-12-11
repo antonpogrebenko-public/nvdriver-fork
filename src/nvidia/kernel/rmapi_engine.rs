@@ -38,7 +38,8 @@ use nv_rs_core::mmu::bar1_dynamic::{
 use nv_rs_core::mmu::bar2_setup::directory_pointer;
 use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::rmapi::channel::{
-    ContextBuffer, Engine, Eviction, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
+    decide_ctx_page, decide_restore, ramfc_rmw_confirmed, ContextBuffer, Engine, EncoderCtxPage,
+    EncoderSchedRestore, Eviction, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
     RunlistOwner, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use nv_rs_core::rmapi::memory::Extent;
@@ -7210,6 +7211,36 @@ impl LiveEngine {
         self.deactivate()
     }
 
+    /// Return a context page that nothing references. The cursor still owns it when no later
+    /// allocation moved the bump pointer; otherwise the zeroed page joins the 4 KiB cache.
+    fn release_unreferenced_ctx_page(&mut self, page: u64, saved_cursor: u64) {
+        if self.vram_cursor == page {
+            self.vram_cursor = saved_cursor;
+        } else {
+            let _ = self.free_pt_4k.push(page);
+        }
+    }
+
+    /// Undo an NVENC0 alloc that did not finish. `pointer_installed` is the
+    /// `pramin_write64_checked` `may_have_stored` flag, or true once that store has returned Ok.
+    fn abandon_nvenc_ctx(
+        &mut self,
+        st: NvStatus,
+        sched: u32,
+        page: u64,
+        saved_cursor: u64,
+        pte_installed: bool,
+        pointer_installed: bool,
+    ) -> NvStatus {
+        if decide_ctx_page(pte_installed, pointer_installed) == EncoderCtxPage::Reclaim {
+            self.release_unreferenced_ctx_page(page, saved_cursor);
+        }
+        if decide_restore(pointer_installed) == EncoderSchedRestore::Restore {
+            self.set_encoder_scheduler_mask(sched).err().unwrap_or(st)
+        } else {
+            st
+        }
+    }
     fn wait_teardown_mask_clear(&self, reg: u64, mask: u32) -> bool {
         for _ in 0..50_000 {
             let Some(value) = self.read_pri_register(reg as u32) else {
@@ -8045,9 +8076,11 @@ impl LiveEngine {
         else {
             return false;
         };
-        [(0x210, lo), (0x214, hi), (0xac, ramfc_ac | 0x1_0000)]
+        let ramfc_target = ramfc_ac | 0x1_0000;
+        [(0x210, lo), (0x214, hi), (0xac, ramfc_target)]
             .into_iter()
             .all(|(offset, word)| self.write_gp107_instance_word(instance + offset, word))
+            && ramfc_rmw_confirmed(ramfc_target, self.pramin_read32_checked(instance + 0xac))
     }
 
     fn write_gp107_instance_word(&self, address: u64, value: u32) -> bool {
@@ -10574,6 +10607,7 @@ impl Engine for LiveEngine {
         }
         // 2. Allocate 4 KiB zeroed Falcon engine context buffer in VRAM and map into the
         //    channel's VA space (`PDE3` at instance + 0x200).
+        let saved_cursor = self.vram_cursor;
         let Some(ctx_phys) = self.alloc_vram(0x1000, 0x1000) else {
             if nvenc0 {
                 return self.set_encoder_scheduler_mask(sched).err().unwrap_or(status::NO_MEMORY);
@@ -10587,7 +10621,7 @@ impl Engine for LiveEngine {
         };
         if nvenc0 {
             if let Err(st) = self.pramin_zero_checked(ctx_phys, 0x1000) {
-                return st;
+                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, false, false);
             }
         } else {
             self.pramin_zero(ctx_phys, 0x1000);
@@ -10595,6 +10629,9 @@ impl Engine for LiveEngine {
         let pdb_lo = self.pramin_read32(instance.address + 0x200);
         let pdb_hi = self.pramin_read32(instance.address + 0x204);
         let pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+        // Track whether a PTE for `ctx_phys` has been installed so a later NVENC0
+        // failure retains the backing page while still allowing safe scheduler restore.
+        let mut pte_installed = false;
         let (wfi_lo, wfi_hi) = if pde3 != 0 && (pdb_lo & 0x3) == 0 {
             let va = 0x7f_fff0_0000u64 + u64::from(channel & 0xfff) * 0x1000;
             let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
@@ -10603,15 +10640,40 @@ impl Engine for LiveEngine {
                 let pte = pte4k + pte_idx * 8;
                 let entry = ((ctx_phys >> 12) << 8) | 0x01;
                 let mapped = if nvenc0 {
-                    if let Err(st) = self
-                        .pramin_write64_checked(pte, entry)
-                        .map_err(|(status, _)| status)
-                        .and_then(|()| self.flush_bus_checked())
-                        .and_then(|()| self.flush_tlb_checked(pde3))
-                    {
-                        // The PTE might be visible. Keep its backing reserved and
-                        // leave scheduling disabled until channel teardown.
-                        return st;
+                    match self.pramin_write64_checked(pte, entry) {
+                        Ok(()) => {
+                            pte_installed = true;
+                            if let Err(st) = self
+                                .flush_bus_checked()
+                                .and_then(|()| self.flush_tlb_checked(pde3))
+                            {
+                                // The PTE might be visible. Keep its backing reserved and
+                                // leave scheduling disabled until channel teardown.
+                                return self.abandon_nvenc_ctx(
+                                    st,
+                                    sched,
+                                    ctx_phys,
+                                    saved_cursor,
+                                    true,
+                                    true,
+                                );
+                            }
+                        }
+                        Err((st, may_have_stored)) => {
+                            if !may_have_stored {
+                                self.retire_created_pt_links(pde3, &mut created_links.0);
+                            }
+                            // If a store may have reached the GPU, keep its backing reserved
+                            // and leave scheduling disabled until channel teardown.
+                            return self.abandon_nvenc_ctx(
+                                st,
+                                sched,
+                                ctx_phys,
+                                saved_cursor,
+                                may_have_stored,
+                                may_have_stored,
+                            );
+                        }
                     }
                     true
                 } else {
@@ -10638,19 +10700,51 @@ impl Engine for LiveEngine {
             // Keep scheduling disabled on an ambiguous write to either half.
             let slot = instance.address + 0x290;
             let pointer = u64::from(wfi_lo) | (u64::from(wfi_hi) << 32);
-            if let Err((st, _)) = self.pramin_write64_checked(slot, pointer) {
-                return st;
+            if let Err((st, may_have_stored)) = self.pramin_write64_checked(slot, pointer) {
+                return self.abandon_nvenc_ctx(
+                    st,
+                    sched,
+                    ctx_phys,
+                    saved_cursor,
+                    pte_installed,
+                    may_have_stored,
+                );
             }
             if let Err(st) = self.flush_bus_checked() {
-                return st;
+                return self.abandon_nvenc_ctx(st, sched, ctx_phys, saved_cursor, pte_installed, true);
             }
             match self.pramin_read64_checked(slot) {
                 Ok(value) if value == pointer => {}
-                Ok(_) => return status::INVALID_STATE,
-                Err(st) => return st,
+                Ok(_) => {
+                    return self.abandon_nvenc_ctx(
+                        status::INVALID_STATE,
+                        sched,
+                        ctx_phys,
+                        saved_cursor,
+                        pte_installed,
+                        true,
+                    );
+                }
+                Err(st) => {
+                    return self.abandon_nvenc_ctx(
+                        st,
+                        sched,
+                        ctx_phys,
+                        saved_cursor,
+                        pte_installed,
+                        true,
+                    );
+                }
             }
             if !self.program_gp107_wfi(instance.address, wfi_lo, wfi_hi) {
-                return status::INVALID_STATE;
+                return self.abandon_nvenc_ctx(
+                    status::INVALID_STATE,
+                    sched,
+                    ctx_phys,
+                    saved_cursor,
+                    pte_installed,
+                    true,
+                );
             }
             return match self.set_encoder_scheduler_mask(sched & !rl_bit) {
                 Ok(()) => status::OK,

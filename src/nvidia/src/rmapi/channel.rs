@@ -62,6 +62,54 @@ pub const CLASS_NVDEC: u32 = 0xc3b0;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
+/// What to do with the scheduler mask saved before NVENC0 setup disabled runlist 2.
+///
+/// Restore only when the context-pointer store was not attempted. A store that
+/// happened, or that may have happened, leaves the runlist disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderSchedRestore {
+    Restore,
+    KeepDisabled,
+}
+
+#[inline]
+pub const fn decide_restore(may_have_stored: bool) -> EncoderSchedRestore {
+    if may_have_stored {
+        EncoderSchedRestore::KeepDisabled
+    } else {
+        EncoderSchedRestore::Restore
+    }
+}
+
+/// Whether the 4 KiB engine context page is still private to a failed NVENC0 alloc.
+///
+/// Reclaim it only when neither a PTE nor the context pointer was installed.
+/// Retain it when either may still reference the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderCtxPage {
+    Reclaim,
+    Retain,
+}
+
+#[inline]
+pub const fn decide_ctx_page(pte_installed: bool, pointer_installed: bool) -> EncoderCtxPage {
+    if pte_installed || pointer_installed {
+        EncoderCtxPage::Retain
+    } else {
+        EncoderCtxPage::Reclaim
+    }
+}
+
+/// The RAMFC read-modify-write is confirmed only when a later read matches the stored word.
+/// A missing readback is not confirmation, so the alloc must not return OK.
+#[inline]
+pub const fn ramfc_rmw_confirmed(stored: u32, readback: Option<u32>) -> bool {
+    match readback {
+        Some(word) => word == stored,
+        None => false,
+    }
+}
+
 #[inline]
 pub const fn is_compute_class(class: u32) -> bool {
     matches!(
@@ -8586,5 +8634,28 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn decide_restore_puts_the_runlist_back_when_the_pointer_store_was_not_attempted() {
+        assert_eq!(decide_restore(false), EncoderSchedRestore::Restore);
+        assert_eq!(decide_restore(true), EncoderSchedRestore::KeepDisabled);
+    }
+
+    #[test]
+    fn decide_ctx_page_reclaims_only_when_neither_pte_nor_pointer_was_installed() {
+        assert_eq!(decide_ctx_page(false, false), EncoderCtxPage::Reclaim);
+        assert_eq!(decide_ctx_page(true, false), EncoderCtxPage::Retain);
+        assert_eq!(decide_ctx_page(false, true), EncoderCtxPage::Retain);
+        assert_eq!(decide_ctx_page(true, true), EncoderCtxPage::Retain);
+    }
+
+    #[test]
+    fn ramfc_rmw_confirmed_requires_the_readback_to_match_the_stored_word() {
+        let stored = 0x20u32 | 0x1_0000;
+        assert!(ramfc_rmw_confirmed(stored, Some(stored)));
+        assert!(!ramfc_rmw_confirmed(stored, Some(0x20)));
+        assert!(!ramfc_rmw_confirmed(stored, None));
+        assert!(!ramfc_rmw_confirmed(0, Some(0x1_0000)));
     }
 }
