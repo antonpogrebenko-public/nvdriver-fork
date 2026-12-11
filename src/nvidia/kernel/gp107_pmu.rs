@@ -2672,14 +2672,17 @@ impl ClockHardware {
             if !b3.faulted {
                 let rated_idx = b3.ladder().rated_idx();
                 b3.rated_point = target;
-                b3.gov.reset_at(rated_idx);
-                b3.inject_transition_56 = false;
-                b3.last_unmet_power_limit_mw = 0;
-                b3.last_step_ns = 0;
-                b3.last_refresh_ns = io.clock.monotonic_ns();
                 b3.last_logged_khz = target.clocks.gpc_khz;
-                b3.fast_tick_on = true;
-                unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), true) };
+                if b3.gov.on_raise_at(rated_idx) {
+                    b3.inject_transition_56 = false;
+                    b3.last_unmet_power_limit_mw = 0;
+                    b3.last_step_ns = 0;
+                    b3.last_refresh_ns = io.clock.monotonic_ns();
+                    b3.fast_tick_on = true;
+                    unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), true) };
+                } else {
+                    b3.fast_tick_on = false;
+                }
             }
         }
         io.note(0x4c47_01b3, target.clocks.gpc_khz);
@@ -2793,8 +2796,6 @@ impl ClockHardware {
     fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
         if let Some(b3) = self.boost3.as_mut() {
-            let rated_idx = b3.ladder().rated_idx();
-            b3.gov.reset_at(rated_idx);
             b3.fast_tick_on = false;
             b3.inject_transition_56 = false;
             b3.last_unmet_power_limit_mw = 0;
@@ -2868,6 +2869,13 @@ impl ClockHardware {
 
     fn boost3_fast_tick(&self) -> bool {
         self.boost3.as_ref().is_some_and(|b3| b3.fast_tick_on)
+    }
+
+    fn clear_boost3_session_latch(&mut self) {
+        if let Some(b3) = self.boost3.as_mut() {
+            let rated_idx = b3.ladder().rated_idx();
+            b3.gov.reset_at(rated_idx);
+        }
     }
 
     fn boost3_above_rated(&self) -> bool {
@@ -3128,7 +3136,7 @@ impl ClockHardware {
         let rated = self.rated_point();
         if let Some(b3) = self.boost3.as_mut() {
             let rated_idx = b3.ladder().rated_idx();
-            b3.gov.reset_at(rated_idx);
+            b3.gov.rebase(rated_idx);
         }
         if self.raised {
             return self.fail_closed_step_down(io, transport, rated, None);
@@ -4141,7 +4149,8 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
         if demand.highest_target.is_some() {
             self.hardware.raise(self.io, self.transport)
         } else {
-            self.hardware
+            let res = self
+                .hardware
                 .restore(self.io, self.transport)
                 .map_err(|status| {
                     let status = if self.hardware.has_pending_rollback()
@@ -4152,7 +4161,11 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
                         status
                     };
                     gp107_boost::DemandError::Unverified(status)
-                })
+                });
+            if res.is_ok() {
+                self.hardware.clear_boost3_session_latch();
+            }
+            res
         }
     }
 }

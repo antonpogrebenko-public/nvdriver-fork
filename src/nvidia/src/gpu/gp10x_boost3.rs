@@ -1670,6 +1670,23 @@ impl Boost3Governor {
         self.power_limit_unmet = false;
     }
 
+    /// Update the governor when hardware raises to the rated point (`rated_idx`).
+    ///
+    /// Returns `true` when the fast governor tick should be enabled (fresh unlatched session).
+    /// When the governor is already latched for the active CUDA reference (for example, a
+    /// demand tick re-raising after `FailClosedOutcome::RestoredToBaseline` while the
+    /// permanent CUDA reference is still held), keeps the latch and fault history intact,
+    /// aligns `current_idx` with `rated_idx`, and returns `false` so the fast tick stays off
+    /// until the explicit release boundary (`reset_at`).
+    pub fn on_raise_at(&mut self, rated_idx: usize) -> bool {
+        if self.latched_rated {
+            self.current_idx = rated_idx;
+            return false;
+        }
+        self.reset_at(rated_idx);
+        true
+    }
+
     /// The ladder was rebuilt: `idx` is where the running point now sits. Indices are only
     /// meaningful within one ladder, so the governor's position has to follow a rebuild
     /// or its next step starts from a different point than the hardware is at. The fault
@@ -4216,5 +4233,237 @@ mod tests {
             select_refreshed_rated_point(current, None, peak.clocks.gpc_khz, test_vid_grid_ok),
             current
         );
+    }
+
+    #[test]
+    fn on_raise_preserves_latch_until_explicit_release_reset() {
+        let rated_idx = 3;
+        let mut gov = Boost3Governor::new();
+
+        // Fresh unlatched raise resets at rated_idx and enables fast tick.
+        assert!(gov.on_raise_at(rated_idx));
+        assert!(!gov.is_latched());
+        assert_eq!(gov.current_idx(), rated_idx);
+
+        // Transition failure latches at rated; a re-raise while still latched keeps the latch
+        // and fault counters and keeps fast tick off.
+        gov.record_transition_failure_at(rated_idx);
+        assert!(gov.is_latched());
+        assert!(!gov.on_raise_at(rated_idx));
+        assert!(gov.is_latched());
+        assert_eq!(gov.current_idx(), rated_idx);
+        assert_eq!(gov.session_failures(), 1);
+        assert_eq!(gov.consecutive_failures(), 1);
+
+        // Explicit release boundary clears the latch; the next acquire re-enables fast tick.
+        gov.reset_at(rated_idx);
+        assert!(!gov.is_latched());
+        assert!(gov.on_raise_at(rated_idx));
+        assert!(!gov.is_latched());
+        assert_eq!(gov.current_idx(), rated_idx);
+
+        // Repeated telemetry failures also latch and survive a re-raise.
+        for _ in 0..BOOST3_MAX_CONSECUTIVE_FAILURES {
+            let _ = gov.step_with_floor(
+                Some(60),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                10,
+                rated_idx,
+                rated_idx,
+                9,
+                250_000,
+                84,
+                false,
+            );
+        }
+        assert!(gov.is_latched());
+        assert!(!gov.on_raise_at(rated_idx));
+        assert!(gov.is_latched());
+        assert_eq!(gov.consecutive_failures(), BOOST3_MAX_CONSECUTIVE_FAILURES);
+        assert_eq!(gov.session_failures(), BOOST3_MAX_CONSECUTIVE_FAILURES);
+    }
+
+    #[test]
+    fn demand_tick_raise_after_fail_closed_latch_keeps_latch_and_fast_tick_off() {
+        use super::super::gp107_boost::{
+            self, Admission, Demand, Owner, Policy, ACQUIRE_CUDA, CLEAR_CUDA, PERMANENT,
+        };
+
+        struct MockClockPolicy {
+            rated_idx: usize,
+            rated: OperatingPoint,
+            baseline: OperatingPoint,
+            current: OperatingPoint,
+            raised: bool,
+            fast_tick_on: bool,
+            gov: Boost3Governor,
+        }
+
+        impl MockClockPolicy {
+            fn restore_to_baseline(&mut self) {
+                self.fast_tick_on = false;
+                self.raised = false;
+                self.current = self.baseline;
+            }
+
+            fn raise_to_rated(&mut self) {
+                if self.raised {
+                    return;
+                }
+                // Mirrors ClockHardware::raise calling restore() before raising.
+                self.restore_to_baseline();
+                self.raised = true;
+                self.current = self.rated;
+                self.fast_tick_on = self.gov.on_raise_at(self.rated_idx);
+            }
+        }
+
+        impl Policy for MockClockPolicy {
+            fn admit_cuda(&mut self) -> Result<Admission, NvStatus> {
+                Ok(Admission {
+                    cuda_selector: 0x13,
+                    highest_target: 1,
+                })
+            }
+
+            fn acquire_cuda(&mut self, _target: u32) -> Result<(), NvStatus> {
+                self.raise_to_rated();
+                Ok(())
+            }
+
+            fn update_demand(&mut self, demand: Demand) -> Result<(), gp107_boost::DemandError> {
+                if demand.highest_target.is_some() {
+                    self.raise_to_rated();
+                } else {
+                    self.restore_to_baseline();
+                    self.gov.reset_at(self.rated_idx);
+                }
+                Ok(())
+            }
+        }
+
+        let rated_idx = 2;
+        let baseline = test_point(1_215_000, 775_000);
+        let rated = test_point(3_164_000, 843_750);
+        let boosted = test_point(3_746_000, 1_050_000);
+
+        let mut boost = gp107_boost::State::default();
+        let mut owner = Owner::default();
+        let mut policy = MockClockPolicy {
+            rated_idx,
+            rated,
+            baseline,
+            current: baseline,
+            raised: false,
+            fast_tick_on: false,
+            gov: Boost3Governor::new(),
+        };
+        policy.gov.reset_at(rated_idx);
+
+        // 1. Acquire permanent CUDA reference -> raised at rated, unlatched, fast tick on.
+        boost
+            .control(&mut owner, &mut policy, ACQUIRE_CUDA, PERMANENT)
+            .unwrap();
+        assert!(policy.raised);
+        assert!(policy.fast_tick_on);
+        assert!(!policy.gov.is_latched());
+
+        // 2. Boost above rated, then fail closed via RestoredToBaseline while permanent ref is held.
+        policy.current = boosted;
+        let mut cur = policy.current;
+        let out = execute_fail_closed_step_down(
+            &mut policy,
+            &mut cur,
+            rated,
+            |_| false,
+            |_, _| Err(NvStatus::NOT_SUPPORTED),
+            |_, _| Err(NvStatus::NOT_SUPPORTED),
+            |_, _| unreachable!(),
+            |p| {
+                p.restore_to_baseline();
+                Ok(())
+            },
+        );
+        assert_eq!(
+            out,
+            FailClosedOutcome::RestoredToBaseline(NvStatus::NOT_SUPPORTED)
+        );
+        policy.gov.record_transition_failure_at(rated_idx);
+        policy.fast_tick_on = false;
+        assert!(!policy.raised);
+        assert!(policy.gov.is_latched());
+        assert!(!policy.fast_tick_on);
+
+        // 3. Next demand tick calls raise() while permanent CUDA ref is still held:
+        //    must keep the latch set and fast tick off.
+        let demand = boost.tick(&mut policy).unwrap();
+        assert!(demand.highest_target.is_some());
+        assert!(policy.raised);
+        assert_eq!(policy.current, rated);
+        assert!(policy.gov.is_latched());
+        assert!(!policy.fast_tick_on);
+
+        // Governor tick still refuses to boost above rated.
+        let held = policy.gov.step_with_floor(
+            Some(50),
+            Some(120_000),
+            Boost3FaultKind::None,
+            10,
+            rated_idx,
+            rated_idx,
+            9,
+            250_000,
+            84,
+            false,
+        );
+        assert!(held.latched);
+        assert_eq!(held.target_idx, rated_idx);
+
+        // 4. Release the permanent CUDA reference: final linger tick stays latched, then
+        //    zero-demand tick restores to baseline and clears the latch.
+        boost
+            .control(&mut owner, &mut policy, CLEAR_CUDA, 0)
+            .unwrap();
+        assert!(boost.tick(&mut policy).unwrap().highest_target.is_some());
+        assert!(policy.gov.is_latched());
+        assert!(!policy.fast_tick_on);
+
+        assert!(boost.tick(&mut policy).unwrap().highest_target.is_none());
+        assert!(!policy.raised);
+        assert!(!policy.gov.is_latched());
+        assert!(!policy.fast_tick_on);
+
+        // 5. New acquire after release starts a fresh unlatched session with fast tick on.
+        boost
+            .control(&mut owner, &mut policy, ACQUIRE_CUDA, PERMANENT)
+            .unwrap();
+        assert!(policy.raised);
+        assert!(!policy.gov.is_latched());
+        assert!(policy.fast_tick_on);
+
+        // 6. SteppedToRatedTwoPhase latch + demand tick also keeps latch set and fast tick off.
+        policy.current = boosted;
+        let mut cur = policy.current;
+        let out = execute_fail_closed_step_down(
+            &mut policy,
+            &mut cur,
+            rated,
+            |_| false,
+            |_, _| Err(NvStatus::NOT_SUPPORTED),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+            |_| unreachable!(),
+        );
+        assert_eq!(
+            out,
+            FailClosedOutcome::SteppedToRatedTwoPhase(NvStatus::NOT_SUPPORTED)
+        );
+        policy.current = cur;
+        policy.gov.record_transition_failure_at(rated_idx);
+        policy.fast_tick_on = false;
+        assert!(boost.tick(&mut policy).unwrap().highest_target.is_some());
+        assert!(policy.gov.is_latched());
+        assert!(!policy.fast_tick_on);
     }
 }
