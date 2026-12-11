@@ -1910,12 +1910,18 @@ impl ClockHardware {
             io.register(CNT)
         })();
         // The saved configuration goes back on every exit, a failed sample included. A
-        // restore that cannot be written is noted and nothing more: the sample stands and
-        // a diagnostic never fails or latches the transition it describes.
+        // restore that cannot be written, or that reads back a different word, is noted
+        // and nothing more: the sample stands and a diagnostic never fails or latches
+        // the transition it describes.
         let _ = io.write_register(CFG, 0x0100_0000);
         let _ = io.register(CFG);
-        if let Err(status) = io.write_register(CFG, save).and_then(|()| io.register(CFG)) {
-            io.note(0x4c47_01f5, status.0);
+        match io.write_register(CFG, save).and_then(|()| io.register(CFG)) {
+            Err(status) => io.note(0x4c47_01f5, status.0),
+            Ok(readback) => {
+                if let Some(noted) = gp10x_mclk_p0::mclk_counter_cfg_mismatch(save, readback) {
+                    io.note(0x4c47_01f5, noted);
+                }
+            }
         }
         Ok(raw?.saturating_mul(4))
     }

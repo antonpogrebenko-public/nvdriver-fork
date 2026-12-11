@@ -239,6 +239,19 @@ pub const fn checked_sample(value: u32) -> Result<u32, NvStatus> {
     }
 }
 
+/// Word to note when a completed read of `0x132128`, after the saved configuration
+/// was written back, is not that saved word. `None` when the readback matches.
+///
+/// The caller notes `Some` and still publishes the frequency sample. A mismatch
+/// is diagnostic and does not fail the MCLK transition.
+pub const fn mclk_counter_cfg_mismatch(saved: u32, readback: u32) -> Option<u32> {
+    if saved == readback {
+        None
+    } else {
+        Some(readback)
+    }
+}
+
 /// `true` when every bit of `st` selected by `training_status_mask` is clear.
 ///
 /// A PRI-error word is `Err`, not a pass. `0xbadf1100` has `0x0f` and `0x0c`
@@ -1644,6 +1657,39 @@ mod tests {
         assert_eq!(fbpa_050_rmw(0xff00_50fd, false), 0xff00_44fd);
         assert_eq!(pad_cal_rmw(0x5555_d4eb, 0x3333), 0x3333_d4eb);
         assert_eq!(pad_cal_rmw(0x3333_e3e3, 0x5555), 0x5555_e3e3);
+    }
+
+    #[test]
+    fn mclk_counter_cfg_mismatch_notes_a_mock_readback_that_differs() {
+        // Stand-in for the `0x132128` programming the diagnostic saved, and the
+        // word a later read of that register returns. Both images are values the
+        // counter sequence already writes.
+        struct MockCfg {
+            saved: u32,
+            readback: u32,
+        }
+        let restored = MockCfg {
+            saved: 0x0100_0000,
+            readback: 0x0100_0000,
+        };
+        assert_eq!(
+            mclk_counter_cfg_mismatch(restored.saved, restored.readback),
+            None
+        );
+        // The armed measurement word is still present: the restore did not stick.
+        // One flipped bit is also a mismatch; the compare is the whole word.
+        let drifted = MockCfg {
+            saved: 0x0100_0000,
+            readback: 0x3011_6978,
+        };
+        assert_eq!(
+            mclk_counter_cfg_mismatch(drifted.saved, drifted.readback),
+            Some(drifted.readback)
+        );
+        assert_eq!(
+            mclk_counter_cfg_mismatch(drifted.saved, drifted.saved | 1),
+            Some(drifted.saved | 1)
+        );
     }
 
     #[test]
