@@ -6679,8 +6679,15 @@ fn gp102_device_parent_copy_channel_preempts_its_implicit_tsg_before_removal() {
     use crate::rmapi::providers::class_db::DisplayFuse;
     use crate::rmapi::providers::kernel_ce::CeMapping;
 
-    for scheduled in [false, true] {
+    for (gp107_ramfc, scheduled, timeout) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let mut world = World::bare();
+        world.engine.gp107_ramfc = gp107_ramfc;
         let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
         facts.swept = true;
@@ -6730,15 +6737,64 @@ fn gp102_device_parent_copy_channel_preempts_its_implicit_tsg_before_removal() {
             assert!(ops.iter().any(|op| op.starts_with("runlist-group ")));
             assert!(ops.iter().any(|op| op.starts_with("runlist-channel ")));
         }
+        if timeout {
+            world.engine.fail = Some(("preempt", NvStatus(0x65)));
+        }
         assert_eq!(world.free(CH0), 0);
-        let ops = world.engine.take();
+        let mut ops = world.engine.take();
+        let unbind = format!("unbind ch={id:x}");
+        let free = format!("instance-free ch={id:x} {:x}", info.instance.address);
+        if timeout {
+            for attempt in 0..2 {
+                assert!(!ops.contains(&unbind));
+                assert!(!ops.contains(&free));
+                assert!(world
+                    .node
+                    .classes
+                    .channels
+                    .channels
+                    .iter()
+                    .flatten()
+                    .any(|ch| ch.retire_pending && ch.id == id && ch.instance == info.instance));
+                if attempt == 0 {
+                    world
+                        .node
+                        .classes
+                        .channels
+                        .reap_retired_channels(&mut world.engine, GPU, 5);
+                    ops = world.engine.take();
+                }
+            }
+            world.engine.fail = None;
+            world
+                .node
+                .classes
+                .channels
+                .reap_retired_channels(&mut world.engine, GPU, 5);
+            ops = world.engine.take();
+            assert!(!world
+                .node
+                .classes
+                .channels
+                .channels
+                .iter()
+                .flatten()
+                .any(|ch| ch.id == id));
+        }
         let first = |name: &str| ops.iter().position(|op| op == name);
         let preempt = first(&format!("preempt group={group:x} wait=1 timeout=None"))
             .expect("implicit TSG preempt");
         assert!(first(&format!("disable ch={id:x}")).unwrap() < preempt);
         assert!(preempt < first(&format!("unbind ch={id:x}")).unwrap());
-        if scheduled {
+        assert!(first(&unbind).unwrap() < first(&free).unwrap());
+        if scheduled && !timeout {
             assert!(preempt < first("runlist-submit rl=5").unwrap());
+            assert!(
+                first("runlist-submit rl=5").unwrap()
+                    < first(&format!("unbind ch={id:x}")).unwrap()
+            );
+        } else if timeout {
+            assert!(first("runlist-submit rl=5").unwrap() < first(&unbind).unwrap());
         } else {
             assert!(first("runlist-submit rl=5").is_none());
         }
