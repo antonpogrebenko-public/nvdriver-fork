@@ -218,9 +218,10 @@ fn enable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
 
 /// gm200_flcn_disable (falcon/gm200.c:183-215, nv04_mc_device_disable mc/nv04.c:33-37).
 fn disable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
-    mask(io, engine.base + 0x048, 3, 0)?;
-    io.write32(engine.base + 0x014, u32::MAX)?;
-    Ok(mask(io, PMC_ENABLE, engine.reset, 0)?)
+    let interrupts = mask(io, engine.base + 0x048, 3, 0);
+    let clear = io.write32(engine.base + 0x014, u32::MAX);
+    let reset = mask(io, PMC_ENABLE, engine.reset, 0);
+    super::level_guard::first_error([interrupts, clear, reset]).map_err(Error::from)
 }
 
 /// gm200_flcn_pio_imem_wr_init and _wr (falcon/gm200.c:97-112) under nvkm_falcon_pio_wr.
@@ -323,10 +324,13 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
 pub fn scrub<I: Io>(io: &mut I, blob: &[u8]) -> Result<(), Error> {
     let scrubber = Scrubber::parse(blob).ok_or(Error::Image)?;
     let engine = top_engine(io, TOP_NVDEC)?.ok_or(Error::NoEngine)?;
-    if let Err(error) = boot(io, &scrubber, engine) {
-        let _ = disable(io, engine);
-        return Err(error);
-    }
+    let boot_result = boot(io, &scrubber, engine);
+    let reset_result = if boot_result.is_err() {
+        disable(io, engine)
+    } else {
+        Ok(())
+    };
+    super::level_guard::first_error([boot_result, reset_result])?;
     if scrub_required(io)? {
         return Err(Error::StillLocked);
     }
@@ -347,6 +351,8 @@ mod tests {
         writes: Vec<(u32, u32)>,
         pmc: u32,
         control_fault: Option<(u32, u32)>,
+        write_faults: Vec<(u32, NvStatus)>,
+        write_faults_after_start: bool,
         vpr_index: u32,
         locked: bool,
         debug: bool,
@@ -370,6 +376,8 @@ mod tests {
                 writes: Vec::new(),
                 pmc: 0x4000_2121,
                 control_fault: None,
+                write_faults: Vec::new(),
+                write_faults_after_start: false,
                 vpr_index: 0,
                 locked: true,
                 debug: false,
@@ -421,6 +429,12 @@ mod tests {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes.push((offset, value));
+            if !self.write_faults_after_start || self.started {
+                if let Some((_, status)) = self.write_faults.iter().find(|(reg, _)| *reg == offset)
+                {
+                    return Err(*status);
+                }
+            }
             match offset {
                 PMC_ENABLE => self.pmc = value,
                 VPR_INFO => self.vpr_index = value & 3,
@@ -662,6 +676,49 @@ mod tests {
         assert_eq!(writes, expected);
         // NVDEC stays enabled, as after nvkm_falcon_fw_boot.
         assert_eq!(device.pmc, 0x4000_a121);
+    }
+
+    #[test]
+    fn disable_attempts_all_steps_and_returns_first_error() {
+        use crate::rmapi::status::{INVALID_ARGUMENT, INVALID_STATE};
+        for first in [NVDEC + 0x048, NVDEC + 0x014] {
+            let mut device = Device::new();
+            let engine = top_engine(&mut device, TOP_NVDEC).unwrap().unwrap();
+            device.pmc |= engine.reset;
+            device.write_faults.push((first, INVALID_ARGUMENT));
+            device.write_faults.push((NVDEC + 0x014, INVALID_STATE));
+            assert_eq!(
+                disable(&mut device, engine),
+                Err(Error::Register(INVALID_ARGUMENT))
+            );
+            assert_falcon_back_in_reset(&device);
+        }
+    }
+
+    #[test]
+    fn scrub_preserves_boot_error_when_reset_fails() {
+        let mut device = Device::new();
+        device.mailbox = 0x1d;
+        device
+            .write_faults
+            .push((NVDEC + 0x014, crate::rmapi::status::INVALID_STATE));
+        device.write_faults_after_start = true;
+        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Mailbox(0x1d)));
+        assert_falcon_back_in_reset(&device);
+    }
+
+    #[test]
+    fn scrub_reports_reset_failure_during_boot() {
+        let mut device = Device::new();
+        device
+            .write_faults
+            .push((NVDEC + 0x014, crate::rmapi::status::INVALID_STATE));
+        assert_eq!(
+            scrub(&mut device, &blob(0x100)),
+            Err(Error::Register(crate::rmapi::status::INVALID_STATE))
+        );
+        assert!(!device.started);
+        assert_falcon_back_in_reset(&device);
     }
 
     #[test]
