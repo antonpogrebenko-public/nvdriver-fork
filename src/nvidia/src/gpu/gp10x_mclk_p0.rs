@@ -1016,6 +1016,31 @@ impl ScopeProbe {
     pub const fn strap_read_failed(&self) -> bool {
         super::gr_golden::is_pri_error(self.strap)
     }
+
+    /// The first of the five probe words that is a failed BAR0 access, in read order
+    /// (`boot0`, `pci_id`, `strap`, `fbp_count`, `fuse_subp0`). `None` when every word
+    /// is a real value, including a readable layout this scope does not support.
+    pub const fn failed_word(&self) -> Option<u32> {
+        if super::gr_golden::is_pri_error(self.boot0) {
+            Some(self.boot0)
+        } else if super::gr_golden::is_pri_error(self.pci_id) {
+            Some(self.pci_id)
+        } else if self.strap_read_failed() {
+            Some(self.strap)
+        } else if super::gr_golden::is_pri_error(self.fbp_count) {
+            Some(self.fbp_count)
+        } else if super::gr_golden::is_pri_error(self.fuse_subp0) {
+            Some(self.fuse_subp0)
+        } else {
+            None
+        }
+    }
+
+    /// Any probe word failed to read. That is not a board identity: the caller returns
+    /// a register-access error and does not cache it.
+    pub const fn read_failed(&self) -> bool {
+        self.failed_word().is_some()
+    }
 }
 
 /// Scope guard of the MCLK switch: `Some(active_subp0)` only for a GTX 1080 Ti
@@ -1026,27 +1051,26 @@ impl ScopeProbe {
 /// Nouveau derives the type from the VBIOS `M0203` table indexed by the same strap
 /// (`nvkm_fb_bios_memtype()`), so no positive GDDR5X register check is made here.
 ///
-/// A strap word that reads as a failed BAR0 access is refused (`strap_read_failed`). The
-/// fuse word is refused when it reads as a failed BAR0 access (`0xbadf....`, all
-/// ones) or when it gives any layout other than `TRACED_ACTIVE_SUBP0`: the scripts for
-/// another set of fused-off subpartitions were never observed. Its bits above 5 are not
-/// interpreted.
+/// A failed BAR0 read of any probe word (`boot0`, `pci_id`, `strap`, `fbp_count`,
+/// `fuse_subp0`: `0xbad0xxxx` or all ones) is not a layout (`read_failed`).
+/// [`mclk_probe_scope`] reports that as a register-access error so it is not cached.
+/// A readable fuse word is still refused when it gives any layout other than
+/// `TRACED_ACTIVE_SUBP0`: the scripts for another set of fused-off subpartitions were
+/// never observed. Its bits above 5 are not interpreted.
 pub fn gp102_strap0_scope(probe: &ScopeProbe) -> Option<u8> {
+    if probe.read_failed() {
+        return None;
+    }
     let chip = (probe.boot0 >> 20) & 0x1ff;
     let strap = (probe.strap & 0x3c) >> 2;
     if chip != 0x132
         || probe.pci_id != PCI_ID_GTX_1080_TI
-        || probe.strap_read_failed()
         || strap != 0
         || probe.fbp_count != FBP_COUNT as u32
     {
         return None;
     }
-    let fuse = probe.fuse_subp0;
-    if super::gr_golden::is_pri_error(fuse) {
-        return None;
-    }
-    let active_subp0 = !(fuse as u8) & FBP_MASK;
+    let active_subp0 = !(probe.fuse_subp0 as u8) & FBP_MASK;
     if active_subp0 != TRACED_ACTIVE_SUBP0 {
         return None;
     }
@@ -1204,6 +1228,21 @@ impl MclkGenState {
             MclkGenOutcome::Consumed
         }
     }
+}
+
+/// Scope answer for one probe, before the PMU path caches it.
+///
+/// `Ok(Some(active_subp0))` is the traced GTX 1080 Ti layout. `Ok(None)` is a
+/// readable layout outside that scope (the caller caches it as unsupported).
+/// `Err(NvStatus(0xffff))` is a failed BAR0 read of any of the five probe words
+/// (the PMU path's `IO_ERROR`): not a layout, and not cached, so the next
+/// request reads the registers again.
+pub fn mclk_probe_scope(probe: &ScopeProbe) -> Result<Option<u8>, NvStatus> {
+    if probe.read_failed() {
+        // Same status the PMU path returns as `IO_ERROR` (`NvStatus(0xffff)`).
+        return Err(NvStatus(0xffff));
+    }
+    Ok(gp102_strap0_scope(probe))
 }
 
 /// Turns the scope check into "switch MCLK with this `active_subp0`" or "leave MCLK alone".
@@ -2097,6 +2136,65 @@ mod tests {
             ..IN_SCOPE
         }
         .strap_read_failed());
+    }
+
+    #[test]
+    fn probe_read_failure_is_an_error_and_unsupported_layout_is_none() {
+        // `0xbad0xxxx` (including a low half that aliases an in-scope field) and all ones.
+        for bad in [0xbad0_0000u32, 0xbad0_0006, 0xbad0_0200, 0xffff_ffff] {
+            for probe in [
+                ScopeProbe {
+                    fuse_subp0: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    fbp_count: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    pci_id: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    boot0: bad,
+                    ..IN_SCOPE
+                },
+                ScopeProbe {
+                    strap: bad,
+                    ..IN_SCOPE
+                },
+            ] {
+                let decision = mclk_probe_scope(&probe);
+                assert_eq!(decision, Err(NvStatus(0xffff)), "{probe:x?}");
+                assert_ne!(decision, Ok(None), "{probe:x?}");
+            }
+        }
+        // Readable words with an untraced layout stay a cacheable refusal.
+        for probe in [
+            ScopeProbe {
+                pci_id: 0x1b38_10de,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                boot0: 0x1340_00a1,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                strap: 0x0000_0004,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                fbp_count: 4,
+                ..IN_SCOPE
+            },
+            ScopeProbe {
+                fuse_subp0: 0,
+                ..IN_SCOPE
+            },
+        ] {
+            assert_eq!(mclk_probe_scope(&probe), Ok(None), "{probe:x?}");
+        }
+        assert_eq!(mclk_probe_scope(&IN_SCOPE), Ok(Some(TRACED_ACTIVE_SUBP0)));
     }
 
     #[test]

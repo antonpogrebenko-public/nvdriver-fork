@@ -1974,8 +1974,10 @@ impl ClockHardware {
         io.note(0x4c47_01ea, st_pack);
     }
 
-    /// Scope guard of the MCLK switch: reads only. The decision itself is
-    /// `gp10x_mclk_p0::gp102_strap0_scope`, which host tests cover.
+    /// Scope guard of the MCLK switch: reads only. A failed read of any of the
+    /// five probe words is `IO_ERROR` and is not cached; a readable layout
+    /// outside the traced scope is `NOT_SUPPORTED`. Host tests cover
+    /// `gp10x_mclk_p0::mclk_probe_scope`.
     #[inline(never)]
     fn verify_gp102_strap0(io: &mut PmuIo<'_, '_>) -> Result<u8, NvStatus> {
         let probe = gp10x_mclk_p0::ScopeProbe {
@@ -1985,20 +1987,26 @@ impl ClockHardware {
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
         };
-        if probe.strap_read_failed() {
-            // Not a refusal of the board: the caller propagates it and asks again later.
-            io.note(0x4c47_01ef, probe.strap);
-            return Err(IO_ERROR);
+        match gp10x_mclk_p0::mclk_probe_scope(&probe) {
+            Err(_) => {
+                // Not a refusal of the board: the caller propagates it and asks again later.
+                if let Some(word) = probe.failed_word() {
+                    io.note(0x4c47_01ef, word);
+                }
+                Err(IO_ERROR)
+            }
+            Ok(None) => {
+                // The refused identity, so a log shows which term of the guard said no.
+                io.note(0x4c47_01eb, probe.pci_id);
+                io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
+                io.note(0x4c47_01ed, probe.fuse_subp0);
+                Err(NvStatus::NOT_SUPPORTED)
+            }
+            Ok(Some(active_subp0)) => {
+                io.note(0x4c47_01d3, u32::from(active_subp0) | ((probe.fuse_subp0 & 0xff) << 8));
+                Ok(active_subp0)
+            }
         }
-        let Some(active_subp0) = gp10x_mclk_p0::gp102_strap0_scope(&probe) else {
-            // The refused identity, so a log shows which term of the guard said no.
-            io.note(0x4c47_01eb, probe.pci_id);
-            io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
-            io.note(0x4c47_01ed, probe.fuse_subp0);
-            return Err(NvStatus::NOT_SUPPORTED);
-        };
-        io.note(0x4c47_01d3, u32::from(active_subp0) | ((probe.fuse_subp0 & 0xff) << 8));
-        Ok(active_subp0)
     }
 
     #[inline(never)]
