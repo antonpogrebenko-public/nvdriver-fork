@@ -80,41 +80,52 @@ pub fn decode_gt215_tach_rpm(ctrl_reg: u32, count_reg: u32) -> Option<u32> {
 /// memory), accepts GPIO entries longer than 5 bytes and returns `None` where the fan-table
 /// builder refuses with `FanRefusal::DcbGpio`. Sharing one walker would change which boards
 /// each path accepts.
-pub fn dcb_fan_pwm_inverted_from_prom(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+///
+/// `rd32` is the activation `try_rd` shape: `None` when BAR0 refuses the word. A refusal or a
+/// priv-error word (`hbm_clock::is_bus_error`: `0xbad` in bits 31:20, or all-ones) returns
+/// `None`. A word that really reads as zero still decodes, and a zero polarity byte is
+/// active-high.
+pub fn dcb_fan_pwm_inverted_from_prom(mut rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
     const PROM_BASE: u64 = 0x30_0000;
-    let mut rd_u8 = |off: u32| -> u8 {
-        let w = rd32(PROM_BASE + u64::from(off & !3));
-        ((w >> ((off & 3) * 8)) & 0xff) as u8
+    let mut rd_u8 = |off: u32| -> Option<u8> {
+        let w = rd32(PROM_BASE + u64::from(off & !3))?;
+        if crate::gpu::hbm_clock::is_bus_error(w) {
+            return None;
+        }
+        Some(((w >> ((off & 3) * 8)) & 0xff) as u8)
     };
-    let dcb_off = u32::from(le::u16(&[rd_u8(0x36), rd_u8(0x37)], 0));
+    let dcb_off = u32::from(le::u16(&[rd_u8(0x36)?, rd_u8(0x37)?], 0));
     if dcb_off == 0 || dcb_off > 0x1_0000 {
         return None;
     }
-    if [
-        rd_u8(dcb_off + 6),
-        rd_u8(dcb_off + 7),
-        rd_u8(dcb_off + 8),
-        rd_u8(dcb_off + 9),
-    ] != [0xcb, 0xbd, 0xdc, 0x4e]
-    {
+    let sig = [
+        rd_u8(dcb_off + 6)?,
+        rd_u8(dcb_off + 7)?,
+        rd_u8(dcb_off + 8)?,
+        rd_u8(dcb_off + 9)?,
+    ];
+    if !le::idx::eq(&sig, &[0xcb, 0xbd, 0xdc, 0x4e]) {
         return None;
     }
-    let gpio_off = u32::from(le::u16(&[rd_u8(dcb_off + 0x0a), rd_u8(dcb_off + 0x0b)], 0));
+    let gpio_off = u32::from(le::u16(
+        &[rd_u8(dcb_off + 0x0a)?, rd_u8(dcb_off + 0x0b)?],
+        0,
+    ));
     if gpio_off == 0 || gpio_off > 0x1_0000 {
         return None;
     }
-    let ver = rd_u8(gpio_off);
-    let hlen = u32::from(rd_u8(gpio_off + 1));
-    let cnt = u32::from(rd_u8(gpio_off + 2));
-    let elen = u32::from(rd_u8(gpio_off + 3));
+    let ver = rd_u8(gpio_off)?;
+    let hlen = u32::from(rd_u8(gpio_off + 1)?);
+    let cnt = u32::from(rd_u8(gpio_off + 2)?);
+    let elen = u32::from(rd_u8(gpio_off + 3)?);
     if ver != 0x41 || hlen < 4 || elen < 5 || cnt == 0 || cnt > 64 {
         return None;
     }
     for i in 0..cnt {
         let e = gpio_off + hlen + i * elen;
-        let func = rd_u8(e + 1);
+        let func = rd_u8(e + 1)?;
         if func == DCB_GPIO_FUNC_FAN {
-            let info1 = rd_u8(e + 4);
+            let info1 = rd_u8(e + 4)?;
             let log0 = (info1 & 0x30) >> 4;
             return Some((log0 & 1) != 0);
         }
@@ -320,5 +331,89 @@ mod tests {
         assert_eq!(decode_gt215_tach_rpm(0, 100), None);
         assert_eq!(decode_gt215_tach_rpm(1, 50), Some(1500));
         assert_eq!(decode_gt215_tach_rpm(0xbadf_0001, 50), None);
+    }
+
+    /// Traced fan PWM entry `[0x10, 0x09, 0x00, 0x80, info1]` (`gp10x_fan` `OUR_GPIO_ENTRIES`).
+    /// Header length is 4 so `info1` is the only byte of PROM word `0xc8`.
+    fn fan_gpio_prom(info1: u8) -> [u8; 0xcc] {
+        let mut rom = [0u8; 0xcc];
+        rom[0x36] = 0x80;
+        rom[0x86] = 0xcb;
+        rom[0x87] = 0xbd;
+        rom[0x88] = 0xdc;
+        rom[0x89] = 0x4e;
+        rom[0x8a] = 0xc0;
+        rom[0xc0] = 0x41;
+        rom[0xc1] = 4;
+        rom[0xc2] = 1;
+        rom[0xc3] = 5;
+        rom[0xc4] = 0x10;
+        rom[0xc5] = 0x09;
+        rom[0xc6] = 0x00;
+        rom[0xc7] = 0x80;
+        rom[0xc8] = info1;
+        rom
+    }
+
+    fn read_prom(
+        rom: &[u8],
+        refuse_at: Option<u32>,
+        poison_at: Option<u32>,
+    ) -> impl FnMut(u64) -> Option<u32> + '_ {
+        move |addr| {
+            let off = u32::try_from(addr.wrapping_sub(0x30_0000)).ok()?;
+            let aligned = off & !3;
+            if refuse_at == Some(aligned) {
+                return None;
+            }
+            if poison_at == Some(aligned) {
+                return Some(0xbadf_0000);
+            }
+            let at = aligned as usize;
+            if at.saturating_add(4) > rom.len() {
+                return None;
+            }
+            Some(le::u32(&rom[at..at + 4], 0))
+        }
+    }
+
+    #[test]
+    fn refused_prom_read_leaves_fan_polarity_unknown() {
+        let rom = fan_gpio_prom(0xbf);
+        // Word `0xc8` is only the polarity byte. Refusing it must not decode as active-high.
+        assert_eq!(
+            dcb_fan_pwm_inverted_from_prom(read_prom(&rom, Some(0xc8), None)),
+            None
+        );
+    }
+
+    #[test]
+    fn bad_prom_word_leaves_fan_polarity_unknown() {
+        let rom = fan_gpio_prom(0xbf);
+        assert_eq!(
+            dcb_fan_pwm_inverted_from_prom(read_prom(&rom, None, Some(0xc8))),
+            None
+        );
+    }
+
+    #[test]
+    fn zero_polarity_byte_is_active_high() {
+        let rom = fan_gpio_prom(0x00);
+        assert_eq!(
+            dcb_fan_pwm_inverted_from_prom(read_prom(&rom, None, None)),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn inverted_polarity_decodes_period_1000_duty_935_as_pwm_17() {
+        // Traced active-low info1 `0xbf` (`log[0]` bit 0 set), same entry as `OUR_GPIO_ENTRIES`.
+        let rom = fan_gpio_prom(0xbf);
+        let inverted = dcb_fan_pwm_inverted_from_prom(read_prom(&rom, None, None)).unwrap();
+        // Observed GP102 values: period 1000 (`0x3e8`), duty 935 (`0x3a7`) -> pwm 17.
+        assert_eq!(
+            decode_gm107_pwm_255(0x1900_03e8, 0x0000_03a7, inverted),
+            Some(17)
+        );
     }
 }

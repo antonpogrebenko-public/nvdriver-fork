@@ -2923,8 +2923,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
                 if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
-                    facts.fan_pwm_inverted =
-                        nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(&rd);
+                    // None (refused read or priv-error word) is not cached; polarity stays unknown.
+                    if let Some(inverted) =
+                        nv_rs_core::gpu::fan_cooler::dcb_fan_pwm_inverted_from_prom(try_rd)
+                    {
+                        facts.fan_pwm_inverted = Some(inverted);
+                    }
                     #[cfg(not(test))]
                     {
                         unsafe extern "C" {
