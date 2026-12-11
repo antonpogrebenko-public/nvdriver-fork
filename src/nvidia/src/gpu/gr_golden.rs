@@ -155,6 +155,33 @@ pub const fn checked_pri_status(value: u32) -> Option<u32> {
     }
 }
 
+/// Outcome of polling `FECS_MAILBOX0` for a FECS context method (`done` / `failed` masks).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextMethodReply {
+    Pending,
+    Done,
+    Failed,
+}
+
+/// Classify a `FECS_MAILBOX0` reply word against `done` and `failed` masks,
+/// rejecting PRI errors (`u32::MAX` / `0xbad0_xxxx`) before testing status bits.
+pub const fn classify_context_method_reply(
+    reply: u32,
+    done: u32,
+    failed: u32,
+) -> ContextMethodReply {
+    let Some(value) = checked_pri_status(reply) else {
+        return ContextMethodReply::Failed;
+    };
+    if value & failed != 0 {
+        ContextMethodReply::Failed
+    } else if value & done != 0 {
+        ContextMethodReply::Done
+    } else {
+        ContextMethodReply::Pending
+    }
+}
+
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
@@ -762,6 +789,53 @@ mod tests {
         for value in [0, 1, 0x0008_0000] {
             assert_eq!(checked_pri_status(value), Some(value));
         }
+    }
+
+    #[test]
+    fn context_method_reply_rejects_pri_errors_even_with_done_bit_set() {
+        for value in [0xbad0_0010, 0xbad0_0110, 0xbad0_ffdf, 0xbad0_0000, u32::MAX] {
+            assert_eq!(
+                classify_context_method_reply(value, 0x10, 0x20),
+                ContextMethodReply::Failed,
+                "PRI error {value:#010x} must fail bind wait"
+            );
+        }
+        assert_eq!(
+            classify_context_method_reply(0xbad0_0001, 1, 2),
+            ContextMethodReply::Failed
+        );
+        assert_eq!(
+            classify_context_method_reply(u32::MAX, 0x10, 0),
+            ContextMethodReply::Failed
+        );
+    }
+
+    #[test]
+    fn context_method_reply_accepts_done_and_reports_pending_or_failed() {
+        assert_eq!(
+            classify_context_method_reply(0x10, 0x10, 0x20),
+            ContextMethodReply::Done
+        );
+        assert_eq!(
+            classify_context_method_reply(0x1, 0x1, 0x2),
+            ContextMethodReply::Done
+        );
+        assert_eq!(
+            classify_context_method_reply(0x0, 0x10, 0x20),
+            ContextMethodReply::Pending
+        );
+        assert_eq!(
+            classify_context_method_reply(0x40, 0x10, 0x20),
+            ContextMethodReply::Pending
+        );
+        assert_eq!(
+            classify_context_method_reply(0x20, 0x10, 0x20),
+            ContextMethodReply::Failed
+        );
+        assert_eq!(
+            classify_context_method_reply(0x30, 0x10, 0x20),
+            ContextMethodReply::Failed
+        );
     }
 
     struct FakeGr {
