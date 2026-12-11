@@ -1241,6 +1241,104 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
     assert_eq!(transport2.last_sequence, 0);
 }
 
+/// IRQ clear (`IRQSCLR`) fails after the reply has been retired.
+struct ClearFails(Model);
+
+impl Io for ClearFails {
+    type Timeout = ();
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == pmu_irq_service::IRQSCLR {
+            return Err(NvStatus(0x999));
+        }
+        self.0.write32(offset, value)
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        self.0.surface_read(offset, out)
+    }
+
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        self.0.surface_write(offset, bytes)
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.0.bus_flush()
+    }
+
+    fn timeout_start(&mut self) -> Result<(), NvStatus> {
+        self.0.timeout_start()
+    }
+
+    fn timeout_check(&mut self, timeout: &mut (), line: u32) -> Result<NvStatus, NvStatus> {
+        self.0.timeout_check(timeout, line)
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        self.0.interrupt_pass()
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        self.0.init_done()
+    }
+
+    fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+        self.0.gpu_section(begin)
+    }
+
+    fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+        self.0.falcon_lookup(falcon)
+    }
+}
+
+#[test]
+fn irq_clear_after_retired_fan_load_keeps_fan_loaded_and_reset_on_stop() {
+    use crate::gpu::gp10x_fan::{self, FanLoadAccounting};
+    use pmu_irq_service::*;
+
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    model.registers.insert(IRQSTAT, BIT_MESSAGE);
+    model.registers.insert(IRQMASK, BIT_MESSAGE);
+    model.registers.insert(IRQDEST, BIT_MESSAGE);
+    model.registers.insert(MAILBOX0, 0);
+    let tail = model.registers[&MSGQ_TAIL];
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut io = ClearFails(model);
+
+    let mut load = gp10x_fan::build_load_rpc(true);
+    let executed = transport.execute_on(&mut io, Queue::Low, &mut load);
+    assert!(executed.is_err());
+    assert!(transport.last_execute_published());
+    assert!(!transport.has_failed());
+    assert!(!transport.has_unretired_reply());
+
+    let mut accounting = FanLoadAccounting::default();
+    let publish = accounting.after_load(
+        executed,
+        transport.last_execute_published(),
+        transport.has_failed(),
+    );
+    assert!(accounting.fan_loaded);
+    assert!(publish.is_err());
+
+    let tail = io.0.registers[&MSGQ_TAIL];
+    io.0.replies.push((2, tail, 2, 0, 0, 0, 4));
+    let mut unload = gp10x_fan::build_load_rpc(false);
+    let unload = match transport.execute_on(&mut io, Queue::Low, &mut unload) {
+        Ok(status) if status == NvStatus::OK => Ok(()),
+        Ok(status) | Err(status) => Err(status),
+    };
+    let release = accounting.after_release(unload);
+    assert!(accounting.fan_loaded);
+    assert!(accounting.reset_on_stop);
+    assert!(release.is_err());
+}
+
 #[test]
 fn a_failed_stage_preserves_the_sequence_and_command_heap() {
     let (model, mut transport) = ready();

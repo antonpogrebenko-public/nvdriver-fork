@@ -1614,6 +1614,71 @@ pub fn build_load_rpc(load: bool) -> [u8; LOAD_RPC_BYTES] {
     rpc
 }
 
+/// Whether a submitted fan policy is still on the PMU, and whether stop has to
+/// reset the Falcon to drop it.
+///
+/// `fan_loaded` stays set when the LOAD doorbell completed and `execute_on`
+/// then failed. That failure can retire the reply and then fail the IRQ clear,
+/// which sets neither the transport failure flag nor an unretired reply, so a
+/// rollback that only looks at those flags would leave the policy running.
+/// The hwmon summary is published only for an acknowledged `Ok` reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FanLoadAccounting {
+    pub fan_loaded: bool,
+    pub reset_on_stop: bool,
+}
+
+impl FanLoadAccounting {
+    /// Record one LOAD `execute_on`.
+    ///
+    /// `submitted` is `Transport::last_execute_published` (the doorbell store
+    /// completed). `Ok(true)` publishes the hwmon summary. `Ok(false)` is a
+    /// rejected load with the transport still usable. `Err` aborts the caller;
+    /// `fan_loaded` may already be set.
+    pub fn after_load(
+        &mut self,
+        executed: Result<NvStatus, NvStatus>,
+        submitted: bool,
+        transport_failed: bool,
+    ) -> Result<bool, NvStatus> {
+        match executed {
+            Err(status) => {
+                if submitted {
+                    self.fan_loaded = true;
+                }
+                Err(status)
+            }
+            Ok(status) if status == NvStatus::OK => {
+                self.fan_loaded = true;
+                Ok(true)
+            }
+            Ok(status) if transport_failed => Err(status),
+            Ok(_) => {
+                self.fan_loaded = false;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Record `release_fan`'s unload. An acknowledged unload clears
+    /// `fan_loaded`. Any error keeps the policy and sets `reset_on_stop`.
+    pub fn after_release(&mut self, unload: Result<(), NvStatus>) -> Result<(), NvStatus> {
+        if !self.fan_loaded {
+            return Ok(());
+        }
+        match unload {
+            Ok(()) => {
+                self.fan_loaded = false;
+                Ok(())
+            }
+            Err(status) => {
+                self.reset_on_stop = true;
+                Err(status)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

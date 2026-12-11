@@ -579,7 +579,11 @@ impl BoardGroups {
 
     #[inline(never)]
     fn try_load_fan(
-        io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, rom: &[u8], dry_run: bool,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        rom: &[u8],
+        dry_run: bool,
+        fan_loaded: &mut bool,
     ) -> Result<bool, NvStatus> {
         let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
         let pwm_cfg0 = io.register(gp10x_fan::PWM_CONFIG_REG)?;
@@ -672,16 +676,28 @@ impl BoardGroups {
             return if transport.has_failed() { Err(status) } else { Ok(false) };
         }
         let mut load_rpc = gp10x_fan::build_load_rpc(true);
-        let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut load_rpc)?;
-        io.note(0x4c47_0223, status.0);
-        if status == NvStatus::OK {
-            crate::rmapi_node::gp10x_publish_fan_curve(pci, Some(info));
-            Ok(true)
-        } else if transport.has_failed() {
-            Err(status)
-        } else {
-            Ok(false)
+        let executed = transport.execute_on(io, pmu_fbq::Queue::Low, &mut load_rpc);
+        if let Ok(status) = executed {
+            io.note(0x4c47_0223, status.0);
         }
+        // A submitted LOAD whose reply retired before `execute_on` failed (IRQ
+        // clear) leaves no transport failure flag. Record it before returning
+        // so `release_fan` unloads the policy or stop resets the Falcon.
+        // The hwmon summary is published only for an acknowledged OK reply.
+        let mut accounting = gp10x_fan::FanLoadAccounting {
+            fan_loaded: *fan_loaded,
+            reset_on_stop: false,
+        };
+        let publish = accounting.after_load(
+            executed,
+            transport.last_execute_published(),
+            transport.has_failed(),
+        );
+        *fan_loaded = accounting.fan_loaded;
+        if let Ok(true) = publish {
+            crate::rmapi_node::gp10x_publish_fan_curve(pci, Some(info));
+        }
+        publish
     }
 
     /// Unloads the fan policy. The hwmon summary is cleared only once the PMU has
@@ -748,12 +764,14 @@ impl BoardGroups {
         }
         let fan_mode = if self.gp102 { gp10x_fan::FanPmuMode::from_param(unsafe { nv_rs_gp10x_fan_pmu() }) } else { gp10x_fan::FanPmuMode::Off };
         if fan_mode != gp10x_fan::FanPmuMode::Off {
-            *fan_loaded = Self::try_load_fan(
+            let loaded = Self::try_load_fan(
                 io,
                 transport,
                 clock.rom.bytes(),
                 fan_mode == gp10x_fan::FanPmuMode::DryRun,
+                fan_loaded,
             )?;
+            *fan_loaded = loaded;
         }
         let mut fll = None;
         let mut vf_points = None;
@@ -1617,7 +1635,11 @@ impl Session {
     /// transport that cannot carry one, is recorded (note 0x4c470233) and makes the stop
     /// reset the Falcon instead of detaching from a PMU that may still run the policy.
     fn release_fan(&mut self, io: &mut PmuIo<'_, '_>) {
-        if !self.fan_loaded {
+        let mut accounting = gp10x_fan::FanLoadAccounting {
+            fan_loaded: self.fan_loaded,
+            reset_on_stop: self.reset_on_stop,
+        };
+        if !accounting.fan_loaded {
             return;
         }
         let released = if self.transport.has_failed() {
@@ -1625,13 +1647,11 @@ impl Session {
         } else {
             BoardGroups::unload_fan(io, &mut self.transport)
         };
-        match released {
-            Ok(()) => self.fan_loaded = false,
-            Err(status) => {
-                io.note(0x4c47_0233, status.0);
-                self.reset_on_stop = true;
-            }
+        if let Err(status) = accounting.after_release(released) {
+            io.note(0x4c47_0233, status.0);
         }
+        self.fan_loaded = accounting.fan_loaded;
+        self.reset_on_stop = accounting.reset_on_stop;
     }
 
     #[inline(never)]
