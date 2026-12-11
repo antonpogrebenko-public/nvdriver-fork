@@ -582,9 +582,11 @@ impl FanTables {
     /// temperature, clamped to the VBIOS cooler's `[pwm_min_pct, pwm_max_pct]` and
     /// `[rpm_min, rpm_max]`.
     ///
-    /// The fit samples and validates `0..=MAX_SAMPLE_C` only. A VBIOS policy with a knot
-    /// above that horizon could be undercut there, so for such a table nothing is applied:
-    /// the VBIOS curve stays and `false` is returned.
+    /// The fit samples `0..=MAX_SAMPLE_C` and any hotter degree where the VBIOS PWM or
+    /// RPM curve is still rising, so a slope that continues past the last knot cannot
+    /// undercut the envelope. A VBIOS knot above `MAX_SAMPLE_C`, or a tail that is still
+    /// rising where that stop cannot be shown, applies nothing: the VBIOS curve stays
+    /// and `false` is returned.
     #[inline(never)]
     pub fn apply_custom_curve(&mut self, curve: &FanCurve) -> bool {
         let vbios = self.vbios_curve();
@@ -597,7 +599,9 @@ impl FanTables {
         if vbios_knots[2] > (MAX_SAMPLE_C << 8) {
             return false;
         }
-        let eff = merge_custom_with_vbios(&vbios, &vbios_knots, curve);
+        let Some(eff) = merge_custom_with_vbios(&vbios, &vbios_knots, curve) else {
+            return false;
+        };
         self.custom_override = Some(eff);
         true
     }
@@ -985,15 +989,37 @@ impl EffectiveCurve {
     }
 }
 
-/// Highest temperature (°C) the custom-curve fit samples and validates.
+/// Highest temperature (°C) the custom-curve fit always samples. A VBIOS slope that
+/// is still rising there is sampled through [`stock_sample_limit_c`].
 const MAX_SAMPLE_C: i32 = 120;
+
+/// First integer °C at or above [`MAX_SAMPLE_C`] where VBIOS PWM and RPM both do not
+/// rise over the next degree. `None` when they are still rising at the last integer
+/// degree the policy temperature field can encode.
+fn stock_sample_limit_c(vbios: &EffectiveCurve) -> Option<i32> {
+    let max_c = sfxp11_5_to_24_8(i16::MAX) >> 8;
+    let mut c = MAX_SAMPLE_C;
+    loop {
+        if c >= max_c {
+            return None;
+        }
+        let t = c << 8;
+        let next = (c + 1) << 8;
+        if vbios.eval_pwm_16_16(next) <= vbios.eval_pwm_16_16(t)
+            && vbios.eval_rpm(next) <= vbios.eval_rpm(t)
+        {
+            return Some(c);
+        }
+        c += 1;
+    }
+}
 
 #[inline(never)]
 fn merge_custom_with_vbios(
     vbios: &EffectiveCurve,
     vbios_knots: &[i32; 3],
     curve: &FanCurve,
-) -> EffectiveCurve {
+) -> Option<EffectiveCurve> {
     const MAX_PWM_SLOPE_16_16: u64 = 0x0001_0000;
 
     let user_pwm =
@@ -1038,8 +1064,11 @@ fn merge_custom_with_vbios(
     if !exceeds_vbios {
         let mut unchanged = *vbios;
         unchanged.is_custom = true;
-        return unchanged;
+        return Some(unchanged);
     }
+    // Stock may still be climbing past MAX_SAMPLE_C. Without a degree where both
+    // curves have stopped rising, a fitted envelope cannot be shown to dominate.
+    let sample_limit_c = stock_sample_limit_c(vbios)?;
 
     let floor_pwm_16 = target_pwm(0);
     let eff_pwm_min_pct = vbios
@@ -1158,12 +1187,12 @@ fn merge_custom_with_vbios(
                 }
             };
             let mut u_h = (tm_24_8 >> 7) + 1;
-            while u_h <= MAX_SAMPLE_C * 2 {
+            while u_h <= sample_limit_c * 2 {
                 check_upper(u_h << 7);
                 u_h += 1;
             }
             for &kt in vbios_knots {
-                if kt > tm_24_8 && kt <= (MAX_SAMPLE_C << 8) {
+                if kt > tm_24_8 && kt <= (sample_limit_c << 8) {
                     check_upper(kt);
                 }
             }
@@ -1189,12 +1218,12 @@ fn merge_custom_with_vbios(
                 rpm_slope1_24_8: 0,
             };
 
-            // Verify dominance and score excess over 0..=120 C.
+            // Verify dominance through the stock tail. Score excess on 30..=100 C only.
             let mut max_exc = 0u64;
             let mut sum_exc = 0u64;
             let mut ok = true;
             let mut sc = 0i32;
-            while sc <= MAX_SAMPLE_C {
+            while sc <= sample_limit_c {
                 let t = sc << 8;
                 let got = cand_curve.eval_pwm_16_16(t);
                 let want = target_pwm(t);
@@ -1213,7 +1242,7 @@ fn merge_custom_with_vbios(
             }
             if ok {
                 for &kt in vbios_knots {
-                    if (0..=(MAX_SAMPLE_C << 8)).contains(&kt)
+                    if (0..=(sample_limit_c << 8)).contains(&kt)
                         && cand_curve.eval_pwm_16_16(kt) < target_pwm(kt)
                     {
                         ok = false;
@@ -1231,6 +1260,9 @@ fn merge_custom_with_vbios(
                 best_s1 = cand_s1;
             }
         }
+    }
+    if best_max_exc == u64::MAX && sample_limit_c > MAX_SAMPLE_C {
+        return None;
     }
 
     // Fit the tightest upper-bounding RPM dual-slope envelope at the chosen shared pivot.
@@ -1324,12 +1356,12 @@ fn merge_custom_with_vbios(
             }
         };
         let mut u_h = (best_tj_mid >> 7) + 1;
-        while u_h <= MAX_SAMPLE_C * 2 {
+        while u_h <= sample_limit_c * 2 {
             check_rupper(u_h << 7);
             u_h += 1;
         }
         for &kt in vbios_knots {
-            if kt > best_tj_mid && kt <= (MAX_SAMPLE_C << 8) {
+            if kt > best_tj_mid && kt <= (sample_limit_c << 8) {
                 check_rupper(kt);
             }
         }
@@ -1357,7 +1389,7 @@ fn merge_custom_with_vbios(
         let mut sum_e = 0u64;
         let mut ok = true;
         let mut sc = 0i32;
-        while sc <= MAX_SAMPLE_C {
+        while sc <= sample_limit_c {
             let t = sc << 8;
             let got = cand.eval_rpm(t);
             let want = target_rpm(t);
@@ -1376,7 +1408,7 @@ fn merge_custom_with_vbios(
         }
         if ok {
             for &kt in vbios_knots {
-                if (0..=(MAX_SAMPLE_C << 8)).contains(&kt) && cand.eval_rpm(kt) < target_rpm(kt) {
+                if (0..=(sample_limit_c << 8)).contains(&kt) && cand.eval_rpm(kt) < target_rpm(kt) {
                     ok = false;
                     break;
                 }
@@ -1391,7 +1423,10 @@ fn merge_custom_with_vbios(
         }
     }
 
-    EffectiveCurve {
+    if best_rpm_exc == u64::MAX && sample_limit_c > MAX_SAMPLE_C {
+        return None;
+    }
+    Some(EffectiveCurve {
         is_custom: true,
         responsive_iir: true,
         pwm_min_pct: eff_pwm_min_pct,
@@ -1405,7 +1440,7 @@ fn merge_custom_with_vbios(
         rpm_mid: best_rpm_mid,
         rpm_slope0_24_8: best_rs0,
         rpm_slope1_24_8: best_rs1,
-    }
+    })
 }
 
 fn trim_ascii(mut s: &[u8]) -> &[u8] {
@@ -2270,8 +2305,26 @@ mod tests {
         assert!(eff.rpm_min <= vbios.rpm_max);
         assert_eq!(eff.rpm_max, vbios.rpm_max);
 
-        // Check every 0.5 C from 0 C to 120 C.
-        for half_c in 0..=240 {
+        // Every 0.5 °C from 0 through the degree where VBIOS PWM and RPM have
+        // both stopped rising, and at least through MAX_SAMPLE_C. The stock
+        // slope keeps climbing past the last knot.
+        let mut limit_c = MAX_SAMPLE_C;
+        let temp_encode_max_c = sfxp11_5_to_24_8(i16::MAX) >> 8;
+        loop {
+            let t = limit_c << 8;
+            let next = (limit_c + 1) << 8;
+            if vbios.eval_pwm_16_16(next) <= vbios.eval_pwm_16_16(t)
+                && vbios.eval_rpm(next) <= vbios.eval_rpm(t)
+            {
+                break;
+            }
+            limit_c += 1;
+            assert!(
+                limit_c < temp_encode_max_c,
+                "VBIOS curve did not saturate inside the policy temperature encoding"
+            );
+        }
+        for half_c in 0..=limit_c * 2 {
             let t = half_c << 7;
             let got_pwm = eff.eval_pwm_16_16(t);
             let want_v = vbios.eval_pwm_16_16(t);
@@ -2585,6 +2638,50 @@ mod tests {
         let mut on = tables_with_knots(100, 110, 120);
         assert!(on.apply_custom_curve(&curve));
         assert!(on.effective_curve().is_custom);
+    }
+
+    #[test]
+    fn flat_60_custom_does_not_undercut_stock_slope_past_the_last_knot() {
+        // Knots 110/115/120 °C at 0/25/50 %. The dual-slope does not stop on the
+        // last knot: stock is 65 % at 123 °C, so a flat 60 % curve that wins on
+        // 0..=120 °C undercuts the VBIOS tail.
+        let mut policy_tbl = std::vec::Vec::from(OUR_VBIOS_POLICY_TABLE);
+        policy_tbl[5 + 0x11] = 0;
+        policy_tbl[5 + 0x12] = 25;
+        policy_tbl[5 + 0x13] = 50;
+        for (off, c) in [(0x15, 110i16), (0x19, 115i16), (0x1d, 120i16)] {
+            policy_tbl[5 + off..5 + off + 2].copy_from_slice(&(c * 32).to_le_bytes());
+        }
+        let rom = build_synthetic_rom(&OUR_VBIOS_COOLER_TABLE, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        let vbios = tables.vbios_curve();
+        assert_eq!(vbios.eval_pwm_pct(120), 50);
+        assert_eq!(vbios.eval_pwm_pct(123), 65);
+        let flat = FanCurve::parse("0:60,105:60").unwrap();
+        assert!(
+            vbios.eval_pwm_16_16(123 << 8)
+                > flat.eval_pwm_16_16(123 << 8, vbios.pwm_min_pct, vbios.pwm_max_pct)
+        );
+
+        let mut fitted = tables;
+        assert!(
+            fitted.apply_custom_curve(&flat),
+            "flat 60% stays representable once the fit includes the stock tail"
+        );
+        assert_dominates_vbios_and_user(&tables, &flat);
+
+        // Already at the cooler maximum before stock finishes climbing, so the
+        // tail was covered without extending the horizon.
+        let covers = FanCurve::parse("50:30,82:100").unwrap();
+        let mut covered = tables;
+        assert!(covered.apply_custom_curve(&covers));
+        assert_dominates_vbios_and_user(&tables, &covers);
     }
 
     #[test]
