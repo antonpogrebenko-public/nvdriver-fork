@@ -56,6 +56,10 @@ impl TreeHold {
         self != Self::Normal
     }
 
+    pub fn unmaps_managed_range(self, rollback: bool) -> bool {
+        !rollback || self.takes_new_mappings()
+    }
+
     /// Only registered trees participate in eager managed mappings and their rollback.
     pub fn takes_new_mappings(self) -> bool {
         matches!(self, Self::Normal | Self::Unstopped)
@@ -124,6 +128,21 @@ mod tests {
     use super::*;
     extern crate std;
     use std::vec::Vec;
+
+    #[test]
+    fn managed_map_rollback_preserves_kept_tree() {
+        for hold in [
+            TreeHold::Normal,
+            TreeHold::Unstopped,
+            TreeHold::Kept,
+            TreeHold::PendingUnset,
+            TreeHold::PendingRootRetirement,
+            TreeHold::PendingInvalidation,
+        ] {
+            assert_eq!(hold.unmaps_managed_range(true), hold.takes_new_mappings());
+            assert!(hold.unmaps_managed_range(false));
+        }
+    }
 
     const ETIMEDOUT: i32 = -110;
     const TIMEOUT: Result<u32, i32> = Err(ETIMEDOUT);
