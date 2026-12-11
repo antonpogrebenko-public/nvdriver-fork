@@ -2954,10 +2954,7 @@ pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
-    match unsafe { deactivate_runtime_checked(pci, false) } {
-        Err(-19) => Ok(()),
-        other => other,
-    }
+    unsafe { deactivate_runtime_checked(pci, false) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2981,14 +2978,16 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             nv_rs_rmapi_node_lock();
             crate::gp102_events::release_stopped(pci);
             let node_ptr = RMAPI_NODE_PTR;
-            if !node_ptr.is_null() && !lost {
+            if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
-                node.recover_mem_mapper_map_pins(
-                    &mut KernelOs,
-                    &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                    gpu_id,
-                    false,
-                );
+                if !lost {
+                    node.recover_mem_mapper_map_pins(
+                        &mut KernelOs,
+                        &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                        gpu_id,
+                        false,
+                    );
+                }
                 // Release kernel `ioremap_wc` dynamic BAR1 mappings and remove stale dynamic
                 // BAR1 mapping records before hardware teardown reclaims the BAR1 aperture,
                 // so a later re-activation can neither alias a stale kernel `ioremap` nor

@@ -13853,7 +13853,7 @@ mod tests {
         }
 
         fn tracks_reg_write(offset: u64) -> bool {
-            matches!(offset, 0x2100 | 0x200 | 0x10_0e60 | RUNLIST_SUBMIT_REG)
+            matches!(offset, 0x2100 | 0x200 | 0x259c | 0x2a00 | 0x40_0100 | 0x10_0e60 | RUNLIST_SUBMIT_REG)
                 || pbdma_intr_index(offset).is_some()
         }
 
@@ -24366,6 +24366,52 @@ mod tests {
         eng.clear_and_free();
     }
 
+    fn active_pri_error_engine(mock: &MockPraminGuard, registers: &[u64]) -> LiveEngine {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        mock.with(|m| {
+            m.hub_fault_status = 0;
+            for &register in registers {
+                m.pri_error_reads.insert(register, 0xbadf_1100);
+            }
+        });
+        eng
+    }
+
+    #[test]
+    fn deactivate_skips_pri_error_preempt_and_interrupt_words() {
+        let mock = MockPraminGuard::install();
+        let mut eng = active_pri_error_engine(&mock, &[TSG_PREEMPT_REG, 0x2a00, 0x40_0100]);
+
+        assert!(eng.deactivate());
+        mock.with(|m| {
+            for register in [0x200, 0x2a00, 0x40_0100] {
+                assert!(
+                    m.reg_writes.iter().all(|&(off, _)| off != register),
+                    "PRI error must not cause a write to {register:#x}: {:?}",
+                    m.reg_writes
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rc_clear_engine_faults_skips_pri_error_hub_status_in_both_steps() {
+        let mock = MockPraminGuard::install();
+        let mut eng = active_pri_error_engine(&mock, &[0x10_0e60]);
+
+        eng.rc_clear_engine_faults(3);
+        mock.with(|m| {
+            assert_eq!(
+                m.reg_writes.iter().filter(|&&(off, _)| off == 0x10_0e60).count(),
+                0,
+                "neither RC step 2 nor step 5 may clear PRI error status: {:?}",
+                m.reg_writes
+            );
+        });
+    }
+
     #[test]
     fn verified_deactivate_ignores_pri_error_word_in_hub_fault_status() {
         const CHANNEL: u32 = 9;
@@ -24445,6 +24491,21 @@ mod tests {
             writes.iter().all(|&(off, _)| off != 0x200),
             "unreadable PMC_ENABLE must skip the CE reset: {writes:?}"
         );
+    }
+
+    #[test]
+    fn clear_pfifo_pbdma_intrs_skips_pri_error_fifo_status_words() {
+        let mock = MockPraminGuard::install();
+        let eng = active_pri_error_engine(&mock, &[0x2100, 0x259c]);
+
+        eng.clear_pfifo_pbdma_intrs();
+        mock.with(|m| {
+            assert!(
+                m.reg_writes.iter().all(|&(off, _)| off != 0x2100 && off != 0x259c),
+                "PRI error FIFO status must not be acknowledged: {:?}",
+                m.reg_writes
+            );
+        });
     }
 
     #[test]
