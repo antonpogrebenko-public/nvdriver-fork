@@ -185,6 +185,16 @@ impl State {
     }
 }
 
+/// Status of one clock-service call.
+///
+/// `failed_at_default_clocks` means the transport failed while clocks and
+/// voltage stayed at the default point. The caller disables later clock
+/// service for that condition. This call still reports its own status:
+/// success is 0, and a failure keeps the status carried by `result`.
+pub fn clock_service_status(result: Result<(), NvStatus>) -> u32 {
+    result.err().map_or(0, |status| status.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +404,17 @@ mod tests {
         policy.fail_update = false;
         assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
         assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
+    }
+
+    #[test]
+    fn failed_at_default_clocks_keeps_the_request_error_and_success_stays_zero() {
+        assert_eq!(clock_service_status(Err(RESET_REQUIRED)), RESET_REQUIRED.0);
+        assert_eq!(
+            clock_service_status(Err(NvStatus::NOT_SUPPORTED)),
+            NvStatus::NOT_SUPPORTED.0
+        );
+        assert_eq!(clock_service_status(Ok(())), 0);
+        assert_eq!(clock_service_status(Ok(())), 0);
+        assert_eq!(clock_service_status(Err(RESET_REQUIRED)), RESET_REQUIRED.0);
     }
 }

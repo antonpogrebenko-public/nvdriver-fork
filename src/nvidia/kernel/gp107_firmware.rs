@@ -6,6 +6,7 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{Limits, Role},
     gp107_acr::{self, AcrFirmware, StockLoad},
+    gp107_boost,
     legacy_hal::pre_gsp_boot::wpr_address,
     gp107_pmu_init::Framebuffer,
     gp107_sec2::{self, GP107_SEC2 as SEC2},
@@ -2223,13 +2224,13 @@ impl RuntimeClockControl<'_, '_> {
             self.aperture_to_restore = Some(original);
             return 0xffff;
         }
-        if self.session.failed_at_default_clocks(self.clock) {
+        let failed_at_default_clocks = self.session.failed_at_default_clocks(self.clock);
+        if failed_at_default_clocks {
             // A read-only PMU failure can leave the original operating point
             // intact. Future boost requests take the default-clock no-op path.
             unsafe { nv_rs_runtime_set_clock_available(pci, false) };
-            return 0;
         }
-        result.err().map_or(0, |status| status.0)
+        gp107_boost::clock_service_status(result)
     }
 }
 
