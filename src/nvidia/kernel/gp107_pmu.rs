@@ -2085,7 +2085,7 @@ impl ClockHardware {
     fn write_fbpa_050_all(io: &mut PmuIo<'_, '_>, high_speed: bool) -> Result<(), NvStatus> {
         for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
             let reg = gp10x_mclk_p0::FBPA_050_BASE + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE;
-            let cur = io.register(reg)?;
+            let cur = io.register_checked(reg)?;
             io.write_register(reg, gp10x_mclk_p0::fbpa_050_rmw(cur, high_speed))?;
         }
         Ok(())
@@ -2179,11 +2179,11 @@ impl ClockHardware {
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             io.write_register(0x0013_2000, 0x9801_0000)?;
             io.write_register(0x0013_7300, 0x2000_0103)?;
-            let dram_coeff = io.register(0x0013_2004)?;
-            let pad_b00 = io.register(0x009a_0b00)?;
-            let pad_b08 = io.register(0x009a_0b08)?;
-            let pad_b18 = io.register(0x009a_0b18)?;
-            let mrs14 = io.register(0x009a_035c)?;
+            let dram_coeff = io.register_checked(0x0013_2004)?;
+            let pad_b00 = io.register_checked(0x009a_0b00)?;
+            let pad_b08 = io.register_checked(0x009a_0b08)?;
+            let pad_b18 = io.register_checked(0x009a_0b18)?;
+            let mrs14 = io.register_checked(0x009a_035c)?;
             io.note(0x4c47_01d5, dram_coeff);
             io.note(0x4c47_01d9, pad_b08);
             io.note(0x4c47_01da, pad_b18);
@@ -2206,8 +2206,8 @@ impl ClockHardware {
             // at L875609-875610).
             for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
                 let mask = gp10x_mclk_p0::training_status_mask(active_subp0, fbp);
-                let st = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
-                if st & mask != 0 {
+                let st = io.register_checked(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
+                if !gp10x_mclk_p0::training_passed(st, mask)? {
                     io.note(0x4c47_01df, 0x4000_0000 | ((fbp as u32) << 8) | (st & 0xff));
                     Self::log_mclk_snapshot(io, 0x0302);
                     return Err(INVALID_STATE);
@@ -2247,8 +2247,8 @@ impl ClockHardware {
             Self::write_fbpa_050_all(io, false)?;
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
             io.write_register(0x0013_7300, 0x2000_0103)?;
-            let pad_b08 = io.register(0x009a_0b08)?;
-            let pad_b18 = io.register(0x009a_0b18)?;
+            let pad_b08 = io.register_checked(0x009a_0b08)?;
+            let pad_b18 = io.register_checked(0x009a_0b18)?;
             let n3 = Self::write_seq_words_in(seq_buf, |w| {
                 gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
             })?;
@@ -2420,6 +2420,11 @@ impl PmuIo<'_, '_> {
 
     fn register(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.aperture.guard.read(offset).map_err(|_| IO_ERROR)
+    }
+
+    /// `register`, then refuse a PRI-error or all-ones word (`gp10x_mclk_p0::checked_sample`).
+    fn register_checked(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        gp10x_mclk_p0::checked_sample(self.register(offset)?)
     }
 
     fn write_register(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {

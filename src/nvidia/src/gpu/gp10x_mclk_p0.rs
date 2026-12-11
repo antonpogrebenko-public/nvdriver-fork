@@ -225,6 +225,32 @@ pub const fn training_status_mask(active_subp0: u8, fbp: usize) -> u32 {
     }
 }
 
+/// A BAR0 sample that a read-modify-write may store back.
+///
+/// `gr_golden::is_pri_error` (`0xbad0xxxx` or all ones) is the same failed read
+/// `read_pri_status` rejects. It is not a register value: `fbpa_050_rmw` and
+/// `pad_cal_rmw` would write the error pattern back. The status is the PMU
+/// path's `IO_ERROR` (`NvStatus(0xffff)`).
+pub const fn checked_sample(value: u32) -> Result<u32, NvStatus> {
+    if super::gr_golden::is_pri_error(value) {
+        Err(NvStatus(0xffff))
+    } else {
+        Ok(value)
+    }
+}
+
+/// `true` when every bit of `st` selected by `training_status_mask` is clear.
+///
+/// A PRI-error word is `Err`, not a pass. `0xbadf1100` has `0x0f` and `0x0c`
+/// clear, so `st & mask == 0` would treat a failed read as trained and the P0
+/// post-writes would run. A real `0` stays a pass.
+pub const fn training_passed(st: u32, mask: u32) -> Result<bool, NvStatus> {
+    match checked_sample(st) {
+        Ok(word) => Ok(word & mask == 0),
+        Err(status) => Err(status),
+    }
+}
+
 /// Updates per-FBP `0x900050 + fbp*0x4000` speed bits (`0x4400` safe/P8, `0x5000` P5/P0).
 ///
 /// Evidence class: original-driver mmiotrace observation
@@ -2439,6 +2465,36 @@ mod tests {
         // Out of range FBP indexes neither shift out of range nor claim a subpartition.
         assert_eq!(training_status_mask(0xff, FBP_COUNT), 0x0c);
         assert_eq!(training_status_mask(0xff, usize::MAX), 0x0c);
+    }
+
+    #[test]
+    fn training_passed_rejects_pri_errors_and_keeps_a_real_zero() {
+        // `0xbadf1100 & 0x0f == 0` and `& 0x0c == 0`: a mask test alone accepts it.
+        for mask in [0x0f, 0x0c] {
+            assert_eq!(
+                training_passed(0xbadf_1100, mask),
+                Err(NvStatus(0xffff)),
+                "{mask:#x}"
+            );
+            assert_eq!(
+                training_passed(0xffff_ffff, mask),
+                Err(NvStatus(0xffff)),
+                "{mask:#x}"
+            );
+            assert_eq!(training_passed(0, mask), Ok(true), "{mask:#x}");
+            assert_eq!(training_passed(0x4, mask), Ok(false), "{mask:#x}");
+        }
+    }
+
+    #[test]
+    fn checked_sample_rejects_pri_error_rmw_inputs() {
+        for word in [0xbadf_1100, 0xffff_ffff] {
+            assert_eq!(checked_sample(word), Err(NvStatus(0xffff)), "{word:#x}");
+        }
+        // Traced FBPA `0x900050` and pad-cal samples, plus a real zero.
+        for word in [0xff00_44f9, 0xff00_50fd, 0x5555_d4eb, 0x3333_e3e3, 0] {
+            assert_eq!(checked_sample(word), Ok(word), "{word:#x}");
+        }
     }
 
     #[test]
