@@ -103,7 +103,7 @@ u32 nv_rs_gp10x_boost3_inject_fault(void);
 bool nv_rs_gp10x_boost3_consume_inject_fault(u32 observed);
 void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw);
 void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,
-                                          u32 fallback_mw);
+                                          u32 max_mw, u32 fallback_mw);
 void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
                                         u32 gpc_mhz, u32 volt_mv);
 void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,

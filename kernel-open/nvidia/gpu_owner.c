@@ -1942,15 +1942,15 @@ void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 
             gpu_id, req_mw, min_mw, max_mw);
 }
 void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,
-                                          u32 fallback_mw)
+                                          u32 max_mw, u32 fallback_mw)
 {
     struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
 
     if (!dev)
         return;
     dev_warn(dev,
-             "gp10x_boost3: rejecting stored power limit %u mW (below VBIOS min %u mW); falling back to VBIOS rated %u mW\n",
-             bad_mw, min_mw, fallback_mw);
+             "gp10x_boost3: rejecting stored power limit %u mW (allowed %u..=%u mW); falling back to VBIOS rated %u mW\n",
+             bad_mw, min_mw, max_mw, fallback_mw);
 }
 void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
                                         u32 gpc_mhz, u32 volt_mv)

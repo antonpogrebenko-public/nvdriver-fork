@@ -120,6 +120,7 @@ unsafe extern "C" {
         pci: *mut c_void,
         bad_mw: u32,
         min_mw: u32,
+        max_mw: u32,
         fallback_mw: u32,
     );
     fn nv_rs_gp10x_boost3_power_unmet_log(
@@ -477,6 +478,7 @@ impl Boost3State {
                             pci,
                             bad_mw,
                             self.cfg.min_power_mw,
+                            self.cfg.max_power_mw,
                             self.cfg.rated_power_mw,
                         );
                     }
@@ -2029,6 +2031,7 @@ impl Session {
                         pci,
                         bad_mw,
                         cfg.min_power_mw,
+                        cfg.max_power_mw,
                         cfg.rated_power_mw,
                     );
                 }
