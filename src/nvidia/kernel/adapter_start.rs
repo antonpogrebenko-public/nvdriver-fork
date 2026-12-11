@@ -2606,14 +2606,34 @@ fn try_gp107_signed_runtime(
     if !unsafe { nv_rs_runtime_is_current(pci) } {
         return Ok(false);
     }
-    let (fb_bytes, debug) = {
+    let device = lease.device()?;
+    // A Pascal Devinit-on-PMU cold POST board that firmware did not POST is posted
+    // before its framebuffer geometry is read here: a GP102 inside this gate, then
+    // on the signed path (the path verified on posted GP102 boards; a cold GP102
+    // left to the legacy path is zero-filled through PRAMIN for minutes, Runs
+    // 015/016), a GP104 by the legacy path, which runs after this one. Reading a
+    // cold board's geometry would fail the open before that could happen.
+    let signed_post_fw = {
         let mut guard = unsafe { lease.lock_register_io()? };
-        // A GP104 that firmware did not POST is posted by the legacy path, which runs after this
-        // one. Reading its framebuffer geometry here would fail the open before that could happen.
-        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+        if profile.id.takes_pascal_devinit_cold_post(device)
             && !crate::devinit_bringup::gp104_devinit_settled(&mut guard)
         {
-            return Ok(false);
+            if !profile.id.posts_in_signed_runtime_gate(device) {
+                return Ok(false);
+            }
+            // The pack is a sleepable request: drop the register lock for it, the
+            // same way the legacy path and prepare_runtime_clock do.
+            drop(guard);
+            Some(unsafe { LoadedPack::request_legacy(pci, profile.id) })
+        } else {
+            None
+        }
+    };
+    let (fb_bytes, debug) = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        if let Some(firmware) = signed_post_fw.as_ref() {
+            // The GP102 cold POST ran; continue on the signed path below.
+            crate::devinit_bringup::gp104_runtime_vram(&mut guard, profile.id, device, firmware)?;
         }
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| gp107_firmware::read_pri_status(&mut guard, reg))?,
@@ -2743,8 +2763,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
     #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
-        crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
+    let posted_vram = if runtime {
+        let device = lease.device()?;
+        if profile.id.takes_pascal_devinit_cold_post(device) {
+            crate::devinit_bringup::gp104_runtime_vram(&mut guard, profile.id, device, &legacy_fw)?
+        } else {
+            None
+        }
     } else {
         None
     };

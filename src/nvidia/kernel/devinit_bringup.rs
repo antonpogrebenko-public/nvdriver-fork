@@ -805,9 +805,11 @@ fn gp104_cold_post(
     Err(-5)
 }
 
-/// Whether a GP104 has completed Devinit with no cold-POST step outstanding. Until then its
-/// framebuffer registers say nothing about DRAM, and the board belongs to `gp104_runtime_vram`,
-/// which posts it or reports why it cannot.
+/// Whether a board on the Pascal Devinit-on-PMU cold POST list
+/// (`ChipId::takes_pascal_devinit_cold_post`) has completed Devinit with no
+/// cold-POST step outstanding. Until then its framebuffer registers say nothing
+/// about DRAM, and the board belongs to `gp104_runtime_vram`, which posts it or
+/// reports why it cannot.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn gp104_devinit_settled(guard: &mut LockedGpuRegisters) -> bool {
     matches!(
@@ -816,24 +818,28 @@ pub(crate) fn gp104_devinit_settled(guard: &mut LockedGpuRegisters) -> bool {
     ) && vbios_devinit::gp104_posted(guard) == Some(true)
 }
 
-/// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
+/// Run the Pascal Devinit-on-PMU cold POST (Tesla P4 / GTX 1070 on GP104, GTX
+/// 1080 Ti on GP102) before runtime or framebuffer discovery.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn gp104_runtime_vram(
     guard: &mut LockedGpuRegisters,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     device: u16,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
-    const TESLA_P4: u16 = 0x1bb3;
-    const GTX_1070: u16 = 0x1b81;
-    if !matches!(device, TESLA_P4 | GTX_1070) {
+    // The board list lives in the predicate so the runtime and cold-POST gates cannot
+    // disagree; every other Pascal device keeps its existing path.
+    if !chip.takes_pascal_devinit_cold_post(device) {
         return Ok(None);
     }
     let progress = guard.devinit_progress().get();
     if progress == DevinitProgress::DmaRetained {
         return Err(-5);
     }
-    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) && device == GTX_1070 {
+    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle)
+        && device == nv_rs_core::gpu::legacy_hal::chip::GTX_1070_PCI_DEVICE
+    {
         // A firmware-initialized 1070 can already report usable memory.
         let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)?;
         if raw == u32::MAX || raw >> 20 == 0xbad {
