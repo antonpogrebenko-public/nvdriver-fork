@@ -4,7 +4,7 @@ use super::{
     compose_pmu_clients, compose_with_pmu, write_pmu_entry, AuxiliaryWprClients, Error,
     GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware,
 };
-use crate::gpu::firmware_pack::{Pack, Record};
+use crate::gpu::firmware_pack::{Pack, Record, MAGIC, VERSION};
 use crate::gpu::firmware_unpack::{unpack, Limits, Workspace};
 use std::env;
 use std::fs;
@@ -48,6 +48,32 @@ fn decode(record: Record<'_>, workspace: &mut Workspace) -> Vec<u8> {
 fn stock_pack_bytes() -> Vec<u8> {
     let path = env::var_os("GP107_PMU_FIRMWARE_PACK").expect("set GP107_PMU_FIRMWARE_PACK");
     fs::read(path).expect("read NVIDIA GP107 firmware pack")
+}
+
+/// `compose_pmu_shadow` returns -22 unless the pack has 12 records, then
+/// decodes DPU and NVDEC with `?`. A present DPU descriptor is not that check.
+fn assert_gp107_pmu_pack(pack: &Pack<'_>) {
+    assert_eq!(pack.len(), 12);
+}
+
+/// Stored-empty records. `nvdec_hs_run_tests::container` builds the same table
+/// but is private to that host fixture, so this test cannot call it.
+fn descriptor_pack(descriptors: &[u32]) -> Vec<u8> {
+    const PREFIX: usize = 48;
+    const RECORD: usize = 64;
+    let table_end = PREFIX + RECORD * descriptors.len();
+    let mut bytes = Vec::with_capacity(table_end);
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(descriptors.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&[0; 32]);
+    for descriptor in descriptors {
+        for value in [*descriptor, 0, 0, 0, 0, 0, table_end as u32, 0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0; 32]);
+    }
+    bytes
 }
 
 #[test]
@@ -230,7 +256,8 @@ fn pmu_entry_composes_with_matching_sec2() {
         ),
         Err(Error::Firmware)
     );
-    if pack.descriptor(0x114c290).is_some() {
+    assert_gp107_pmu_pack(&pack);
+    {
         let dpu = [0x114c290, 0x114c278, 0x1147a60].map(|id| decode(pack.descriptor(id).unwrap()));
         let nvdec =
             [0x1147190, 0x11471c0, 0x11475f8].map(|id| decode(pack.descriptor(id).unwrap()));
@@ -283,6 +310,31 @@ fn pmu_entry_composes_with_matching_sec2() {
         assert_eq!(qword(boot, 0x40), WPR_BASE + 0x51000);
         assert_eq!(word(boot, 0x50), 0x5fe0);
     }
+}
+
+#[test]
+fn gp107_pmu_dpu_descriptor_can_exist_in_a_short_pack() {
+    let bytes = descriptor_pack(&[0x114c290]);
+    let pack = Pack::parse(&bytes).unwrap();
+    assert!(pack.descriptor(0x114c290).is_some());
+    assert_eq!(pack.len(), 1);
+}
+
+#[test]
+#[should_panic]
+fn gp107_pmu_pack_rejects_dpu_descriptor_without_twelve_records() {
+    let bytes = descriptor_pack(&[0x114c290]);
+    let pack = Pack::parse(&bytes).unwrap();
+    assert_gp107_pmu_pack(&pack);
+}
+
+#[test]
+fn gp107_pmu_pack_accepts_twelve_records_without_dpu_descriptor() {
+    let ids: Vec<u32> = (1..=12).collect();
+    let bytes = descriptor_pack(&ids);
+    let pack = Pack::parse(&bytes).unwrap();
+    assert!(pack.descriptor(0x114c290).is_none());
+    assert_gp107_pmu_pack(&pack);
 }
 
 #[test]
