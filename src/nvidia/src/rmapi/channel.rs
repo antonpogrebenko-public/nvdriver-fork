@@ -675,7 +675,10 @@ pub trait Engine {
         _channel: u32,
         _instance: Instance,
     ) -> Eviction {
-        Eviction::disabled(status::NOT_SUPPORTED)
+        Eviction {
+            status: status::NOT_SUPPORTED,
+            disabled: false,
+        }
     }
 
     /// Hardware-scrubs (zeroes) a newly allocated user VRAM range (`NV01_MEMORY_LOCAL_USER` `0x40`)
@@ -5948,6 +5951,43 @@ mod unit_tests {
                 (still_enabled, still_enabled)
             );
         }
+    }
+
+    #[test]
+    fn default_evict_ctx_preserves_enabled_channel_for_sibling_stop() {
+        let (client, group, handle) = (1, 2, 3);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, handle);
+        let channel = table.channel_mut(client, handle).unwrap();
+        channel.enabled = true;
+        channel.enable_staged = true;
+        let base = *channel;
+        let sibling = table.channels.alloc_slot().unwrap();
+        table.channels[sibling] = Some(Channel {
+            id: base.id + 1,
+            cid: base.cid + 1,
+            handle: handle + 1,
+            ..base
+        });
+        let mut engine = crate::rmapi::channel_tests::RecordingEngine::default();
+        let mut params = [0u8; 20];
+        put(&mut params, 12, client);
+        put(&mut params, 16, handle);
+        assert_eq!(
+            table.evict_ctx(&mut engine, client, &params),
+            status::NOT_SUPPORTED
+        );
+        let channel = table.channel(client, handle).unwrap();
+        assert!(channel.enabled && channel.enable_staged);
+        assert!(engine.log.is_empty());
+
+        table.stop_channel(&mut engine, None, sibling);
+        assert!(table.channel(client, handle).unwrap().enabled);
+        let disable = std::format!("disable ch={:x}", base.id);
+        let enable = std::format!("enable ch={:x}", base.id);
+        let disabled = engine.log.iter().position(|op| op == &disable).unwrap();
+        let enabled = engine.log.iter().position(|op| op == &enable).unwrap();
+        assert!(disabled < enabled);
     }
 
     #[derive(Debug, PartialEq, Eq)]

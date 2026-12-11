@@ -13119,7 +13119,10 @@ impl Engine for LiveEnginePool {
     fn evict_ctx(&mut self, gpu: u32, group: u32, channel: u32, instance: Instance) -> Eviction {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.evict_ctx(gpu, group, channel, instance),
-            None => Eviction::disabled(status::INVALID_STATE),
+            None => Eviction {
+                status: status::INVALID_STATE,
+                disabled: false,
+            },
         }
     }
 
