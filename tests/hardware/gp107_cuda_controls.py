@@ -194,7 +194,12 @@ def capture(args):
     output = args.log.read_text()
     if run.returncode or args.success not in output.splitlines():
         raise ValueError(f"CUDA trace failed, see {args.log}")
-    args.output.write_text(json.dumps(parse_capture(output), indent=2) + "\n")
+    records = parse_capture(output)
+    if not records:
+        raise ValueError(
+            f"no gp107-control records for --comm {args.comm}, see {args.log}"
+        )
+    args.output.write_text(json.dumps(records, indent=2) + "\n")
 
 
 def comparable_preemption(expected, actual):
@@ -284,6 +289,11 @@ def main():
     clocks.set_defaults(run=compare_clocks)
     args = parser.parse_args()
     try:
+        if args.run is capture and args.log.resolve() == args.output.resolve():
+            trace.error(
+                "--log and the JSON output resolve to the same path: "
+                f"{args.log.resolve()}"
+            )
         args.run(args)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"{error}\n")
