@@ -1622,6 +1622,9 @@ pub struct ThermalGuard {
     p0_denied: bool,
     latched: bool,
     retire: bool,
+    /// Effective soft-trip pair the streaks were counted against.
+    stepdown_c: u32,
+    cooldown_c: u32,
 }
 
 impl Default for ThermalGuard {
@@ -1645,6 +1648,8 @@ impl ThermalGuard {
             p0_denied: latched,
             latched,
             retire: false,
+            stepdown_c: THERMAL_STEPDOWN_DEFAULT_C,
+            cooldown_c: THERMAL_COOLDOWN_DEFAULT_C,
         }
     }
 
@@ -1720,6 +1725,9 @@ impl ThermalGuard {
     /// The cooldown only lifts the denial. It does not raise the memory clock again: a boost
     /// that is still held stays at P8, and P0 returns with the next boost acquisition. A
     /// re-raise under load is a P8 -> P0 transition the stock trace does not show.
+    ///
+    /// When the effective `(stepdown_c, cooldown_c)` pair changes, both streaks restart.
+    /// The denial and the hard latch do not.
     pub fn step(
         &mut self,
         temp_c: Option<u32>,
@@ -1744,6 +1752,13 @@ impl ThermalGuard {
             return ThermalAction::HardLatch;
         }
         let (stepdown_c, cooldown_c) = Self::thresholds(trip_override_c);
+        // A streak counted against the previous pair must not finish against this one.
+        if self.stepdown_c != stepdown_c || self.cooldown_c != cooldown_c {
+            self.over_limit_streak = 0;
+            self.cooldown_streak = 0;
+            self.stepdown_c = stepdown_c;
+            self.cooldown_c = cooldown_c;
+        }
         if self.p0_denied {
             if c <= cooldown_c {
                 self.cooldown_streak = self.cooldown_streak.saturating_add(1);
@@ -3440,6 +3455,59 @@ mod tests {
         // 91 C hard latch still fires immediately under override.
         assert_eq!(g.step(Some(91), true, 60), ThermalAction::HardLatch);
         assert!(g.is_latched());
+    }
+
+    #[test]
+    fn thermal_guard_override_change_does_not_finish_old_cooldown() {
+        let mut g = ThermalGuard::new();
+        let old_override = 60;
+        let (old_stepdown, old_cooldown) = ThermalGuard::thresholds(old_override);
+        for _ in 0..2 {
+            assert_eq!(
+                g.step(Some(old_stepdown), true, old_override),
+                ThermalAction::None
+            );
+        }
+        assert_eq!(
+            g.step(Some(old_stepdown), true, old_override),
+            ThermalAction::StepDownMclkP8
+        );
+        assert!(g.p0_denied() && !g.is_latched());
+
+        // 29 samples at the old cooldown. The 30th at that pair would clear.
+        for _ in 0..29 {
+            assert_eq!(
+                g.step(Some(old_cooldown), false, old_override),
+                ThermalAction::None
+            );
+        }
+        assert!(g.p0_denied());
+
+        // Raising the override moves cooldown 54 C -> 84 C. This sample is still
+        // at or under the new cooldown, so a carried streak would clear the denial.
+        let new_override = 90;
+        let (_, new_cooldown) = ThermalGuard::thresholds(new_override);
+        assert!(old_cooldown <= new_cooldown);
+        assert_eq!(
+            g.step(Some(old_cooldown), false, new_override),
+            ThermalAction::None
+        );
+        assert!(g.p0_denied());
+        assert!(!g.is_latched());
+    }
+
+    #[test]
+    fn thermal_guard_override_change_does_not_finish_old_stepdown() {
+        let mut g = ThermalGuard::new();
+        // Two samples at a 60 C override. A third at >= 60 C would step down.
+        assert_eq!(g.step(Some(60), true, 60), ThermalAction::None);
+        assert_eq!(g.step(Some(60), true, 60), ThermalAction::None);
+        assert!(!g.p0_denied());
+
+        // Change to 90 C. One sample at the new threshold must not step down.
+        assert_eq!(g.step(Some(90), true, 90), ThermalAction::None);
+        assert!(!g.p0_denied());
+        assert!(!g.is_latched());
     }
 
     /// Models the tick: the step-down and the restore are refused while an MCLK failure is
