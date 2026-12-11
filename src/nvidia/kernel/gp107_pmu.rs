@@ -1788,10 +1788,35 @@ impl ClockHardware {
         }
     }
 
-    fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+    fn at_baseline(&self) -> bool {
+        !self.raised
+            && !self.clock_changed
+            && !self.voltage_changed
+            && !self.mclk_p0_active
+            && !self.mclk_restore_failed
+    }
+
+    fn raise(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), gp107_boost::DemandError> {
         if self.mclk_restore_failed || self.thermal_guard.is_latched() {
-            return Err(INVALID_STATE);
+            return Err(gp107_boost::latched_demand_error(
+                INVALID_STATE,
+                self.thermal_guard.is_latched(),
+                self.at_baseline(),
+            ));
         }
+        self.raise_unlatched(io, transport)
+            .map_err(gp107_boost::DemandError::Unverified)
+    }
+
+    fn raise_unlatched(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
         if self.raised {
             return Ok(());
         }
@@ -2575,12 +2600,7 @@ impl ClockHardware {
                 Ok(())
             }
         };
-        let at_baseline = !self.raised
-            && !self.clock_changed
-            && !self.voltage_changed
-            && !self.mclk_p0_active
-            && !self.mclk_restore_failed;
-        if self.thermal_guard.settle(action, acted, at_baseline) {
+        if self.thermal_guard.settle(action, acted, self.at_baseline()) {
             io.note(0x4c47_0245, temp_c.unwrap_or(0xffff));
         }
     }
@@ -2669,20 +2689,30 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
     }
 
     fn acquire_cuda(&mut self, _target: u32) -> Result<(), NvStatus> {
-        self.hardware.raise(self.io, self.transport)
+        self.hardware
+            .raise(self.io, self.transport)
+            .map_err(gp107_boost::DemandError::status)
     }
 
-    fn update_demand(&mut self, demand: gp107_boost::Demand) -> Result<(), NvStatus> {
+    fn update_demand(
+        &mut self,
+        demand: gp107_boost::Demand,
+    ) -> Result<(), gp107_boost::DemandError> {
         if demand.highest_target.is_some() {
             self.hardware.raise(self.io, self.transport)
         } else {
-            self.hardware.restore(self.io, self.transport).map_err(|status| {
-                if self.hardware.has_pending_rollback() && !self.hardware.can_retry_rollback(self.transport) {
-                    gp107_boost::RESET_REQUIRED
-                } else {
-                    status
-                }
-            })
+            self.hardware
+                .restore(self.io, self.transport)
+                .map_err(|status| {
+                    let status = if self.hardware.has_pending_rollback()
+                        && !self.hardware.can_retry_rollback(self.transport)
+                    {
+                        gp107_boost::RESET_REQUIRED
+                    } else {
+                        status
+                    };
+                    gp107_boost::DemandError::Unverified(status)
+                })
         }
     }
 }
