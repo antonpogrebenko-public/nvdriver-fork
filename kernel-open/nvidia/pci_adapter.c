@@ -1369,7 +1369,7 @@ unlock:
 void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *p, bool frozen)
 {
     mutex_lock(&p->access);
-    p->bar0_frozen = frozen;
+    WRITE_ONCE(p->bar0_frozen, frozen);
     mutex_unlock(&p->access);
 }
 static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
@@ -1972,7 +1972,10 @@ int nv_rs_pci_flush32(struct nv_rs_pci *p, u64 offset, u32 *value)
 static int nv_rs_pci_irq_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
 {
     if (!p || !value || (offset & 3)) return -EINVAL;
-    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    if (READ_ONCE(p->bar0_frozen) || nv_rs_pci_is_removed(p)) {
+        if (!write) *value = ~0U;
+        return -ENODEV;
+    }
     if (p->length < 4 || offset > p->length - 4) return -ERANGE;
     if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);

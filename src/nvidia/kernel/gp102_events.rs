@@ -61,12 +61,21 @@ impl Io {
 
 impl Bar0 for Io {
     fn rd(&mut self, offset: u32) -> u32 {
+        if self.failed {
+            return u32::MAX;
+        }
         let mut v = u32::MAX;
         self.failed |= unsafe { nv_rs_pci_read32_irq(self.pci, u64::from(offset), &mut v) } != 0;
         v
     }
     fn wr(&mut self, offset: u32, value: u32) {
+        if self.failed {
+            return;
+        }
         self.failed |= unsafe { nv_rs_pci_write32_irq(self.pci, u64::from(offset), value) } != 0;
+    }
+    fn failed(&self) -> bool {
+        self.failed
     }
 }
 
@@ -463,7 +472,8 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
         } else {
             (e.nonstall.load(Ordering::Acquire), e.owned_stall())
         };
-        let t = ns::top(&mut io, &e.routing(), nonstall, stall);
+        let log_trip = e.tripped.load(Ordering::Acquire) && !e.trip_logged.load(Ordering::Acquire);
+        let (t, action) = ns::top_irq(&mut io, &e.routing(), nonstall, stall, log_trip);
         if t.stuck != 0 {
             e.nonstall.fetch_and(!t.stuck, Ordering::AcqRel);
             e.stuck.fetch_or(t.stuck, Ordering::Relaxed);
@@ -478,14 +488,10 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
         if t.stall {
             e.stall_pending.store(true, Ordering::Release);
         }
-        io.wr(ns::MSI_REARM, 0);
-        let log_trip = e.tripped.load(Ordering::Acquire) && !e.trip_logged.load(Ordering::Acquire);
-        if t.slots != 0 || t.stall || log_trip {
-            WAKE_THREAD
-        } else if t.claimed {
-            HANDLED
-        } else {
-            NONE
+        match action {
+            ns::IrqResult::WakeThread => WAKE_THREAD,
+            ns::IrqResult::Handled => HANDLED,
+            ns::IrqResult::None => NONE,
         }
     }
 }

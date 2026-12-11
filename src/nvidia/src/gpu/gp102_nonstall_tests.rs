@@ -218,6 +218,7 @@ fn top_rejects_pri_error_reads_without_writes() {
         PMC_INTR_EN_STALL,
         PMC_INTR_NONSTALL,
         GR_NONSTALL_STATUS,
+        CE_INTR_STATUS + 3 * CE_STRIDE,
     ] {
         for error in [0xbadf_1100, u32::MAX] {
             let mut m = Mock::default();
@@ -250,6 +251,133 @@ fn top_on_a_lost_gpu_does_nothing() {
     let t = top(&mut m, &r, r.nonstall_mask(), r.gr_stall_mask());
     assert_eq!(t, Top::default());
     assert!(m.writes.is_empty());
+}
+
+struct FailingBar0 {
+    mock: Mock,
+    fail_on_read: Option<u32>,
+    fail_on_write: Option<u32>,
+    failed: bool,
+}
+
+impl FailingBar0 {
+    fn from_mock(mock: Mock) -> Self {
+        Self {
+            mock,
+            fail_on_read: None,
+            fail_on_write: None,
+            failed: false,
+        }
+    }
+}
+
+impl Bar0 for FailingBar0 {
+    fn rd(&mut self, a: u32) -> u32 {
+        if self.failed || self.fail_on_read == Some(a) {
+            self.failed = true;
+            return u32::MAX;
+        }
+        self.mock.rd(a)
+    }
+
+    fn wr(&mut self, a: u32, v: u32) {
+        if self.failed || self.fail_on_write == Some(a) {
+            self.failed = true;
+            return;
+        }
+        self.mock.wr(a, v);
+    }
+
+    fn failed(&self) -> bool {
+        self.failed
+    }
+}
+
+#[test]
+fn top_irq_returns_unclaimed_without_writes_when_bar0_read_fails() {
+    let r = routing();
+    for fail_reg in [
+        PMC_INTR_STALL,
+        PMC_INTR_EN_STALL,
+        PMC_INTR_NONSTALL,
+        GR_NONSTALL_STATUS,
+        CE_INTR_STATUS + 3 * CE_STRIDE,
+    ] {
+        for log_trip in [false, true] {
+            let mut m = Mock::default();
+            m.set(PMC_INTR_STALL, r.gr_stall_mask() | 1 << 8);
+            m.set(PMC_INTR_EN_STALL, r.gr_stall_mask() | 1 << 8);
+            m.set(PMC_INTR_NONSTALL, r.nonstall_mask());
+            m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+            m.set(CE_INTR_STATUS + 3 * CE_STRIDE, NONSTALL_BIT);
+            let mut io = FailingBar0::from_mock(m);
+            io.fail_on_read = Some(fail_reg);
+
+            let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), r.gr_stall_mask(), log_trip);
+            assert_eq!(
+                (t, action),
+                (Top::default(), IrqResult::None),
+                "fail_reg {fail_reg:#x}, log_trip {log_trip}"
+            );
+            assert!(
+                io.mock.writes.is_empty(),
+                "fail_reg {fail_reg:#x}, log_trip {log_trip}"
+            );
+        }
+    }
+
+    // Already-failed Io (e.g. storm-trip clear_owned hit frozen BAR0) does no reads or writes.
+    let mut io = FailingBar0::from_mock(Mock::default());
+    io.failed = true;
+    let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), r.gr_stall_mask(), true);
+    assert_eq!((t, action), (Top::default(), IrqResult::None));
+    assert!(io.mock.reads.is_empty());
+    assert!(io.mock.writes.is_empty());
+
+    // PRI error readbacks also skip MSI_REARM and return unclaimed.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, 0xbadf_1100);
+    let (t, action) = top_irq(&mut m, &r, r.nonstall_mask(), r.gr_stall_mask(), true);
+    assert_eq!((t, action), (Top::default(), IrqResult::None));
+    assert!(m.writes.is_empty());
+}
+
+#[test]
+fn top_irq_rearms_msi_and_classifies_live_interrupts() {
+    let r = routing();
+
+    // Live spurious interrupt: still re-arms MSI, returns None.
+    let mut m = Mock::default();
+    let (t, action) = top_irq(&mut m, &r, r.nonstall_mask(), r.gr_stall_mask(), false);
+    assert_eq!((t, action), (Top::default(), IrqResult::None));
+    assert_eq!(m.writes, [(MSI_REARM, 0)]);
+
+    // Live foreign stall interrupt: clears foreign bit, re-arms MSI, returns Handled.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, 1 << 8);
+    m.set(PMC_INTR_EN_STALL, 1 << 8);
+    let (t, action) = top_irq(&mut m, &r, r.nonstall_mask(), r.gr_stall_mask(), false);
+    assert!(t.claimed && !t.stall && t.slots == 0 && t.foreign == 1 << 8);
+    assert_eq!(action, IrqResult::Handled);
+    assert_eq!(m.wrote(MSI_REARM), [0]);
+
+    // Live non-stall event: clears source, re-arms MSI, returns WakeThread.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_NONSTALL, 1 << 12);
+    m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+    let (t, action) = top_irq(&mut m, &r, r.nonstall_mask(), 0, false);
+    assert_eq!(t.slots, 1 << SLOT_GR0);
+    assert_eq!(action, IrqResult::WakeThread);
+    assert_eq!(m.wrote(MSI_REARM), [0]);
+
+    // Failed MSI_REARM write treats the IRQ as unclaimed.
+    let mut m = Mock::default();
+    m.set(PMC_INTR_NONSTALL, 1 << 12);
+    m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+    let mut io = FailingBar0::from_mock(m);
+    io.fail_on_write = Some(MSI_REARM);
+    let (t, action) = top_irq(&mut io, &r, r.nonstall_mask(), 0, false);
+    assert_eq!((t, action), (Top::default(), IrqResult::None));
 }
 
 #[test]

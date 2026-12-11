@@ -93,6 +93,9 @@ pub mod flags {
 pub trait Bar0 {
     fn rd(&mut self, offset: u32) -> u32;
     fn wr(&mut self, offset: u32, value: u32);
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,31 +179,54 @@ pub struct Top {
     pub foreign: u32,
 }
 
-/// Hard-IRQ top half: reads both PMC trees, clears non-stall sources in `nonstall_mask`,
-/// masks stuck non-stall bits, masks our GR stall bit for the thread, and masks foreign
-/// enabled stall bits. Caller re-arms MSI (`MSI_REARM = 0`) after this returns.
-pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask: u32) -> Top {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrqResult {
+    None,
+    Handled,
+    WakeThread,
+}
+
+fn top_inner(
+    io: &mut impl Bar0,
+    routing: &Routing,
+    nonstall_mask: u32,
+    stall_mask: u32,
+) -> (Top, bool) {
     let mut t = Top::default();
+    if io.failed() {
+        return (t, true);
+    }
     let stall = io.rd(PMC_INTR_STALL);
     let en0 = io.rd(PMC_INTR_EN_STALL);
     let raw = io.rd(PMC_INTR_NONSTALL);
-    if super::gr_golden::is_pri_error(stall)
+    if io.failed()
+        || super::gr_golden::is_pri_error(stall)
         || super::gr_golden::is_pri_error(en0)
         || super::gr_golden::is_pri_error(raw)
     {
-        return t;
+        return (t, true);
     }
     let p = raw & nonstall_mask;
     let gr_pending = routing.gr_bit < 32 && p & (1 << routing.gr_bit) != 0;
     let gr_status = if gr_pending {
         let s = io.rd(GR_NONSTALL_STATUS);
-        if super::gr_golden::is_pri_error(s) {
-            return t;
+        if io.failed() || super::gr_golden::is_pri_error(s) {
+            return (t, true);
         }
         s
     } else {
         0
     };
+    let mut ce_status = [0u32; MAX_LCE];
+    for (i, &b) in routing.ce_bit.iter().enumerate() {
+        if b < 32 && p & (1 << b) != 0 {
+            let s = io.rd(CE_INTR_STATUS + CE_STRIDE * i as u32);
+            if io.failed() || super::gr_golden::is_pri_error(s) {
+                return (t, true);
+            }
+            ce_status[i] = s;
+        }
+    }
     if stall_mask != 0 && stall & stall_mask != 0 {
         io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
         t.stall = true;
@@ -213,7 +239,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
         t.claimed = true;
     }
     if p == 0 {
-        return t;
+        return (t, io.failed());
     }
     t.claimed = true;
     if gr_pending {
@@ -229,8 +255,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
             continue;
         }
         let r = CE_INTR_STATUS + CE_STRIDE * i as u32;
-        let s = io.rd(r);
-        if s != u32::MAX && s & NONSTALL_BIT != 0 {
+        if ce_status[i] & NONSTALL_BIT != 0 {
             io.wr(r, NONSTALL_BIT);
             t.slots |= 1 << slot_of_lce(i);
         } else {
@@ -242,7 +267,48 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     if t.stuck != 0 {
         io.wr(PMC_INTR_EN_CLEAR_NONSTALL, t.stuck);
     }
-    t
+    (t, io.failed())
+}
+
+/// Hard-IRQ top half: reads both PMC trees, clears non-stall sources in `nonstall_mask`,
+/// masks stuck non-stall bits, masks our GR stall bit for the thread, and masks foreign
+/// enabled stall bits. Caller re-arms MSI (`MSI_REARM = 0`) after this returns.
+pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask: u32) -> Top {
+    let (t, failed) = top_inner(io, routing, nonstall_mask, stall_mask);
+    if failed {
+        Top::default()
+    } else {
+        t
+    }
+}
+
+/// Full top-half decision for `gp102_top`: services pending sources, re-arms MSI
+/// (`MSI_REARM = 0`) only when BAR0 access succeeded without PRI/bus-loss errors, and returns
+/// the decoded [`Top`] together with the IRQ outcome. Any failed or PRI-error access returns
+/// `(Top::default(), IrqResult::None)` without writing `MSI_REARM`.
+pub fn top_irq(
+    io: &mut impl Bar0,
+    routing: &Routing,
+    nonstall_mask: u32,
+    stall_mask: u32,
+    log_trip: bool,
+) -> (Top, IrqResult) {
+    let (t, failed) = top_inner(io, routing, nonstall_mask, stall_mask);
+    if failed {
+        return (Top::default(), IrqResult::None);
+    }
+    io.wr(MSI_REARM, 0);
+    if io.failed() {
+        return (Top::default(), IrqResult::None);
+    }
+    let action = if t.slots != 0 || t.stall || log_trip {
+        IrqResult::WakeThread
+    } else if t.claimed {
+        IrqResult::Handled
+    } else {
+        IrqResult::None
+    };
+    (t, action)
 }
 
 fn routing_bits_of_slots(routing: &Routing, slots: u32) -> u32 {
