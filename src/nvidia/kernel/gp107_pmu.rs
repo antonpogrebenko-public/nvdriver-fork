@@ -3018,13 +3018,26 @@ impl ClockHardware {
         } else {
             0
         };
-        crate::rmapi_node::gp10x_publish_power_volt(
-            io.aperture.guard.pci_token(),
-            point.rail.target_uv,
-            power_mw.unwrap_or(0),
-            eff_power_cap_mw,
-            Some(point.clocks.gpc_khz / 2000),
-        );
+        let pci = io.aperture.guard.pci_token();
+        let gpc_mhz = Some(point.clocks.gpc_khz / 2000);
+        if power_mw.is_some() {
+            // The reading was taken before this transition. Publishing it again
+            // would stamp it with the completion time and revive an expired sample.
+            crate::rmapi_node::gp10x_publish_transition_volt(
+                pci,
+                point.rail.target_uv,
+                eff_power_cap_mw,
+                gpc_mhz,
+            );
+        } else {
+            crate::rmapi_node::gp10x_publish_power_volt(
+                pci,
+                point.rail.target_uv,
+                0,
+                eff_power_cap_mw,
+                gpc_mhz,
+            );
+        }
     }
 
     #[inline(never)]
@@ -3049,6 +3062,18 @@ impl ClockHardware {
                 None,
             );
             return Ok(());
+        }
+        // The step-down can outlive the sample. Record it now; completion publishes
+        // the rail without stamping this reading again.
+        if let Some(mw) = power_mw {
+            let volt_uv = self.current.rail.target_uv;
+            crate::rmapi_node::gp10x_publish_power_volt(
+                pci,
+                volt_uv,
+                mw,
+                eff_power_cap_mw,
+                None,
+            );
         }
         let mut current = self.current;
         let mut ctx = (self, io, transport);

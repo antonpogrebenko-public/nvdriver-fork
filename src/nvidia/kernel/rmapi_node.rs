@@ -2616,14 +2616,7 @@ pub(crate) fn gp10x_publish_power_volt(
                     power_cap_mw,
                     crate::clock::LinuxClock.monotonic_ns(),
                 );
-                if power_cap_mw != 0 {
-                    nv_rs_hwmon_set_limits(
-                        gpu_id,
-                        power_cap_mw,
-                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
-                        nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
-                    );
-                }
+                gp10x_publish_power_cap(gpu_id, power_cap_mw);
                 nv_rs_hwmon_update_gp10x_telemetry(
                     gpu_id,
                     power_mw,
@@ -2636,6 +2629,68 @@ pub(crate) fn gp10x_publish_power_volt(
     #[cfg(test)]
     {
         let _ = (pci, volt_uv, power_mw, power_cap_mw, gpc_mhz);
+    }
+}
+
+/// Publishes the rail voltage and optional SM clock after a Boost 3.0 transition.
+/// Board power is not refreshed: the sample was acquired before the transition.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_publish_transition_volt(
+    pci: *mut core::ffi::c_void,
+    volt_uv: u32,
+    power_cap_mw: u32,
+    gpc_mhz: Option<u32>,
+) {
+    #[cfg(not(test))]
+    unsafe {
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.publish_transition_volt(gpu_id, volt_uv, power_cap_mw);
+                gp10x_publish_power_cap(gpu_id, power_cap_mw);
+                gp10x_hwmon_volt_clock(gpu_id, volt_uv, gpc_mhz);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, volt_uv, power_cap_mw, gpc_mhz);
+    }
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+fn gp10x_publish_power_cap(gpu_id: u32, power_cap_mw: u32) {
+    if power_cap_mw != 0 {
+        unsafe {
+            nv_rs_hwmon_set_limits(
+                gpu_id,
+                power_cap_mw,
+                nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
+                nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
+            );
+        }
+    }
+}
+
+/// Voltage and clock only. Omitting power leaves hwmon's power stamp unchanged.
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+fn gp10x_hwmon_volt_clock(gpu_id: u32, volt_uv: u32, gpc_mhz: Option<u32>) {
+    let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+    if volt_uv >= 1_000 {
+        sample.volt_mv = volt_uv / 1_000;
+        sample.valid_mask |= nv_rs_core::gpu::hwmon_telemetry::VALID_VOLT;
+    }
+    if let Some(mhz) = gpc_mhz {
+        if mhz > 0 {
+            sample.gpc_mhz = mhz;
+            sample.valid_mask |= nv_rs_core::gpu::hwmon_telemetry::VALID_GPC_CLK;
+        }
+    }
+    if sample.valid_mask != 0 {
+        unsafe {
+            nv_rs_hwmon_update_sample(gpu_id, &sample);
+        }
     }
 }
 

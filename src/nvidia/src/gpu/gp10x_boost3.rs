@@ -476,6 +476,8 @@ pub struct Gp10xTelemetrySnapshot {
 
 struct Gp10xTelemetrySlot {
     gpu_id: AtomicU32,
+    /// Even while the power word is stable, odd while `commit_power` is between its stores.
+    power_seq: AtomicU32,
     power_mw: AtomicU32,
     power_ns: AtomicU64,
     volt_uv: AtomicU32,
@@ -489,6 +491,7 @@ impl Gp10xTelemetrySlot {
     const fn empty() -> Self {
         Self {
             gpu_id: AtomicU32::new(u32::MAX),
+            power_seq: AtomicU32::new(0),
             power_mw: AtomicU32::new(0),
             power_ns: AtomicU64::new(0),
             volt_uv: AtomicU32::new(0),
@@ -578,13 +581,84 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
         };
-        slot.power_ns.store(now_ns, Ordering::Relaxed);
-        slot.power_mw.store(power_mw, Ordering::Relaxed);
+        Self::commit_power(slot, power_mw, now_ns, |_| {});
+        Self::store_rail(slot, volt_uv, power_cap_mw);
+        true
+    }
+
+    /// Clock/voltage publication after a transition. The board-power sample was
+    /// acquired before the transition, so this does not touch it or its timestamp.
+    pub fn publish_transition_volt(&self, gpu_id: u32, volt_uv: u32, power_cap_mw: u32) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        Self::store_rail(slot, volt_uv, power_cap_mw);
+        true
+    }
+
+    /// Host model of a publication whose stores are split around `between`.
+    #[cfg(test)]
+    fn publish_power_volt_between(
+        &self,
+        gpu_id: u32,
+        volt_uv: u32,
+        power_mw: u32,
+        power_cap_mw: u32,
+        now_ns: u64,
+        between: impl FnOnce(u32),
+    ) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        Self::commit_power(slot, power_mw, now_ns, |gap| {
+            between(Self::read_power(gap, now_ns));
+        });
+        Self::store_rail(slot, volt_uv, power_cap_mw);
+        true
+    }
+
+    fn store_rail(slot: &Gp10xTelemetrySlot, volt_uv: u32, power_cap_mw: u32) {
         slot.volt_uv.store(volt_uv, Ordering::Relaxed);
         if power_cap_mw != 0 {
             slot.boost3_active.store(true, Ordering::Release);
         }
-        true
+    }
+
+    /// One publisher at a time (the runtime tick). The odd `power_seq` covers both
+    /// stores, so a reader in between rejects the pair instead of keeping the new
+    /// timestamp with the previous power.
+    fn commit_power(
+        slot: &Gp10xTelemetrySlot,
+        power_mw: u32,
+        now_ns: u64,
+        between: impl FnOnce(&Gp10xTelemetrySlot),
+    ) {
+        let seq = slot.power_seq.load(Ordering::Relaxed);
+        slot.power_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot.power_ns.store(now_ns, Ordering::Relaxed);
+        between(slot);
+        slot.power_mw.store(power_mw, Ordering::Relaxed);
+        slot.power_seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn read_power(slot: &Gp10xTelemetrySlot, now_ns: u64) -> u32 {
+        let seq = slot.power_seq.load(Ordering::Acquire);
+        if (seq & 1) != 0 {
+            return 0;
+        }
+        let ns = slot.power_ns.load(Ordering::Relaxed);
+        let mw = slot.power_mw.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if slot.power_seq.load(Ordering::Relaxed) != seq {
+            return 0;
+        }
+        let power_age_ns = now_ns.wrapping_sub(ns);
+        if power_age_ns <= POWER_SAMPLE_MAX_AGE_NS {
+            mw
+        } else {
+            0
+        }
     }
 
     /// Runtime stop for `gpu_id`: drops its samples and calibration and frees its slot.
@@ -602,7 +676,7 @@ impl Gp10xTelemetryTable {
     }
 
     /// `now_ns` ages the power sample: one older than `POWER_SAMPLE_MAX_AGE_NS` reads as 0
-    /// (no sample), so a reader cannot keep republishing it as a live measurement.
+    /// (no sample), as does a sample whose publication is still in progress.
     pub fn snapshot(&self, gpu_id: u32, now_ns: u64) -> Gp10xTelemetrySnapshot {
         let Some(slot) = self.find(gpu_id) else {
             return Gp10xTelemetrySnapshot::default();
@@ -620,12 +694,7 @@ impl Gp10xTelemetryTable {
         } else {
             (0, 0, 0)
         };
-        let power_age_ns = now_ns.wrapping_sub(slot.power_ns.load(Ordering::Relaxed));
-        let power_mw = if power_age_ns <= POWER_SAMPLE_MAX_AGE_NS {
-            slot.power_mw.load(Ordering::Relaxed)
-        } else {
-            0
-        };
+        let power_mw = Self::read_power(slot, now_ns);
         Gp10xTelemetrySnapshot {
             power_mw,
             volt_uv: slot.volt_uv.load(Ordering::Relaxed),
@@ -3273,6 +3342,49 @@ mod tests {
         // A new sample is current again.
         assert!(table.publish_power_volt(gpu, 843_750, 63_000, 250_000, T0 + 9_000_000_000));
         assert_eq!(table.snapshot(gpu, T0 + 9_500_000_000).power_mw, 63_000);
+    }
+
+    #[test]
+    fn slow_transition_then_snapshot_past_max_age_reads_0() {
+        const T0: u64 = 50_000_000_000;
+        let table = Gp10xTelemetryTable::new();
+        let gpu = 0x0000_0100;
+        assert!(table.publish_power_volt(gpu, 843_750, 61_000, 250_000, T0));
+        // Inside the sample's life the new rail is published and the acquired power stays.
+        assert!(table.publish_transition_volt(gpu, 900_000, 250_000));
+        let fresh = table.snapshot(gpu, T0 + POWER_SAMPLE_MAX_AGE_NS);
+        assert_eq!(fresh.power_mw, 61_000);
+        assert_eq!(fresh.volt_uv, 900_000);
+        // The transition does not stamp that power again, so a read past its max age is 0.
+        assert!(table.publish_transition_volt(gpu, 1_062_500, 250_000));
+        let snap = table.snapshot(gpu, T0 + POWER_SAMPLE_MAX_AGE_NS + 1);
+        assert_eq!(snap.power_mw, 0);
+        assert_eq!(snap.volt_uv, 1_062_500);
+    }
+
+    #[test]
+    fn interleaved_power_store_snapshot_rejects_in_progress_publication() {
+        const T_OLD: u64 = 50_000_000_000;
+        let table = Gp10xTelemetryTable::new();
+        let gpu = 0x0000_0100;
+        let t_new = T_OLD + POWER_SAMPLE_MAX_AGE_NS + 1;
+        assert!(table.publish_power_volt(gpu, 843_750, 50_000, 250_000, T_OLD));
+        assert_eq!(table.snapshot(gpu, t_new).power_mw, 0);
+
+        let mut during = u32::MAX;
+        assert!(table.publish_power_volt_between(
+            gpu,
+            900_000,
+            90_000,
+            250_000,
+            t_new,
+            |power_mw| during = power_mw,
+        ));
+        // Timestamp is stored, power is not. Rejecting the in-progress pair reads 0
+        // rather than the expired 50_000 mW sample.
+        assert_eq!(during, 0);
+        assert_eq!(table.snapshot(gpu, t_new).power_mw, 90_000);
+        assert_eq!(table.snapshot(gpu, t_new).volt_uv, 900_000);
     }
 
     #[test]
