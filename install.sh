@@ -296,7 +296,7 @@ echo "== install =="
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
-  pre_gsp_families=(gv100 gm20x gp100 gp10x gp107-acr gp107-pmu)
+  pre_gsp_families=(gv100 gm20x gp100 gp10x gp107-acr gp107-pmu gp107-nvenc)
   for cand in \
     /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
     /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
