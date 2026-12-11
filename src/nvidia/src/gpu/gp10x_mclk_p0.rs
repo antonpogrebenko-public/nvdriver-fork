@@ -1106,6 +1106,90 @@ pub const fn initial_mclk_gen(mode: u32, current_gen: u32) -> u32 {
     }
 }
 
+/// Maximum retries after an initial retryable pre-write error (such as a transient
+/// scope-register read failure before any hardware write or latch) when servicing a
+/// `gp10x_mclk_p0` generation change. Software policy bound only (not a hardware
+/// constant), kept small on the same order as `LIVE_ROLLBACK_RETRIES`.
+pub const MCLK_GEN_PREWRITE_RETRIES: u8 = 2;
+
+/// Outcome of servicing one pending `gp10x_mclk_p0` generation change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MclkGenOutcome {
+    /// The generation was consumed (success, terminal refusal/latch, or retry bound reached).
+    Consumed,
+    /// The generation remains pending for retry on the next idle tick.
+    RetryPending,
+}
+
+/// Result metadata from one `service_mclk_p0` attempt, used by [`MclkGenState::record_attempt`]
+/// to decide whether to consume the generation or leave it pending for a bounded retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MclkGenAttempt {
+    pub result: Result<(), NvStatus>,
+    pub touched: bool,
+    pub mclk_restore_failed: bool,
+    pub transport_failed: bool,
+}
+
+/// Tracks the last consumed `gp10x_mclk_p0` parameter generation and bounded retries for
+/// retryable pre-write errors on a pending generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MclkGenState {
+    consumed_gen: u32,
+    retry_gen: u32,
+    retries: u8,
+}
+
+impl MclkGenState {
+    pub const fn new(initial_mode: u32, current_gen: u32) -> Self {
+        let consumed_gen = initial_mclk_gen(initial_mode, current_gen);
+        Self {
+            consumed_gen,
+            retry_gen: consumed_gen,
+            retries: 0,
+        }
+    }
+
+    pub const fn is_pending(&self, observed_gen: u32) -> bool {
+        observed_gen != self.consumed_gen
+    }
+
+    /// Consumes `observed_gen` on success, terminal refusal/latch/write, or once
+    /// `MCLK_GEN_PREWRITE_RETRIES` retries for that generation are exhausted; otherwise
+    /// keeps `observed_gen` pending so the next idle tick retries it.
+    pub fn record_attempt(&mut self, observed_gen: u32, attempt: MclkGenAttempt) -> MclkGenOutcome {
+        if !self.is_pending(observed_gen) {
+            self.retry_gen = observed_gen;
+            self.retries = 0;
+            return MclkGenOutcome::Consumed;
+        }
+        if observed_gen != self.retry_gen {
+            self.retry_gen = observed_gen;
+            self.retries = 0;
+        }
+        let retryable = match attempt.result {
+            Ok(()) => false,
+            Err(status) => {
+                !attempt.touched
+                    && !attempt.mclk_restore_failed
+                    && !attempt.transport_failed
+                    && status != NvStatus::NOT_SUPPORTED
+                    && status != NvStatus::INVALID_ARGUMENT
+                    && status != NvStatus(0x40)
+            }
+        };
+        if retryable && self.retries < MCLK_GEN_PREWRITE_RETRIES {
+            self.retries += 1;
+            MclkGenOutcome::RetryPending
+        } else {
+            self.consumed_gen = observed_gen;
+            self.retry_gen = observed_gen;
+            self.retries = 0;
+            MclkGenOutcome::Consumed
+        }
+    }
+}
+
 /// Turns the scope check into "switch MCLK with this `active_subp0`" or "leave MCLK alone".
 ///
 /// `NOT_SUPPORTED` is the scope guard refusing the board: it is not a failure of the boost.
@@ -1705,6 +1789,154 @@ mod tests {
             }
         }
         assert_eq!(initial_mclk_gen(2, 0), u32::MAX);
+    }
+
+    #[test]
+    fn mclk_gen_retryable_prewrite_error_keeps_pending_up_to_bound_then_consumes() {
+        let mut state = MclkGenState::new(3, 1);
+        assert!(state.is_pending(1));
+
+        let prewrite_io_err = MclkGenAttempt {
+            result: Err(NvStatus(0xffff)),
+            touched: false,
+            mclk_restore_failed: false,
+            transport_failed: false,
+        };
+
+        // Initial attempt + (MCLK_GEN_PREWRITE_RETRIES - 1) retries stay pending.
+        for _ in 0..MCLK_GEN_PREWRITE_RETRIES {
+            assert_eq!(
+                state.record_attempt(1, prewrite_io_err),
+                MclkGenOutcome::RetryPending
+            );
+            assert!(state.is_pending(1));
+        }
+
+        // The final retry at the bound consumes the generation so retries stay bounded.
+        assert_eq!(
+            state.record_attempt(1, prewrite_io_err),
+            MclkGenOutcome::Consumed
+        );
+        assert!(!state.is_pending(1));
+
+        // A later rewrite to a new generation gets a fresh retry budget.
+        assert!(state.is_pending(2));
+        assert_eq!(
+            state.record_attempt(2, prewrite_io_err),
+            MclkGenOutcome::RetryPending
+        );
+        assert!(state.is_pending(2));
+        assert_eq!(
+            state.record_attempt(
+                2,
+                MclkGenAttempt {
+                    result: Ok(()),
+                    touched: false,
+                    mclk_restore_failed: false,
+                    transport_failed: false,
+                }
+            ),
+            MclkGenOutcome::Consumed
+        );
+        assert!(!state.is_pending(2));
+    }
+
+    #[test]
+    fn mclk_gen_new_generation_resets_retry_budget() {
+        let mut state = MclkGenState::new(0, 5);
+        assert!(!state.is_pending(5));
+
+        let prewrite_io_err = MclkGenAttempt {
+            result: Err(NvStatus(0xffff)),
+            touched: false,
+            mclk_restore_failed: false,
+            transport_failed: false,
+        };
+
+        // Exhaust all retries short of consumption on generation 6.
+        for _ in 0..MCLK_GEN_PREWRITE_RETRIES {
+            assert_eq!(
+                state.record_attempt(6, prewrite_io_err),
+                MclkGenOutcome::RetryPending
+            );
+        }
+        // Before the final attempt on gen 6, the parameter is rewritten to gen 7:
+        // gen 7 gets its own full retry budget.
+        for _ in 0..MCLK_GEN_PREWRITE_RETRIES {
+            assert_eq!(
+                state.record_attempt(7, prewrite_io_err),
+                MclkGenOutcome::RetryPending
+            );
+            assert!(state.is_pending(7));
+        }
+        assert_eq!(
+            state.record_attempt(7, prewrite_io_err),
+            MclkGenOutcome::Consumed
+        );
+        assert!(!state.is_pending(7));
+    }
+
+    #[test]
+    fn mclk_gen_consumes_immediately_on_success_or_terminal_failure() {
+        let cases = [
+            // Success.
+            MclkGenAttempt {
+                result: Ok(()),
+                touched: false,
+                mclk_restore_failed: false,
+                transport_failed: false,
+            },
+            // Terminal pre-write refusals: board out of scope, unknown mode, invalid state.
+            MclkGenAttempt {
+                result: Err(NvStatus::NOT_SUPPORTED),
+                touched: false,
+                mclk_restore_failed: false,
+                transport_failed: false,
+            },
+            MclkGenAttempt {
+                result: Err(NvStatus::INVALID_ARGUMENT),
+                touched: false,
+                mclk_restore_failed: false,
+                transport_failed: false,
+            },
+            MclkGenAttempt {
+                result: Err(NvStatus(0x40)),
+                touched: false,
+                mclk_restore_failed: false,
+                transport_failed: false,
+            },
+            // Hardware was written, failure was latched, or PMU transport is poisoned.
+            MclkGenAttempt {
+                result: Err(NvStatus(0xffff)),
+                touched: true,
+                mclk_restore_failed: false,
+                transport_failed: false,
+            },
+            MclkGenAttempt {
+                result: Err(NvStatus(0xffff)),
+                touched: false,
+                mclk_restore_failed: true,
+                transport_failed: false,
+            },
+            MclkGenAttempt {
+                result: Err(NvStatus(0xffff)),
+                touched: false,
+                mclk_restore_failed: false,
+                transport_failed: true,
+            },
+        ];
+
+        for (idx, attempt) in cases.into_iter().enumerate() {
+            let generation = (idx as u32) + 1;
+            let mut state = MclkGenState::new(0, 0);
+            assert!(state.is_pending(generation));
+            assert_eq!(
+                state.record_attempt(generation, attempt),
+                MclkGenOutcome::Consumed,
+                "case {idx}: {attempt:?}"
+            );
+            assert!(!state.is_pending(generation), "case {idx}: {attempt:?}");
+        }
     }
 
     #[test]

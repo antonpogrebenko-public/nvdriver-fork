@@ -2183,6 +2183,10 @@ pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
 }
 
 impl RuntimeClockControl<'_, '_> {
+    /// Returns true when the worker must retire the runtime. A latched MCLK failure alone
+    /// does not retire the runtime; a latch that coincides with a poisoned PMU queue (or
+    /// exhausted rollback retries) and a pending rollback is retired by the worker like any
+    /// other unrecoverable rollback.
     pub(crate) fn service_requires_retirement(&mut self) -> bool {
         self.aperture_to_restore.is_some() || self.session.rollback_requires_retirement(self.clock)
     }

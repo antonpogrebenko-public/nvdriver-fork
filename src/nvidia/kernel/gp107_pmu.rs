@@ -263,7 +263,7 @@ struct ClockHardware {
     rollback_retries: u8,
     packet: ImageBuffer,
     seq_buf: Option<ImageBuffer>,
-    mclk_gen: u32,
+    mclk_gen: gp10x_mclk_p0::MclkGenState,
     mclk_init_done: bool,
     mclk_p0_active: bool,
     mclk_restore_failed: bool,
@@ -1277,6 +1277,11 @@ impl Session {
         })
     }
 
+    /// Returns true when a pending core clock/rail rollback cannot be retried
+    /// (poisoned PMU queue or exhausted rollback retries). A latched MCLK failure
+    /// alone does not retire the runtime; a latch that coincides with a poisoned
+    /// PMU queue (or exhausted rollback retries) and a pending rollback is retired
+    /// by the worker like any other unrecoverable rollback.
     pub(super) fn rollback_requires_retirement(&self, clock: &mut RuntimeClock) -> bool {
         let hardware = &clock.data().hardware;
         hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport)
@@ -1303,6 +1308,10 @@ impl Session {
         request: Option<[u32; 5]>,
     ) -> Result<(), NvStatus> {
         let clock = clock.data();
+        // A latched MCLK failure alone does not retire the runtime (and skips periodic
+        // rollback retries below); a latch that coincides with a poisoned PMU queue (or
+        // exhausted rollback retries) and a pending rollback is retired by the worker via
+        // `rollback_requires_retirement` like any other unrecoverable rollback.
         if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
         let mut io = PmuIo {
             aperture,
@@ -1376,10 +1385,18 @@ impl Session {
                 && !clock.hardware.voltage_changed;
             if clock.hardware.gp102 && all_idle {
                 let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
-                if mclk_gen != clock.hardware.mclk_gen {
-                    clock.hardware.mclk_gen = mclk_gen;
+                if clock.hardware.mclk_gen.is_pending(mclk_gen) {
                     let mode = unsafe { nv_rs_gp10x_mclk_p0() };
-                    let _ = clock.hardware.service_mclk_p0(&mut io, &mut self.transport, mode);
+                    let result = clock.hardware.service_mclk_p0(&mut io, &mut self.transport, mode);
+                    let _ = clock.hardware.mclk_gen.record_attempt(
+                        mclk_gen,
+                        gp10x_mclk_p0::MclkGenAttempt {
+                            result,
+                            touched: clock.hardware.mclk_touched,
+                            mclk_restore_failed: clock.hardware.mclk_restore_failed,
+                            transport_failed: self.transport.has_failed(),
+                        },
+                    );
                 }
             }
             tick_res
@@ -1501,9 +1518,9 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
             core::ptr::addr_of_mut!((*hardware).seq_buf).write(seq_buf);
             core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 {
-                gp10x_mclk_p0::initial_mclk_gen(nv_rs_gp10x_mclk_p0(), nv_rs_gp10x_mclk_p0_gen())
+                gp10x_mclk_p0::MclkGenState::new(nv_rs_gp10x_mclk_p0(), nv_rs_gp10x_mclk_p0_gen())
             } else {
-                0
+                gp10x_mclk_p0::MclkGenState::new(0, 0)
             });
             core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
@@ -1532,10 +1549,12 @@ impl Drop for RuntimeClock {
 }
 
 impl ClockHardware {
-    /// Reports the MCLK failure latch at error level the one time it is set. The latch is
-    /// by design not a retirement: the runtime keeps serving at the retained clocks and
-    /// rail, and without this only bring-up notes recorded that boost is refused from now
-    /// on and that the memory clock is unverified.
+    /// Reports the MCLK failure latch at error level the one time it is set. A latched
+    /// MCLK failure alone does not retire the runtime — it keeps serving at the retained
+    /// clocks and rail, and without this only bring-up notes would record that boost is
+    /// refused and the memory clock is unverified. A latch that coincides with a poisoned
+    /// PMU queue (or exhausted rollback retries) and a pending rollback is retired by the
+    /// worker like any other unrecoverable rollback.
     fn report_new_mclk_latch(&self, pci: *mut core::ffi::c_void, latched_before: bool) {
         if self.mclk_restore_failed && !latched_before {
             unsafe { nv_rs_gp10x_mclk_latch_log(pci) };
@@ -1604,7 +1623,10 @@ impl ClockHardware {
             // An untouched failure leaves `mclk_restore_failed` clear, so this restore
             // lowers the core clocks and the rail again; a touched one refuses to, and the
             // boost point is then retained with no owner: that is `RESET_REQUIRED`, not an
-            // ordinary rejection. The latch keeps the runtime up (no retry, no retirement).
+            // ordinary rejection. A latched MCLK failure alone does not retire the runtime
+            // (and skips periodic rollback retries); a latch that coincides with a poisoned
+            // PMU queue (or exhausted rollback retries) and this pending rollback is retired
+            // by the worker like any other unrecoverable rollback.
             if let Err(error) = self.raise_mclk_p0(io, transport) {
                 let rollback = self.restore(io, transport);
                 return Err(gp107_boost::failed_acquire_status(error, rollback));
