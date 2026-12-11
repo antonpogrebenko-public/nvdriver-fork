@@ -211,9 +211,28 @@ sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 bound=(/sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*)
 prepared=()
 preparing=
+# nv_rs_gpu_owner_remove logs this when GP107 firmware retirement fails.
+# A drain or a busy stop does not, and installation can be retried.
+driver_reports_reboot_required() {
+  local bdf=$1 log line
+  log=$(journalctl -k -o cat --no-pager 2>/dev/null || true)
+  if [ -z "$log" ]; then
+    log=$(dmesg 2>/dev/null || true)
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      *"$bdf"*"reboot required before reuse or unload"*) return 0 ;;
+    esac
+  done <<<"$log"
+  return 1
+}
 restore_prepared_devices() {
   if [ -n "$preparing" ]; then
-    echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
+    if driver_reports_reboot_required "${preparing##*/}"; then
+      echo "Could not confirm removal preparation for $preparing. The driver reports that a reboot is required before binding this GPU again or unloading the module." >&2
+    else
+      echo "Could not confirm removal preparation for $preparing. It may be draining; retry installation." >&2
+    fi
   fi
   for dev in "${prepared[@]}"; do
     bdf=${dev##*/}
