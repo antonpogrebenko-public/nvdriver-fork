@@ -2611,11 +2611,10 @@ fn try_gp107_signed_runtime(
             Err(-19)
         };
     }
-    unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
-    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
-    if shadow <= runtime_floor {
+    let Some(shadow) = nv_rs_core::mmu::vram::gp107_signed_shadow(fb_bytes, runtime_floor)? else {
         return Ok(false);
-    }
+    };
+    unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
     let protected = shadow.checked_add(0x40000).ok_or(-19)?;
     let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
         Ok(graphics) => graphics,
