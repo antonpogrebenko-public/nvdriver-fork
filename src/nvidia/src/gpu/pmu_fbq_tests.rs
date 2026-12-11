@@ -24,6 +24,7 @@ struct Model {
     halt_on_pass: Option<u32>,
     halt_after_clear_on_pass: Option<u32>,
     fail_interrupt_pass: Option<u32>,
+    fail_init_done: bool,
 }
 
 impl Model {
@@ -42,6 +43,7 @@ impl Model {
             halt_on_pass: None,
             halt_after_clear_on_pass: None,
             fail_interrupt_pass: None,
+            fail_init_done: false,
         }
     }
 
@@ -198,6 +200,10 @@ impl Io for Model {
 
     fn init_done(&mut self) -> Result<(), NvStatus> {
         self.trace.push("n:2d".to_string());
+        if self.fail_init_done {
+            // The GP107 build-magic read (`gp107_pmu.rs`) returns this status.
+            return Err(NvStatus(0xffff));
+        }
         Ok(())
     }
 
@@ -381,6 +387,18 @@ fn gp107_init_requires_encodable_command_memory() {
         );
         assert_eq!(transport.is_ready(), valid);
     }
+}
+
+#[test]
+fn init_done_error_leaves_transport_not_ready() {
+    let mut transport = Transport::default();
+    let mut model = Model::new(0);
+    model.fail_init_done = true;
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(transport.receive_init(&mut model), Err(NvStatus(0xffff)));
+    assert!(!transport.is_ready());
+    assert!(transport.has_failed());
 }
 
 #[test]
