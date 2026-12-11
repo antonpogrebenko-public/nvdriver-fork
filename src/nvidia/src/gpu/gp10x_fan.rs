@@ -1014,16 +1014,18 @@ fn merge_custom_with_vbios(
         }
     };
 
-    // Fast path: if the custom curve never exceeds VBIOS PWM or RPM anywhere, preserve exact VBIOS.
+    // Fast path: if the custom curve never exceeds VBIOS PWM or RPM on the half-degree
+    // samples the fit uses (`h << 7`), or at a VBIOS knot, preserve the exact VBIOS curve.
+    // Integer degrees alone miss a segment that ties at the knots and rises between them.
     let mut exceeds_vbios = false;
-    let mut c = 0i32;
-    while c <= MAX_SAMPLE_C {
-        let t = c << 8;
+    let mut h = 0i32;
+    while h <= MAX_SAMPLE_C * 2 {
+        let t = h << 7;
         if target_pwm(t) > vbios.eval_pwm_16_16(t) || target_rpm(t) > vbios.eval_rpm(t) {
             exceeds_vbios = true;
             break;
         }
-        c += 1;
+        h += 1;
     }
     if !exceeds_vbios {
         for &kt in vbios_knots {
@@ -2443,6 +2445,57 @@ mod tests {
         for pt in brief_curve.points() {
             assert!(temps.contains(&pt.temp_c));
         }
+    }
+
+    #[test]
+    fn stock_fast_path_falls_through_when_half_degree_exceeds_vbios() {
+        // Knots 55/56/70 °C at PWM 0/10/10, cooler floor 5%. User "55:5,56:10"
+        // ties that curve at every integer degree and is above it at 55.5 °C
+        // (7.5% against the 5% floor). The stock shortcut must not win.
+        let mut cooler_tbl = std::vec::Vec::from(OUR_VBIOS_COOLER_TABLE);
+        cooler_tbl[4 + 2] = 5;
+        let mut policy_tbl = std::vec::Vec::from(OUR_VBIOS_POLICY_TABLE);
+        policy_tbl[5 + 0x11] = 0;
+        policy_tbl[5 + 0x12] = 10;
+        policy_tbl[5 + 0x13] = 10;
+        for (off, c) in [(0x15, 55i16), (0x19, 56i16), (0x1d, 70i16)] {
+            policy_tbl[5 + off..5 + off + 2].copy_from_slice(&(c * 32).to_le_bytes());
+        }
+        let rom = build_synthetic_rom(&cooler_tbl, &policy_tbl, &OUR_GPIO_ENTRIES);
+        let tables = FanTables::from_rom(
+            &rom,
+            PCI_ID_GTX_1080_TI,
+            EXPECTED_PWM_CONFIG,
+            EXPECTED_THERM_REF,
+        )
+        .unwrap();
+        let curve = FanCurve::parse("55:5,56:10").unwrap();
+        let vbios = tables.vbios_curve();
+        let half = (55 << 8) + (1 << 7);
+
+        for c in 0..=MAX_SAMPLE_C {
+            let t = c << 8;
+            let user = curve.eval_pwm_16_16(t, vbios.pwm_min_pct, vbios.pwm_max_pct);
+            let stock = vbios.eval_pwm_16_16(t);
+            assert!(
+                user <= stock,
+                "integer {c} C already exceeds stock: user={user} stock={stock}"
+            );
+        }
+        let user_half = curve.eval_pwm_16_16(half, vbios.pwm_min_pct, vbios.pwm_max_pct);
+        let stock_half = vbios.eval_pwm_16_16(half);
+        assert!(
+            user_half > stock_half,
+            "55.5 C should exceed stock: user={user_half} stock={stock_half}"
+        );
+        assert_eq!(stock_half, pct_to_ufxp16_16(vbios.pwm_min_pct));
+
+        let eff = tables.with_custom_curve(&curve).effective_curve();
+        let mut stock_applied = vbios;
+        stock_applied.is_custom = true;
+        assert_ne!(eff, stock_applied);
+        assert!(eff.eval_pwm_16_16(half) >= user_half);
+        assert_dominates_vbios_and_user(&tables, &curve);
     }
 
     #[test]
