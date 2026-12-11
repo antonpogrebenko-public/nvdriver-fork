@@ -184,30 +184,40 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     let stall = io.rd(PMC_INTR_STALL);
     let en0 = io.rd(PMC_INTR_EN_STALL);
     let raw = io.rd(PMC_INTR_NONSTALL);
-    if stall == u32::MAX || raw == u32::MAX {
+    if super::gr_golden::is_pri_error(stall)
+        || super::gr_golden::is_pri_error(en0)
+        || super::gr_golden::is_pri_error(raw)
+    {
         return t;
     }
+    let p = raw & nonstall_mask;
+    let gr_pending = routing.gr_bit < 32 && p & (1 << routing.gr_bit) != 0;
+    let gr_status = if gr_pending {
+        let s = io.rd(GR_NONSTALL_STATUS);
+        if super::gr_golden::is_pri_error(s) {
+            return t;
+        }
+        s
+    } else {
+        0
+    };
     if stall_mask != 0 && stall & stall_mask != 0 {
         io.wr(PMC_INTR_EN_CLEAR_STALL, stall_mask);
         t.stall = true;
         t.claimed = true;
     }
-    if en0 != u32::MAX {
-        let foreign = stall & en0 & !stall_mask;
-        if foreign != 0 {
-            io.wr(PMC_INTR_EN_CLEAR_STALL, foreign);
-            t.foreign = foreign;
-            t.claimed = true;
-        }
+    let foreign = stall & en0 & !stall_mask;
+    if foreign != 0 {
+        io.wr(PMC_INTR_EN_CLEAR_STALL, foreign);
+        t.foreign = foreign;
+        t.claimed = true;
     }
-    let p = raw & nonstall_mask;
     if p == 0 {
         return t;
     }
     t.claimed = true;
-    if routing.gr_bit < 32 && p & (1 << routing.gr_bit) != 0 {
-        let s = io.rd(GR_NONSTALL_STATUS);
-        if s != u32::MAX && s & NONSTALL_BIT != 0 {
+    if gr_pending {
+        if gr_status & NONSTALL_BIT != 0 {
             io.wr(GR_NONSTALL_STATUS, NONSTALL_BIT);
             t.slots |= 1 << SLOT_GR0;
         } else {

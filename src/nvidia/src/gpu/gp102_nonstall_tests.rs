@@ -178,6 +178,36 @@ fn top_without_stall_service_leaves_a_pending_disabled_stall_bit_alone() {
 }
 
 #[test]
+fn top_rejects_pri_error_reads_without_writes() {
+    let r = routing();
+    for register in [
+        PMC_INTR_STALL,
+        PMC_INTR_EN_STALL,
+        PMC_INTR_NONSTALL,
+        GR_NONSTALL_STATUS,
+    ] {
+        for error in [0xbadf_1100, u32::MAX] {
+            let mut m = Mock::default();
+            m.set(PMC_INTR_STALL, r.gr_stall_mask() | 1 << 8);
+            m.set(PMC_INTR_EN_STALL, r.gr_stall_mask() | 1 << 8);
+            m.set(PMC_INTR_NONSTALL, r.nonstall_mask());
+            m.set(GR_NONSTALL_STATUS, NONSTALL_BIT);
+            m.set(register, error);
+            let t = top(&mut m, &r, r.nonstall_mask(), r.gr_stall_mask());
+            assert_eq!(
+                t,
+                Top::default(),
+                "register {register:#x}, error {error:#x}"
+            );
+            assert!(
+                m.writes.is_empty(),
+                "register {register:#x}, error {error:#x}"
+            );
+        }
+    }
+}
+
+#[test]
 fn top_on_a_lost_gpu_does_nothing() {
     let r = routing();
     let mut m = Mock::default();
