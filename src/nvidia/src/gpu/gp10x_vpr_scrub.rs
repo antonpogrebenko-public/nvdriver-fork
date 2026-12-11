@@ -59,10 +59,7 @@ impl From<NvStatus> for Error {
 /// "not locked" and skip the scrubber (or pass the check after it).
 pub fn scrub_required<I: RegisterIo>(io: &mut I) -> Result<bool, NvStatus> {
     io.write32(VPR_INFO, 2)?;
-    let info = io.read32(VPR_INFO)?;
-    if super::gr_golden::is_pri_error(info) {
-        return Err(crate::rmapi::status::INVALID_STATE);
-    }
+    let info = read_checked(io, VPR_INFO)?;
     Ok(info & 0x10 != 0)
 }
 
@@ -193,8 +190,13 @@ impl<'a> Scrubber<'a> {
     }
 }
 
+fn read_checked<I: RegisterIo>(io: &mut I, register: u32) -> Result<u32, NvStatus> {
+    super::gr_golden::checked_pri_status(io.read32(register)?)
+        .ok_or(crate::rmapi::status::INVALID_STATE)
+}
+
 fn mask<I: RegisterIo>(io: &mut I, register: u32, bits: u32, value: u32) -> Result<(), NvStatus> {
-    let previous = io.read32(register)?;
+    let previous = read_checked(io, register)?;
     io.write32(register, (previous & !bits) | (value & bits))
 }
 
@@ -202,10 +204,10 @@ fn mask<I: RegisterIo>(io: &mut I, register: u32, bits: u32, value: u32) -> Resu
 /// nv04_mc_device_enable mc/nv04.c:39-46, gm200_flcn_reset_wait_mem_scrubbing :140-152).
 fn enable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
     mask(io, PMC_ENABLE, engine.reset, engine.reset)?;
-    io.read32(PMC_ENABLE)?;
+    read_checked(io, PMC_ENABLE)?;
     mask(io, engine.base + 0x040, 0, 0)?;
     for _ in 0..1000 {
-        if io.read32(engine.base + 0x10c)? & 6 == 0 {
+        if read_checked(io, engine.base + 0x10c)? & 6 == 0 {
             let boot = io.read32(0)?;
             return Ok(io.write32(engine.base + 0x084, boot)?);
         }
@@ -288,7 +290,7 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     let mut halted = false;
     let mut poll = 0;
     while io.monotonic_ns().wrapping_sub(start) < HALT_TIMEOUT_NS {
-        if io.read32(engine.base + 0x100)? & 0x10 != 0 {
+        if read_checked(io, engine.base + 0x100)? & 0x10 != 0 {
             halted = true;
             break;
         }
@@ -300,7 +302,7 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
         }
     }
     if !halted {
-        halted = io.read32(engine.base + 0x100)? & 0x10 != 0;
+        halted = read_checked(io, engine.base + 0x100)? & 0x10 != 0;
     }
     let mailbox = io.read32(engine.base + 0x040)?;
     io.read32(engine.base + 0x044)?;
@@ -344,6 +346,7 @@ mod tests {
     struct Device {
         writes: Vec<(u32, u32)>,
         pmc: u32,
+        control_fault: Option<(u32, u32)>,
         vpr_index: u32,
         locked: bool,
         debug: bool,
@@ -366,6 +369,7 @@ mod tests {
             Self {
                 writes: Vec::new(),
                 pmc: 0x4000_2121,
+                control_fault: None,
                 vpr_index: 0,
                 locked: true,
                 debug: false,
@@ -395,6 +399,11 @@ mod tests {
 
     impl RegisterIo for Device {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if let Some((register, word)) = self.control_fault {
+                if offset == register {
+                    return Ok(word);
+                }
+            }
             Ok(match offset {
                 0 => 0x1320_00a1,
                 PMC_ENABLE => self.pmc,
@@ -516,6 +525,29 @@ mod tests {
             scrub(&mut device, &blob(0x100)),
             Err(Error::Register(crate::rmapi::status::INVALID_STATE))
         );
+    }
+
+    #[test]
+    fn scrub_refuses_failed_control_readbacks() {
+        for register in [NVDEC + 0x10c, PMC_ENABLE, NVDEC + 0x100] {
+            for word in [0xbad0_0200, u32::MAX] {
+                let mut device = Device::new();
+                device.control_fault = Some((register, word));
+                assert_eq!(
+                    scrub(&mut device, &blob(0x100)),
+                    Err(Error::Register(crate::rmapi::status::INVALID_STATE)),
+                    "register {register:#x}, word {word:#x}"
+                );
+                if register == PMC_ENABLE {
+                    assert!(!device
+                        .writes
+                        .iter()
+                        .any(|(offset, _)| *offset == PMC_ENABLE));
+                } else {
+                    assert_falcon_back_in_reset(&device);
+                }
+            }
+        }
     }
 
     #[test]
