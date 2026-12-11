@@ -10,6 +10,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
+pub use nv_rs_core::gpu::chip_arch::EngineArchMode;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gv100_irq_service::{
@@ -677,53 +678,6 @@ impl P2pPeerSlot {
             refcount: 0,
             is_nvlink: false,
         }
-    }
-}
-
-/// Active hardware architecture HAL mode for one `LiveEngine` instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EngineArchMode {
-    Maxwell(ChipId),
-    Pascal(ChipId),
-    VoltaGv100,
-    #[allow(dead_code)]
-    GspRm(ArchFamily),
-}
-
-impl EngineArchMode {
-    pub const fn is_legacy_8b_runlist(self) -> bool {
-        matches!(self, Self::Maxwell(_) | Self::Pascal(_))
-    }
-
-    pub const fn is_maxwell(self) -> bool {
-        matches!(self, Self::Maxwell(_))
-    }
-
-    pub const fn is_pascal(self) -> bool {
-        matches!(self, Self::Pascal(_))
-    }
-
-    /// Pascal chips served by the signed (GP107-derived) CUDA runtime: GP107, plus GP102,
-    /// GP104 and GP106 since their runtime was generalised onto it. GP100 keeps its own path.
-    pub const fn uses_signed_pascal_runtime(self) -> bool {
-        matches!(self, Self::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107))
-    }
-
-    /// Chips whose CUDA boost (PERF_BOOST) is served by the signed PMU clock runtime. The other
-    /// signed-runtime chips have no provider and answer PERF_BOOST with the generic `OK`.
-    pub const fn has_cuda_boost_provider(self) -> bool {
-        matches!(self, Self::Pascal(ChipId::Gp107))
-    }
-
-    /// NVENC (engines `0x1b..=0x1d`) on a signed-runtime Pascal chip other than GP107 must be
-    /// rejected before DMA is submitted: only GP107 loads the encoder firmware and binds its
-    /// runlist (`encoder_ready`). Without this, GP102/GP104/GP106 fell through to the GV100
-    /// runlist map (`0x1b` -> runlist 2), the channel never scheduled (`0xa06c0101` ->
-    /// `0x65`), and the runtime retired.
-    pub const fn rejects_encoder(self, engine: u32) -> bool {
-        matches!(engine, 0x1b..=0x1d)
-            && self.uses_signed_pascal_runtime()
-            && !matches!(self, Self::Pascal(chip) if chip.starts_gp107_encoder())
     }
 }
 
@@ -9618,7 +9572,7 @@ impl Engine for LiveEngine {
     }
 
     fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
-        self.arch_mode.uses_signed_pascal_runtime()
+        self.arch_mode.uses_gp107_ramfc(self.has_gp107_graphics())
     }
 
     fn has_cuda_boost_provider(&self, _gpu: u32) -> bool {

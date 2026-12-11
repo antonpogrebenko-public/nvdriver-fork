@@ -4,7 +4,62 @@
 //! `_nv030823rm` (`nv-kernel.o_binary` 580.178.04). Class IDs follow `_nv041172rm`
 //! (`gr_golden::method_class_kind`), and GSP-RM firmware defaults follow `_nv031458rm`
 //! (`hardware::firmware_capability`).
+use crate::gpu::legacy_hal::chip::ChipId;
 use crate::hardware;
+
+/// Active hardware architecture HAL mode for one `LiveEngine` instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineArchMode {
+    Maxwell(ChipId),
+    Pascal(ChipId),
+    VoltaGv100,
+    #[allow(dead_code)]
+    GspRm(ArchFamily),
+}
+
+impl EngineArchMode {
+    pub const fn is_legacy_8b_runlist(self) -> bool {
+        matches!(self, Self::Maxwell(_) | Self::Pascal(_))
+    }
+
+    pub const fn is_maxwell(self) -> bool {
+        matches!(self, Self::Maxwell(_))
+    }
+
+    pub const fn is_pascal(self) -> bool {
+        matches!(self, Self::Pascal(_))
+    }
+
+    /// Pascal chips served by the signed (GP107-derived) CUDA runtime: GP107, plus GP102,
+    /// GP104 and GP106 since their runtime was generalised onto it. GP100 keeps its own path.
+    pub const fn uses_signed_pascal_runtime(self) -> bool {
+        matches!(
+            self,
+            Self::Pascal(ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107)
+        )
+    }
+
+    pub const fn uses_gp107_ramfc(self, has_gp107_graphics: bool) -> bool {
+        self.uses_signed_pascal_runtime() && has_gp107_graphics
+    }
+
+    /// Chips whose CUDA boost (PERF_BOOST) is served by the signed PMU clock runtime. The other
+    /// signed-runtime chips have no provider and answer PERF_BOOST with the generic `OK`.
+    pub const fn has_cuda_boost_provider(self) -> bool {
+        matches!(self, Self::Pascal(ChipId::Gp107))
+    }
+
+    /// NVENC (engines `0x1b..=0x1d`) on a signed-runtime Pascal chip other than GP107 must be
+    /// rejected before DMA is submitted: only GP107 loads the encoder firmware and binds its
+    /// runlist (`encoder_ready`). Without this, GP102/GP104/GP106 fell through to the GV100
+    /// runlist map (`0x1b` -> runlist 2), the channel never scheduled (`0xa06c0101` ->
+    /// `0x65`), and the runtime retired.
+    pub const fn rejects_encoder(self, engine: u32) -> bool {
+        matches!(engine, 0x1b..=0x1d)
+            && self.uses_signed_pascal_runtime()
+            && !matches!(self, Self::Pascal(chip) if chip.starts_gp107_encoder())
+    }
+}
 
 /// Decoded `PMC_BOOT_0` + `PMC_BOOT_42` fields matching `_nv030823rm` (`GPU+0xd00..0xd34`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,6 +838,25 @@ pub fn tegra_soc_profile_for_boot0(boot0: u32) -> Option<&'static TegraSocProfil
 mod tests {
     use super::*;
     use crate::gpu::gr_golden::method_class_kind;
+
+    #[test]
+    fn gp107_ramfc_requires_signed_pascal_graphics() {
+        for chip in [ChipId::Gp104, ChipId::Gp102, ChipId::Gp106, ChipId::Gp107] {
+            let mode = EngineArchMode::Pascal(chip);
+            assert!(!mode.uses_gp107_ramfc(false), "{chip:?} without graphics");
+            assert!(mode.uses_gp107_ramfc(true), "{chip:?} with graphics");
+        }
+        for mode in [
+            EngineArchMode::Pascal(ChipId::Gp100),
+            EngineArchMode::Pascal(ChipId::Gp108),
+            EngineArchMode::Maxwell(ChipId::Gm107),
+            EngineArchMode::VoltaGv100,
+            EngineArchMode::GspRm(ArchFamily::Ampere),
+        ] {
+            assert!(!mode.uses_gp107_ramfc(false));
+            assert!(!mode.uses_gp107_ramfc(true));
+        }
+    }
 
     #[test]
     fn gv100_boot_decode_matches_nv030823rm() {
