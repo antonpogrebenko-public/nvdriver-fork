@@ -287,6 +287,55 @@ pub fn pack_seen(slots: u32, registered: u32) -> u32 {
     (slots & 0xffff) | registered.min(0xffff) << 16
 }
 
+/// Clears the PMC enable bits owned by this driver.
+pub fn clear_owned(io: &mut impl Bar0, nonstall: u32, stall: u32) {
+    if nonstall != 0 {
+        io.wr(PMC_INTR_EN_CLEAR_NONSTALL, nonstall);
+    }
+    if stall != 0 {
+        io.wr(PMC_INTR_EN_CLEAR_STALL, stall);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RearmState {
+    pub on: bool,
+    pub tripped: bool,
+    pub lost: bool,
+}
+
+/// Whether `rearm_stall` must clear owned enables again after writing `PMC_INTR_EN_SET_STALL`.
+pub const fn rearm_needs_clear(state: RearmState) -> bool {
+    !state.lost && (state.tripped || !state.on)
+}
+
+/// Re-enables a parked GR stall bit only once its PMC stall bit is clear, then re-checks the
+/// live state so a concurrent storm trip or `stop` cannot leave owned enables armed.
+/// Returns `true` when the bit is not left pending-parked.
+pub fn rearm_stall(
+    io: &mut impl Bar0,
+    owned_nonstall: u32,
+    owned_stall: u32,
+    mut read_state: impl FnMut() -> RearmState,
+    mut mark_unparked: impl FnMut(),
+) -> bool {
+    let before = read_state();
+    if !before.on || before.tripped || before.lost || owned_stall == 0 {
+        return true;
+    }
+    let pending = io.rd(PMC_INTR_STALL);
+    if pending == u32::MAX || pending & owned_stall != 0 {
+        return false;
+    }
+    mark_unparked();
+    io.wr(PMC_INTR_EN_SET_STALL, owned_stall);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    if rearm_needs_clear(read_state()) {
+        clear_owned(io, owned_nonstall, owned_stall);
+    }
+    true
+}
+
 #[cfg(test)]
 #[path = "gp102_nonstall_tests.rs"]
 mod tests;

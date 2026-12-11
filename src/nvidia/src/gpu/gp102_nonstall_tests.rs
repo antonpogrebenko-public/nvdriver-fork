@@ -56,7 +56,38 @@ impl Bar0 for Mock {
         {
             let cur = self.rd(a);
             self.regs.insert(a, cur & !v);
+        } else if a == PMC_INTR_EN_SET_STALL {
+            let cur = self.rd(PMC_INTR_EN_STALL);
+            self.regs.insert(PMC_INTR_EN_STALL, cur | v);
+        } else if a == PMC_INTR_EN_CLEAR_STALL {
+            let cur = self.rd(PMC_INTR_EN_STALL);
+            self.regs.insert(PMC_INTR_EN_STALL, cur & !v);
+        } else if a == PMC_INTR_EN_SET_NONSTALL {
+            let cur = self.rd(PMC_INTR_EN_NONSTALL);
+            self.regs.insert(PMC_INTR_EN_NONSTALL, cur | v);
+        } else if a == PMC_INTR_EN_CLEAR_NONSTALL {
+            let cur = self.rd(PMC_INTR_EN_NONSTALL);
+            self.regs.insert(PMC_INTR_EN_NONSTALL, cur & !v);
         }
+    }
+}
+
+struct RacingBar0<F> {
+    mock: Mock,
+    before_set_stall: Option<F>,
+}
+
+impl<F: FnOnce(&mut Mock)> Bar0 for RacingBar0<F> {
+    fn rd(&mut self, a: u32) -> u32 {
+        self.mock.rd(a)
+    }
+    fn wr(&mut self, a: u32, v: u32) {
+        if a == PMC_INTR_EN_SET_STALL {
+            if let Some(f) = self.before_set_stall.take() {
+                f(&mut self.mock);
+            }
+        }
+        self.mock.wr(a, v);
     }
 }
 
@@ -277,4 +308,194 @@ fn parked_stall_bit_is_requeued_a_bounded_number_of_times() {
     assert_eq!(stall_requeue(u32::MAX), None);
     // A re-enabled bit starts over.
     assert_eq!(stall_requeue(0), Some(1));
+}
+
+#[test]
+fn rearm_stall_clears_owned_enables_when_tripped_flips_before_write() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+    });
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
+    mock.set(PMC_INTR_EN_STALL, 0);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = RacingBar0 {
+        mock,
+        before_set_stall: Some(|m: &mut Mock| {
+            let mut s = state.get();
+            s.tripped = true;
+            state.set(s);
+            clear_owned(m, owned_nonstall, owned_stall);
+        }),
+    };
+    let mut unparked = false;
+    assert!(rearm_stall(
+        &mut io,
+        owned_nonstall,
+        owned_stall,
+        || state.get(),
+        || unparked = true,
+    ));
+    assert!(unparked);
+    assert_eq!(io.mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
+    assert_eq!(io.mock.rd(PMC_INTR_EN_NONSTALL) & owned_nonstall, 0);
+    assert_eq!(
+        io.mock.writes.last().copied(),
+        Some((PMC_INTR_EN_CLEAR_STALL, owned_stall))
+    );
+}
+
+#[test]
+fn rearm_stall_clears_owned_enables_when_on_flips_false_before_write() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+    });
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_NONSTALL, owned_nonstall);
+    mock.set(PMC_INTR_EN_STALL, 0);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = RacingBar0 {
+        mock,
+        before_set_stall: Some(|m: &mut Mock| {
+            let mut s = state.get();
+            s.on = false;
+            state.set(s);
+            clear_owned(m, owned_nonstall, owned_stall);
+        }),
+    };
+    let mut unparked = false;
+    assert!(rearm_stall(
+        &mut io,
+        owned_nonstall,
+        owned_stall,
+        || state.get(),
+        || unparked = true,
+    ));
+    assert!(unparked);
+    assert_eq!(io.mock.rd(PMC_INTR_EN_STALL) & owned_stall, 0);
+    assert_eq!(io.mock.rd(PMC_INTR_EN_NONSTALL) & owned_nonstall, 0);
+    assert_eq!(
+        io.mock.writes.last().copied(),
+        Some((PMC_INTR_EN_CLEAR_STALL, owned_stall))
+    );
+}
+
+#[test]
+fn rearm_stall_honours_lost_when_stop_abandons_before_write() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let state = core::cell::Cell::new(RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+    });
+    let mut mock = Mock::default();
+    mock.set(PMC_INTR_EN_STALL, 0);
+    mock.set(PMC_INTR_STALL, 0);
+    let mut io = RacingBar0 {
+        mock,
+        before_set_stall: Some(|_: &mut Mock| {
+            let mut s = state.get();
+            s.lost = true;
+            s.on = false;
+            state.set(s);
+        }),
+    };
+    assert!(rearm_stall(
+        &mut io,
+        owned_nonstall,
+        owned_stall,
+        || state.get(),
+        || {},
+    ));
+    assert!(io.mock.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
+    assert!(io.mock.wrote(PMC_INTR_EN_CLEAR_STALL).is_empty());
+    assert!(!rearm_needs_clear(RearmState {
+        on: false,
+        tripped: true,
+        lost: true,
+    }));
+}
+
+#[test]
+fn rearm_stall_enables_when_clear_and_keeps_parked_when_pending() {
+    let r = routing();
+    let owned_nonstall = r.nonstall_mask();
+    let owned_stall = r.gr_stall_mask();
+    let active = RearmState {
+        on: true,
+        tripped: false,
+        lost: false,
+    };
+
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, 0);
+    let mut unparked = false;
+    assert!(rearm_stall(
+        &mut m,
+        owned_nonstall,
+        owned_stall,
+        || active,
+        || unparked = true,
+    ));
+    assert!(unparked);
+    assert_eq!(m.rd(PMC_INTR_EN_STALL), owned_stall);
+    assert!(m.wrote(PMC_INTR_EN_CLEAR_STALL).is_empty());
+    assert!(m.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
+
+    for pending in [owned_stall, u32::MAX] {
+        let mut m = Mock::default();
+        m.set(PMC_INTR_STALL, pending);
+        let mut unparked = false;
+        assert!(!rearm_stall(
+            &mut m,
+            owned_nonstall,
+            owned_stall,
+            || active,
+            || unparked = true,
+        ));
+        assert!(!unparked);
+        assert!(m.writes.is_empty());
+    }
+
+    for inactive in [
+        RearmState {
+            on: false,
+            tripped: false,
+            lost: false,
+        },
+        RearmState {
+            on: true,
+            tripped: true,
+            lost: false,
+        },
+        RearmState {
+            on: true,
+            tripped: false,
+            lost: true,
+        },
+    ] {
+        let mut m = Mock::default();
+        let mut unparked = false;
+        assert!(rearm_stall(
+            &mut m,
+            owned_nonstall,
+            owned_stall,
+            || inactive,
+            || unparked = true,
+        ));
+        assert!(!unparked);
+        assert!(m.writes.is_empty());
+    }
 }

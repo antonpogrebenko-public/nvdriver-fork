@@ -183,13 +183,7 @@ impl Entry {
     }
 
     fn clear_owned(&self, io: &mut Io) {
-        let (nonstall, stall) = (self.owned_nonstall(), self.owned_stall());
-        if nonstall != 0 {
-            io.wr(ns::PMC_INTR_EN_CLEAR_NONSTALL, nonstall);
-        }
-        if stall != 0 {
-            io.wr(ns::PMC_INTR_EN_CLEAR_STALL, stall);
-        }
+        ns::clear_owned(io, self.owned_nonstall(), self.owned_stall());
     }
 
     fn service_stall(&self) {
@@ -273,23 +267,25 @@ impl Entry {
     /// Re-enables a parked GR stall bit only once its PMC stall bit is clear.
     /// Returns `true` when the bit is not left pending-parked.
     fn rearm_stall(&self) -> bool {
-        if !self.stall_parked.load(Ordering::Acquire)
-            || self.stall_off.load(Ordering::Acquire)
-            || !self.on.load(Ordering::Acquire)
-            || self.tripped.load(Ordering::Acquire)
-            || self.owned_stall() == 0
-        {
+        if !self.stall_parked.load(Ordering::Acquire) || self.stall_off.load(Ordering::Acquire) {
             return true;
         }
         let mut io = Io::new(self.pci());
-        let pending = io.rd(ns::PMC_INTR_STALL);
-        if pending == u32::MAX || pending & self.owned_stall() != 0 {
-            return false;
-        }
-        self.stall_parked.store(false, Ordering::Release);
-        self.stall_requeues.store(0, Ordering::Release);
-        io.wr(ns::PMC_INTR_EN_SET_STALL, self.owned_stall());
-        true
+        ns::rearm_stall(
+            &mut io,
+            self.owned_nonstall(),
+            self.owned_stall(),
+            || {
+                let on = self.on.load(Ordering::Acquire);
+                let tripped = self.tripped.load(Ordering::Acquire);
+                let lost = self.lost.load(Ordering::Acquire);
+                ns::RearmState { on, tripped, lost }
+            },
+            || {
+                self.stall_parked.store(false, Ordering::Release);
+                self.stall_requeues.store(0, Ordering::Release);
+            },
+        )
     }
 
     fn post(&self) {
@@ -334,7 +330,7 @@ impl Entry {
 unsafe extern "C" fn gp102_mask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Entry>();
-        e.on.store(false, Ordering::Release);
+        e.on.store(false, Ordering::SeqCst);
         if !e.lost.load(Ordering::Acquire) {
             e.clear_owned(&mut Io::new(e.pci()));
         }
@@ -386,7 +382,7 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
         );
         e.win_start.store(start, Ordering::Relaxed);
         e.win_count.store(count, Ordering::Relaxed);
-        if trip && !e.tripped.swap(true, Ordering::AcqRel) {
+        if trip && !e.tripped.swap(true, Ordering::SeqCst) {
             e.clear_owned(&mut io);
             e.nonstall.store(0, Ordering::Release);
             e.flags.fetch_or(flags::TRIPPED, Ordering::Relaxed);
@@ -632,8 +628,8 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
         // Already closed when arming failed in `start`.
         return;
     }
-    e.on.store(false, Ordering::Release);
     e.lost.store(abandoned, Ordering::Release);
+    e.on.store(false, Ordering::SeqCst);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     let closed = if irq.is_null() {
         0
