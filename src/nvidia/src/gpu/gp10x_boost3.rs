@@ -1943,8 +1943,11 @@ impl Boost3Governor {
             };
         }
         // After the fault accounting above: a fault seen while the ladder has one point, or
-        // while the thermal guard denies boost, still counts toward the latch.
+        // while the thermal guard denies boost, still counts toward the latch. A clean tick
+        // is not one of those faults, so it breaks the consecutive streak. The session
+        // total and the denial are left as they are.
         if ladder_len <= 1 || thermal_denied {
+            self.consecutive_failures = 0;
             self.current_idx = safe_idx;
             self.floor_over_limit_ticks = 0;
             self.power_limit_unmet = false;
@@ -2316,6 +2319,63 @@ mod tests {
             let out = step(&mut gov, Boost3FaultKind::PowerRpcError);
             assert!(out.newly_latched && out.latched && gov.is_latched());
             assert_eq!(out.target_idx, 0);
+        }
+    }
+
+    #[test]
+    fn thermal_denied_valid_ticks_break_the_consecutive_fault_streak() {
+        // F, V(thermal_denied), F, V, F. Both valid ticks take the early return
+        // (thermal denial, or a one-point ladder). They are not faults, so the
+        // three faults are not consecutive and must not latch. The session total
+        // and the denial stay.
+        for (ladder_len, thermal_denied) in [(6usize, true), (1, false)] {
+            let mut gov = Boost3Governor::new();
+            gov.reset_at(0);
+            let step = |gov: &mut Boost3Governor, fault, denied: bool| {
+                gov.step_with_floor(
+                    Some(70),
+                    Some(200_000),
+                    fault,
+                    ladder_len,
+                    0,
+                    0,
+                    ladder_len - 1,
+                    250_000,
+                    84,
+                    denied,
+                )
+            };
+
+            let f1 = step(&mut gov, Boost3FaultKind::PowerRpcError, false);
+            assert!(f1.fail_closed && !f1.latched);
+            assert_eq!(gov.consecutive_failures(), 1);
+            assert_eq!(gov.session_failures(), 1);
+
+            let v1 = step(&mut gov, Boost3FaultKind::None, thermal_denied);
+            assert_eq!(v1.fail_closed, thermal_denied);
+            assert!(!v1.latched && !v1.newly_latched && !v1.recovered);
+            assert_eq!(v1.target_idx, 0);
+            assert_eq!(gov.consecutive_failures(), 0);
+            assert_eq!(gov.session_failures(), 1);
+
+            let f2 = step(&mut gov, Boost3FaultKind::PowerRpcError, false);
+            assert!(f2.fail_closed && !f2.latched);
+            assert_eq!(gov.consecutive_failures(), 1);
+            assert_eq!(gov.session_failures(), 2);
+
+            let v2 = step(&mut gov, Boost3FaultKind::None, thermal_denied);
+            assert_eq!(v2.fail_closed, thermal_denied);
+            assert!(!v2.latched && !v2.newly_latched && !v2.recovered);
+            assert_eq!(v2.target_idx, 0);
+            assert_eq!(gov.consecutive_failures(), 0);
+            assert_eq!(gov.session_failures(), 2);
+
+            let f3 = step(&mut gov, Boost3FaultKind::PowerRpcError, false);
+            assert!(f3.fail_closed && !f3.latched && !f3.newly_latched);
+            assert!(!gov.is_latched());
+            assert_eq!(f3.target_idx, 0);
+            assert_eq!(gov.consecutive_failures(), 1);
+            assert_eq!(gov.session_failures(), 3);
         }
     }
 
