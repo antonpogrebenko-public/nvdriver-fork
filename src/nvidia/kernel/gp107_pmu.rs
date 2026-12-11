@@ -450,6 +450,10 @@ impl Boost3State {
         unsafe { &*self.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() }
     }
 
+    fn rated_point(&self) -> OperatingPoint {
+        self.ladder().rated_point().unwrap_or(self.rated_point)
+    }
+
     #[inline(never)]
     fn effective_power_limit_mw(&mut self, io: &PmuIo<'_, '_>) -> u32 {
         let pci = io.aperture.guard.pci_token();
@@ -541,7 +545,8 @@ impl Boost3State {
         // Against the live rated voltage, which the curve refresh moves with temperature: a
         // ceiling the rated point has risen above is not enforced (the governor never goes
         // below rated), so it must be reported as invalid rather than as applied.
-        let rated_uv = self.rated_point.rail.target_uv;
+        let rated = self.rated_point();
+        let rated_uv = rated.rail.target_uv;
         match gp10x_boost3::resolve_voltage_cap_uv(self.vrel_uv, rated_uv, raw_mv) {
             Ok(eff_uv) => {
                 self.last_invalid_max_mv = 0;
@@ -549,7 +554,7 @@ impl Boost3State {
                     if self.last_applied_max_mv != raw_mv {
                         self.last_applied_max_mv = raw_mv;
                         let cap_idx = self.ladder().cap_index_for_voltage(eff_uv);
-                        let top = self.ladder().get(cap_idx).unwrap_or(self.rated_point);
+                        let top = self.ladder().get(cap_idx).unwrap_or(rated);
                         io.note(0x4c47_027d, eff_uv);
                         unsafe {
                             nv_rs_gp10x_boost3_max_mv_applied_log(
@@ -2560,6 +2565,15 @@ impl ClockHardware {
             && !self.mclk_restore_failed
     }
 
+    fn rated_point(&self) -> OperatingPoint {
+        gp10x_boost3::select_rated_operating_point(
+            self.peak,
+            self.boost3
+                .as_deref()
+                .map(|b3| (b3.ladder(), b3.rated_point)),
+        )
+    }
+
     fn raise(
         &mut self,
         io: &mut PmuIo<'_, '_>,
@@ -2593,17 +2607,18 @@ impl ClockHardware {
         let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3
             && !self.thermal_guard.p0_denied()
             && self.mclk_in_scope(io)?;
+        let target = self.rated_point();
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
         let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp102)?;
         if self.vid.expected_duty(actual_uv)? != duty
             || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || (!self.gp102 && actual_uv < self.peak.rail.minimum_uv)
-            || actual_uv >= self.peak.rail.target_uv
-            || clocks.gpc_khz >= self.peak.clocks.gpc_khz
-            || clocks.xbar_khz > self.peak.clocks.xbar_khz
-            || clocks.sys_khz > self.peak.clocks.sys_khz
+            || (!self.gp102 && actual_uv < target.rail.minimum_uv)
+            || actual_uv >= target.rail.target_uv
+            || clocks.gpc_khz >= target.clocks.gpc_khz
+            || clocks.xbar_khz > target.clocks.xbar_khz
+            || clocks.sys_khz > target.clocks.sys_khz
         {
             return Err(INVALID_STATE);
         }
@@ -2620,7 +2635,7 @@ impl ClockHardware {
                 io,
                 transport,
                 &self.vid,
-                self.peak.rail,
+                target.rail,
                 packet,
                 &mut self.voltage_changed,
                 self.gp102,
@@ -2628,8 +2643,8 @@ impl ClockHardware {
             io.note(0x4c47_01a7, raised);
             io.note(0x4c47_01aa, 1);
             self.clock_changed = true;
-            BoardGroups::request_fll(io, transport, self.peak, true, packet)?;
-            BoardGroups::verify_fll(io, self.fll.bytes(), self.peak.clocks, self.gp102)?;
+            BoardGroups::request_fll(io, transport, target, true, packet)?;
+            BoardGroups::verify_fll(io, self.fll.bytes(), target.clocks, self.gp102)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -2652,22 +2667,22 @@ impl ClockHardware {
             }
         }
         self.raised = true;
-        self.current = self.peak;
+        self.current = target;
         if let Some(b3) = self.boost3.as_mut() {
             if !b3.faulted {
                 let rated_idx = b3.ladder().rated_idx();
-                b3.rated_point = self.peak;
+                b3.rated_point = target;
                 b3.gov.reset_at(rated_idx);
                 b3.inject_transition_56 = false;
                 b3.last_unmet_power_limit_mw = 0;
                 b3.last_step_ns = 0;
                 b3.last_refresh_ns = io.clock.monotonic_ns();
-                b3.last_logged_khz = self.peak.clocks.gpc_khz;
+                b3.last_logged_khz = target.clocks.gpc_khz;
                 b3.fast_tick_on = true;
                 unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), true) };
             }
         }
-        io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
+        io.note(0x4c47_01b3, target.clocks.gpc_khz);
         Ok(())
     }
 
@@ -2856,11 +2871,7 @@ impl ClockHardware {
     }
 
     fn boost3_above_rated(&self) -> bool {
-        let rated_khz = self
-            .boost3
-            .as_ref()
-            .map_or(self.peak.clocks.gpc_khz, |b3| b3.rated_point.clocks.gpc_khz);
-        self.raised && self.current.clocks.gpc_khz > rated_khz
+        self.raised && gp10x_boost3::above_rated(self.current, self.rated_point())
     }
 
     #[inline(never)]
@@ -3114,13 +3125,11 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        let rated = if let Some(b3) = self.boost3.as_mut() {
+        let rated = self.rated_point();
+        if let Some(b3) = self.boost3.as_mut() {
             let rated_idx = b3.ladder().rated_idx();
             b3.gov.reset_at(rated_idx);
-            b3.rated_point
-        } else {
-            self.peak
-        };
+        }
         if self.raised {
             return self.fail_closed_step_down(io, transport, rated, None);
         }
@@ -3136,7 +3145,8 @@ impl ClockHardware {
     ) -> Result<(), NvStatus> {
         let rom = self.rom.as_ref().ok_or(INVALID_STATE)?.bytes();
         let fll = self.fll.bytes();
-        let initial_peak = self.peak;
+        let vid = &self.vid;
+        let peak_gpc_khz = self.peak.clocks.gpc_khz;
         let running_khz = self.current.clocks.gpc_khz;
         let Some(b3) = self.boost3.as_mut() else {
             return Ok(());
@@ -3150,20 +3160,22 @@ impl ClockHardware {
         b3.vrel_uv = vrel;
         BoardGroups::read_clock_curve_ex(io, transport, b3.vf_status.bytes_mut(), false)?;
         let b3: &mut Boost3State = b3;
+        let prev_rated = b3.rated_point();
         let vf_bytes = b3.vf_status.bytes();
-        // Refresh rated_point from live temperature-compensated VF curve so warm step-downs
-        // never request a stale cold-boot voltage below the live VF floor.
-        if let Ok(live_rated) = gp107_clock_transition::boost_operating_point(rom, fll, vf_bytes) {
-            if live_rated.clocks.gpc_khz <= initial_peak.clocks.gpc_khz
-                && live_rated.rail.target_uv <= gp10x_boost3::MAX_BOOST3_VOLTAGE_UV
-            {
-                b3.rated_point = live_rated;
-            }
-        }
-        let rated_point = b3.rated_point;
+        // Refresh rated_point from live temperature-compensated VF curve so warm re-acquires
+        // and step-downs never request a stale cold-boot voltage below the live VF floor;
+        // `self.peak` remains a frequency bound only.
+        let live_rated = gp107_clock_transition::boost_operating_point(rom, fll, vf_bytes).ok();
+        let rated_point = gp10x_boost3::select_refreshed_rated_point(
+            prev_rated,
+            live_rated,
+            peak_gpc_khz,
+            |uv| vid.expected_duty(uv).is_ok(),
+        );
         let delta = b3.cfg.factory_delta_khz;
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         ladder.populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)?;
+        b3.rated_point = rated_point;
         // The rebuild can move every index: put the governor back on the running point.
         b3.gov.rebase(ladder.index_at_or_below(running_khz));
         Ok(())
@@ -3179,7 +3191,7 @@ impl ClockHardware {
         eff_power_limit_mw: u32,
     ) {
         let pci = io.aperture.guard.pci_token();
-        let rated = self.boost3.as_ref().map_or(self.peak, |b3| b3.rated_point);
+        let rated = self.rated_point();
         let _ = self.fail_closed_step_down(io, transport, rated, None);
         if let Some(b3) = self.boost3.as_mut() {
             b3.faulted = true;
@@ -3207,7 +3219,7 @@ impl ClockHardware {
                     b3.last_refresh_ns,
                     b3.faulted,
                     b3.gov.is_latched(),
-                    b3.rated_point,
+                    b3.rated_point(),
                 )
             })
         else {
@@ -3384,12 +3396,13 @@ impl ClockHardware {
                 b3.last_unmet_power_limit_mw = 0;
                 false
             };
-            let target = b3.ladder().get(outcome.target_idx).unwrap_or(b3.rated_point);
-            let floor_point = b3.ladder().get(floor_idx).unwrap_or(b3.rated_point);
+            let rated_point = b3.rated_point();
+            let target = b3.ladder().get(outcome.target_idx).unwrap_or(rated_point);
+            let floor_point = b3.ladder().get(floor_idx).unwrap_or(rated_point);
             (
                 outcome,
                 target,
-                b3.rated_point,
+                rated_point,
                 floor_point,
                 b3.gov.consecutive_failures(),
                 b3.gov.session_failures(),

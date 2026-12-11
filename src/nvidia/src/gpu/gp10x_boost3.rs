@@ -1331,6 +1331,11 @@ impl Boost3Ladder {
         self.rated_idx
     }
 
+    /// The validated rated operating point anchored in this ladder, if populated.
+    pub fn rated_point(&self) -> Option<OperatingPoint> {
+        self.get(self.rated_idx)
+    }
+
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -1412,6 +1417,7 @@ impl Boost3Ladder {
 
         self.len = 0;
         self.rated_idx = 0;
+        let mut len = 0usize;
 
         programs.visit_vf_programs(&domains, LUT_POINTS, |program| {
             if !(first_prog..=last_prog).contains(&program.program_index) {
@@ -1433,14 +1439,14 @@ impl Boost3Ladder {
                 if gpc_khz == 0 || gpc_khz >= rated_peak.clocks.gpc_khz {
                     continue;
                 }
-                if self.len > 0 && gpc_khz <= self.points[self.len - 1].clocks.gpc_khz {
+                if len > 0 && gpc_khz <= self.points[len - 1].clocks.gpc_khz {
                     continue;
                 }
-                if self.len >= sub_rated_cap {
+                if len >= sub_rated_cap {
                     break;
                 }
-                let prev_uv = if self.len > 0 {
-                    self.points[self.len - 1].rail.target_uv
+                let prev_uv = if len > 0 {
+                    self.points[len - 1].rail.target_uv
                 } else {
                     min_uv
                 };
@@ -1470,7 +1476,7 @@ impl Boost3Ladder {
                 ) else {
                     continue;
                 };
-                self.points[self.len] = OperatingPoint {
+                self.points[len] = OperatingPoint {
                     clocks: FllClocks {
                         gpc_khz,
                         xbar_khz,
@@ -1481,14 +1487,14 @@ impl Boost3Ladder {
                         minimum_uv: min_uv,
                     },
                 };
-                self.len += 1;
+                len += 1;
             }
             Ok(())
         })?;
 
-        self.rated_idx = self.len;
-        self.points[self.len] = rated_peak;
-        self.len += 1;
+        let rated_idx = len;
+        self.points[len] = rated_peak;
+        len += 1;
 
         programs.visit_vf_programs(&domains, LUT_POINTS, |program| {
             if !(first_prog..=last_prog).contains(&program.program_index) {
@@ -1509,10 +1515,10 @@ impl Boost3Ladder {
                 let eff_mhz = pt.frequency_mhz.saturating_add(delta_mhz).min(max_gpc_mhz);
                 let rounded_gpc_mhz = gpc_scale.round_down(eff_mhz);
                 let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
-                if gpc_khz <= self.points[self.len - 1].clocks.gpc_khz {
+                if gpc_khz <= self.points[len - 1].clocks.gpc_khz {
                     continue;
                 }
-                if self.len >= MAX_LADDER_POINTS {
+                if len >= MAX_LADDER_POINTS {
                     break;
                 }
                 let rounded_u16 =
@@ -1531,7 +1537,7 @@ impl Boost3Ladder {
                     sys_ratio,
                     active.clocks[usize::from(SYS_DOMAIN)],
                 )?;
-                self.points[self.len] = OperatingPoint {
+                self.points[len] = OperatingPoint {
                     clocks: FllClocks {
                         gpc_khz,
                         xbar_khz,
@@ -1542,11 +1548,57 @@ impl Boost3Ladder {
                         minimum_uv: min_uv,
                     },
                 };
-                self.len += 1;
+                len += 1;
             }
             Ok(())
         })?;
+        self.len = len;
+        self.rated_idx = rated_idx;
         Ok(self.len)
+    }
+}
+
+/// Validate a candidate live rated operating point against the boot-time frequency bound
+/// (`peak_gpc_khz`), the Boost 3.0 voltage ceiling, and the board's VID grid (`vid_valid`).
+///
+/// The boot-time peak is kept only as a frequency bound; its cold-boot voltage is never
+/// substituted back in. Returns `candidate` when valid, or retains `current_rated`.
+pub fn select_refreshed_rated_point(
+    current_rated: OperatingPoint,
+    candidate: Option<OperatingPoint>,
+    peak_gpc_khz: u32,
+    vid_valid: impl FnOnce(u32) -> bool,
+) -> OperatingPoint {
+    match candidate {
+        Some(live)
+            if live.clocks.gpc_khz != 0
+                && live.clocks.gpc_khz <= peak_gpc_khz
+                && live.clocks.xbar_khz != 0
+                && live.clocks.sys_khz != 0
+                && live.rail.minimum_uv != 0
+                && live.rail.target_uv >= live.rail.minimum_uv
+                && live.rail.target_uv <= MAX_BOOST3_VOLTAGE_UV
+                && vid_valid(live.rail.target_uv) =>
+        {
+            live
+        }
+        _ => current_rated,
+    }
+}
+
+/// Select the single validated rated operating point shared by acquire, voltage-cap
+/// validation, and fail-closed recovery.
+///
+/// When Boost 3.0 is present, returns the ladder's anchored rated entry (falling back to
+/// `stored_rated` only when the ladder is empty), never reverting to the cold-boot
+/// `peak_bound`. When Boost 3.0 is absent, returns `peak_bound`.
+pub fn select_rated_operating_point(
+    peak_bound: OperatingPoint,
+    boost3: Option<(&Boost3Ladder, OperatingPoint)>,
+) -> OperatingPoint {
+    match boost3 {
+        Some((ladder, stored_rated)) => ladder.rated_point().unwrap_or(stored_rated),
+        None => peak_bound,
     }
 }
 
@@ -2753,8 +2805,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ladder_applies_factory_delta_and_enforces_voltage_clock_caps() {
+    fn make_synthetic_ladder_fixture(
+        uv_offset: u32,
+    ) -> (std::vec::Vec<u8>, std::vec::Vec<u8>, std::vec::Vec<u8>) {
         // Minimal ROM with PState 5.0 (P8 + P0 max GPC2=3822, XBAR=3695, SYS=3417),
         // VPState 2.0, ClockDomains, ClockPrograms (prog 0 = GPC FLL with XBAR 97% / SYS 90%).
         let mut rom = std::vec![0u8; 0x1000];
@@ -2875,12 +2928,19 @@ mod tests {
             status[8 + i / 8] |= 1 << (i % 8);
             let off = 0x110 + i * 0xa0;
             status[off] = 3;
-            // Synthetic VF curve rising up to 3822 MHz and 1243.75 mV.
-            let uv = 450_000u32 + (i as u32) * 10_000;
+            // Synthetic VF curve rising up to 3822 MHz and 1243.75 mV (+ warm uv_offset).
+            let uv = 450_000u32 + (i as u32) * 10_000 + uv_offset;
             let mhz = (278u32 + (i as u32) * 58).min(3822) as u16;
             status[off + 12..off + 14].copy_from_slice(&mhz.to_le_bytes());
             status[off + 16..off + 20].copy_from_slice(&uv.to_le_bytes());
         }
+
+        (rom, fll_group, status)
+    }
+
+    #[test]
+    fn ladder_applies_factory_delta_and_enforces_voltage_clock_caps() {
+        let (rom, fll_group, status) = make_synthetic_ladder_fixture(0);
 
         let rated = OperatingPoint {
             clocks: FllClocks {
@@ -3950,5 +4010,211 @@ mod tests {
         assert_eq!(gov.current_idx(), 0);
         assert_eq!(entered_count, 1);
         assert!(gov.is_power_limit_unmet());
+    }
+
+    fn test_vid_grid_ok(uv: u32) -> bool {
+        uv >= 450_000 && (uv - 450_000).is_multiple_of(6_250)
+    }
+
+    #[test]
+    fn warm_reacquire_uses_refreshed_ladder_rated_point_for_acquire_cap_and_recovery() {
+        let (rom, fll_group, cold_status) = make_synthetic_ladder_fixture(0);
+        let (_, _, warm_status) = make_synthetic_ladder_fixture(18_750);
+
+        // Cold boot rated operating point (kept as `peak`, frequency bound only once Boost 3.0 is active).
+        let boot_peak = OperatingPoint {
+            clocks: FllClocks {
+                gpc_khz: 3_164_000,
+                xbar_khz: 3_062_000,
+                sys_khz: 2_835_000,
+            },
+            rail: LogicRail {
+                target_uv: 843_750,
+                minimum_uv: 781_250,
+            },
+        };
+        let mut ladder = Boost3Ladder::empty();
+        ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &cold_status,
+                boot_peak,
+                152_000,
+                1_068_750,
+            )
+            .unwrap();
+        let mut stored_rated = boot_peak;
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(ladder.rated_idx());
+
+        // First (cold) acquire programs the cold rated point.
+        let first_acquire = select_rated_operating_point(boot_peak, Some((&ladder, stored_rated)));
+        assert_eq!(first_acquire, boot_peak);
+
+        // Warm curve refresh raises VID at the exact same rated frequency (+18.75 mV = 3 VID steps).
+        let warm_live = OperatingPoint {
+            clocks: boot_peak.clocks,
+            rail: LogicRail {
+                target_uv: 862_500,
+                minimum_uv: 781_250,
+            },
+        };
+        let refreshed_rated = select_refreshed_rated_point(
+            stored_rated,
+            Some(warm_live),
+            boot_peak.clocks.gpc_khz,
+            test_vid_grid_ok,
+        );
+        assert_eq!(refreshed_rated, warm_live);
+        ladder
+            .populate_from_curve(
+                &rom,
+                &fll_group,
+                &warm_status,
+                refreshed_rated,
+                152_000,
+                1_068_750,
+            )
+            .unwrap();
+        stored_rated = refreshed_rated;
+        let ladder_rated = ladder.rated_point().unwrap();
+        assert_eq!(ladder_rated, warm_live);
+
+        // CUDA release resets governor to the ladder's rated index while hardware returns to P8.
+        gov.reset_at(ladder.rated_idx());
+
+        // Warm CUDA re-acquire must program the refreshed ladder rated rail, NOT cold `boot_peak`.
+        let reacquire = select_rated_operating_point(boot_peak, Some((&ladder, stored_rated)));
+        assert_eq!(reacquire, ladder_rated);
+        assert_eq!(reacquire.rail, ladder_rated.rail);
+        assert_eq!(reacquire.rail.target_uv, 862_500);
+        assert_eq!(reacquire.clocks.gpc_khz, boot_peak.clocks.gpc_khz);
+
+        // Voltage cap and fail-closed recovery use the same validated rated point as the ladder.
+        assert_eq!(
+            resolve_voltage_cap_uv(1_068_750, reacquire.rail.target_uv, 850),
+            Err(VoltageCapError::BelowRated)
+        );
+        let boosted = ladder.get(ladder.len() - 1).unwrap();
+        let mut cur = boosted;
+        let mut stepped_to = None;
+        let out = execute_fail_closed_step_down(
+            &mut stepped_to,
+            &mut cur,
+            reacquire,
+            |_| false,
+            |dst, pt| {
+                *dst = Some(pt);
+                Ok(())
+            },
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(out, FailClosedOutcome::SteppedToRated);
+        assert_eq!(stepped_to, Some(ladder_rated));
+        assert_eq!(cur, ladder_rated);
+
+        // Empty ladder falls back to stored_rated (still not cold boot_peak); absent Boost 3.0 uses boot_peak.
+        let empty = Boost3Ladder::empty();
+        assert_eq!(
+            select_rated_operating_point(boot_peak, Some((&empty, stored_rated))),
+            stored_rated
+        );
+        assert_eq!(select_rated_operating_point(boot_peak, None), boot_peak);
+    }
+
+    #[test]
+    fn select_refreshed_rated_point_enforces_peak_frequency_bound_and_vid_validity() {
+        let peak = test_point(3_164_000, 843_750);
+        let current = test_point(3_164_000, 850_000);
+
+        // Higher VID at same frequency on grid -> accepted.
+        let warmer = test_point(3_164_000, 862_500);
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(warmer),
+                peak.clocks.gpc_khz,
+                test_vid_grid_ok
+            ),
+            warmer
+        );
+
+        // Frequency above boot-time peak -> rejected (peak acts as frequency bound).
+        let faster = test_point(3_177_000, 862_500);
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(faster),
+                peak.clocks.gpc_khz,
+                test_vid_grid_ok
+            ),
+            current
+        );
+
+        // Voltage above Boost 3.0 ceiling -> rejected.
+        let over_volt = test_point(3_164_000, MAX_BOOST3_VOLTAGE_UV + 6_250);
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(over_volt),
+                peak.clocks.gpc_khz,
+                test_vid_grid_ok
+            ),
+            current
+        );
+
+        // Off-grid VID voltage -> rejected so acquire/recovery never fail set_verified_voltage.
+        let off_grid = test_point(3_164_000, 860_000);
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(off_grid),
+                peak.clocks.gpc_khz,
+                test_vid_grid_ok
+            ),
+            current
+        );
+
+        // Zero clocks or invalid rail bounds -> rejected.
+        let mut zero_clk = warmer;
+        zero_clk.clocks.gpc_khz = 0;
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(zero_clk),
+                peak.clocks.gpc_khz,
+                test_vid_grid_ok
+            ),
+            current
+        );
+        let mut zero_min = warmer;
+        zero_min.rail.minimum_uv = 0;
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(zero_min),
+                peak.clocks.gpc_khz,
+                test_vid_grid_ok
+            ),
+            current
+        );
+        let mut inverted_rail = warmer;
+        inverted_rail.rail.minimum_uv = inverted_rail.rail.target_uv + 6_250;
+        assert_eq!(
+            select_refreshed_rated_point(
+                current,
+                Some(inverted_rail),
+                peak.clocks.gpc_khz,
+                test_vid_grid_ok
+            ),
+            current
+        );
+        assert_eq!(
+            select_refreshed_rated_point(current, None, peak.clocks.gpc_khz, test_vid_grid_ok),
+            current
+        );
     }
 }
