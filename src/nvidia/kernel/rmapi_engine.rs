@@ -309,6 +309,8 @@ const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
+/// Logged when teardown clears a latched `NV_PFIFO_INTR_0_SCHED_ERROR` (`0x2100` bit 8).
+const NOTE_PFIFO_SCHED_ERROR: u32 = 0x4c47_00e2;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
@@ -5253,6 +5255,23 @@ impl LiveEngine {
         let _ = self.flush_bus_checked();
     }
 
+    /// `NV_PFIFO_INTR_0_SCHED_ERROR` (`0x2100` bit 8); the code is in `0x254c` bits 7:0.
+    /// The signed Pascal runtime leaves `0x2140` at 0, so no interrupt path services it, and
+    /// while it is latched PFIFO does not complete runlist updates (P40, #545). Writes back
+    /// that one bit. Callers still confirm the drain from the hardware afterwards.
+    #[inline(never)]
+    fn ack_pfifo_sched_error(&self) {
+        let Some(intr) = self.read_pri_register(0x2100) else {
+            return;
+        };
+        if intr & (1 << 8) == 0 {
+            return;
+        }
+        let code = self.read_pri_register(0x254c).unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_PFIFO_SCHED_ERROR, code) };
+        let _ = self.write_pascal_register(0x2100, 1 << 8);
+    }
+
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
@@ -7273,6 +7292,9 @@ impl LiveEngine {
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
         if (self.active || self.drain_pending) && !self.pci.is_null() {
+            if verified {
+                self.ack_pfifo_sched_error();
+            }
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
             for &ch in self.tracked_channels.as_slice() {
@@ -13587,7 +13609,29 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, _code: u32, _value: u32) {}
+    extern "C" fn nv_rs_bringup_note(_pci: *mut c_void, code: u32, value: u32) {
+        MOCK_PRAMIN.with(|m| {
+            if let Ok(mut slot) = m.try_borrow_mut() {
+                if let Some(mock) = slot.as_mut() {
+                    mock.bringup_notes.push((code, value));
+                }
+            }
+        });
+    }
+
+    fn pbdma_intr_index(offset: u64) -> Option<u64> {
+        if !(0x4_0108..=0x5_a148).contains(&offset) {
+            return None;
+        }
+        let block = offset - 0x4_0000;
+        let index = block / 0x2000;
+        let within = block % 0x2000;
+        if index < 14 && (within == 0x108 || within == 0x148) {
+            Some(index)
+        } else {
+            None
+        }
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_uvm_fault_poll_stop() {}
@@ -13726,6 +13770,13 @@ mod tests {
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
         fail_sysmem_flush_write_val: Option<u32>,
+        pfifo_intr: u32,
+        sched_error_code: u32,
+        sched_error_reads: Vec<u32>,
+        sched_error_holds_runlists: bool,
+        reg_writes: Vec<(u64, u32)>,
+        pri_error_reads: BTreeMap<u64, u32>,
+        bringup_notes: Vec<(u32, u32)>,
     }
 
     impl MockPramin {
@@ -13795,7 +13846,19 @@ mod tests {
                 fail_gr_cur_ctx_read: false,
                 forward_pci_command: false,
                 fail_sysmem_flush_write_val: None,
+                pfifo_intr: 0,
+                sched_error_code: 0,
+                sched_error_reads: Vec::new(),
+                sched_error_holds_runlists: false,
+                reg_writes: Vec::new(),
+                pri_error_reads: BTreeMap::new(),
+                bringup_notes: Vec::new(),
             }
+        }
+
+        fn tracks_reg_write(offset: u64) -> bool {
+            matches!(offset, 0x2100 | 0x200 | 0x10_0e60 | RUNLIST_SUBMIT_REG)
+                || pbdma_intr_index(offset).is_some()
         }
 
         fn read64(&self, phys: u64) -> u64 {
@@ -13810,6 +13873,9 @@ mod tests {
         }
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
+            if let Some(&value) = self.pri_error_reads.get(&offset) {
+                return Ok(value);
+            }
             if offset == PRAMIN_WIN_REG {
                 if self.fail_pramin_win_read_armed {
                     return Err(status::INVALID_STATE);
@@ -13853,9 +13919,21 @@ mod tests {
                 }
                 return Ok(self.sched_disabled);
             }
+            if offset == 0x2100 {
+                return Ok(self.pfifo_intr);
+            }
+            if offset == 0x254c {
+                self.sched_error_reads.push(self.sched_error_code);
+                return Ok(self.sched_error_code);
+            }
             if offset == 0x2284 {
                 self.runlist_status_reads += 1;
-                return Ok(self.runlist_status);
+                let status = if self.sched_error_holds_runlists && self.pfifo_intr & (1 << 8) != 0 {
+                    self.runlist_status | (1 << 20)
+                } else {
+                    self.runlist_status
+                };
+                return Ok(status);
             }
             if offset == RUNLIST_PREEMPT_REG {
                 return Ok(self.runlist_preempt_val);
@@ -13934,6 +14012,12 @@ mod tests {
 
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
             use nv_rs_core::gpu::gr_golden as gg;
+            if Self::tracks_reg_write(offset) {
+                self.reg_writes.push((offset, val));
+            }
+            if offset == 0x2100 {
+                self.pfifo_intr &= !val;
+            }
             if offset as u32 == gg::FECS_METHOD_PUSH {
                 self.fecs_last_method = val;
                 return Ok(());
@@ -24065,5 +24149,224 @@ mod tests {
         for eng in pool.engines.iter_mut() {
             eng.clear_and_free();
         }
+    }
+
+    #[test]
+    fn verified_deactivate_fails_closed_on_tsg_preempt_and_channel_disable_despite_recovery() {
+        const CHANNEL: u32 = 7;
+        const TSG: u32 = 5;
+        let mock = MockPraminGuard::install();
+
+        // (a) Verified TSG preempt write failure must fail closed even when recovery runs
+        //     and RUNLIST_PREEMPT_REG reads clear.
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 72;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        eng.uvm_lifetime = 42;
+        eng.used_runlists = 1 << 0;
+        eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng.record_channel(CHANNEL);
+        eng.record_tsg(TSG, 0);
+        mock.with(|m| {
+            m.fail_tsg_preempt_write = true;
+            m.hub_fault_status = 0x8000_0000;
+            m.runlist_preempt_val = 0;
+        });
+
+        assert!(
+            !eng.deactivate(),
+            "failed verified TSG preempt must fail closed despite recovery and clear RUNLIST_PREEMPT_REG"
+        );
+        assert!(!mock.with(|m| m.fail_tsg_preempt_write));
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+        assert!(eng.has_gp107_graphics());
+        assert_eq!(eng.uvm_lifetime, 42);
+        assert_eq!(eng.tracked_channels.as_slice(), &[CHANNEL]);
+        assert!(eng.drain_pending);
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.used_runlists, 1 << 0);
+        eng.clear_and_free();
+
+        // (b) Verified channel disable write failure must likewise fail closed despite recovery.
+        let mut eng2 = LiveEngine::new();
+        eng2.active = true;
+        eng2.gpu_id = 73;
+        eng2.pci = mock.pci();
+        eng2.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng2.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        eng2.uvm_lifetime = 43;
+        eng2.used_runlists = 1 << 0;
+        eng2.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng2.record_channel(CHANNEL);
+        eng2.record_tsg(TSG, 0);
+        mock.with(|m| {
+            m.ccsr_unbinds.clear();
+            m.fail_tsg_preempt_write = false;
+            m.fail_ccsr_write = Some(CCSR_BASE + 4 + 8 * u64::from(CHANNEL));
+            m.hub_fault_status = 0x8000_0000;
+            m.runlist_preempt_val = 0;
+        });
+
+        assert!(
+            !eng2.deactivate(),
+            "failed verified channel disable must fail closed despite recovery and clear RUNLIST_PREEMPT_REG"
+        );
+        assert!(mock.with(|m| m.fail_ccsr_write.is_none()));
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+        assert!(eng2.has_gp107_graphics());
+        assert_eq!(eng2.uvm_lifetime, 43);
+        assert_eq!(eng2.tracked_channels.as_slice(), &[CHANNEL]);
+        assert!(eng2.drain_pending);
+        assert!(eng2.pt_quiescence_unconfirmed());
+        assert_eq!(eng2.used_runlists, 1 << 0);
+        eng2.clear_and_free();
+    }
+
+    #[test]
+    fn deactivate_gpu_retry_succeeds_after_transient_verified_tsg_preempt_failure() {
+        const GPU: u32 = 74;
+        const CHANNEL: u32 = 9;
+        const TSG: u32 = 6;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        eng.active = true;
+        eng.gpu_id = GPU;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        eng.uvm_lifetime = 44;
+        eng.used_runlists = 1 << 0;
+        eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng.record_channel(CHANNEL);
+        eng.record_tsg(TSG, 0);
+        mock.with(|m| {
+            m.fail_tsg_preempt_write = true;
+            m.hub_fault_status = 0;
+            m.runlist_preempt_val = 0;
+        });
+
+        assert!(
+            pool.deactivate_gpu(GPU),
+            "retry with worker lease must re-arm active so pass 2 confirms teardown"
+        );
+        assert!(!mock.with(|m| m.fail_tsg_preempt_write));
+        let eng = &pool.engines[0];
+        assert!(!eng.has_gp107_graphics());
+        assert!(!eng.drain_pending);
+        assert!(!eng.pt_quiescence_unconfirmed());
+        assert_eq!(eng.uvm_lifetime, 0);
+        assert_eq!(
+            mock.with(|m| m.ccsr_unbinds.clone()),
+            [CCSR_BASE + 8 * u64::from(CHANNEL)]
+        );
+    }
+
+    fn arm_verified_gp107(
+        eng: &mut LiveEngine,
+        pci: *mut c_void,
+        gpu: u32,
+        channel: u32,
+        tsg: u32,
+        lifetime: u64,
+    ) {
+        eng.active = true;
+        eng.gpu_id = gpu;
+        eng.pci = pci;
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        eng.uvm_lifetime = lifetime;
+        eng.used_runlists = 1 << 0;
+        eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+        eng.record_channel(channel);
+        eng.record_tsg(tsg, 0);
+    }
+
+    fn sched_error_acked(mock: &MockPraminGuard) -> bool {
+        mock.with(|m| {
+            m.bringup_notes
+                .iter()
+                .any(|&(code, value)| code == NOTE_PFIFO_SCHED_ERROR && value == 0x0d)
+                && m.sched_error_reads.contains(&0x0d)
+                && m.reg_writes
+                    .iter()
+                    .any(|&(off, val)| off == 0x2100 && val == 0x100)
+        })
+    }
+
+    #[test]
+    fn verified_deactivate_acks_sched_error_before_runlist_waits() {
+        const CHANNEL: u32 = 9;
+        const TSG: u32 = 6;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, CHANNEL, TSG, 44);
+        mock.with(|m| {
+            m.pfifo_intr = 1 << 8;
+            m.sched_error_code = 0x0d;
+            m.sched_error_holds_runlists = true;
+            m.hub_fault_status = 0;
+        });
+
+        assert!(
+            eng.deactivate(),
+            "acking the latched sched error must let one verified deactivate drain"
+        );
+        assert!(
+            sched_error_acked(&mock),
+            "sched-error ack must read 0x254c and W1C bit 8"
+        );
+        let writes = mock.with(|m| m.reg_writes.clone());
+        let ack = writes
+            .iter()
+            .position(|&(off, val)| off == 0x2100 && val == 0x100)
+            .expect("sched-error ack write");
+        let submit = writes
+            .iter()
+            .position(|&(off, _)| off == RUNLIST_SUBMIT_REG)
+            .expect("runlist submit");
+        assert!(
+            ack < submit,
+            "ack must precede the first runlist submit: {writes:?}"
+        );
+        assert!(!eng.drain_pending);
+        assert!(!eng.pt_quiescence_unconfirmed());
+    }
+
+    #[test]
+    fn verified_deactivate_fails_closed_when_sched_error_ack_does_not_release_runlists() {
+        const GPU: u32 = 74;
+        const CHANNEL: u32 = 9;
+        const TSG: u32 = 6;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        arm_verified_gp107(eng, mock.pci(), GPU, CHANNEL, TSG, 44);
+        mock.with(|m| {
+            m.pfifo_intr = 1 << 8;
+            m.sched_error_code = 0x0d;
+            m.sched_error_holds_runlists = true;
+            m.hub_fault_status = 0;
+            m.runlist_status = 1 << 20;
+        });
+
+        assert!(
+            !pool.deactivate_gpu(GPU),
+            "a stuck runlist status bit must stay failed after the sched-error ack"
+        );
+        assert!(
+            sched_error_acked(&mock),
+            "fail-closed path must still ack the sched error before waiting"
+        );
+        let eng = &mut pool.engines[0];
+        assert!(eng.drain_pending);
+        assert!(eng.pt_quiescence_unconfirmed());
+        assert!(eng.has_gp107_graphics());
+        assert_eq!(eng.uvm_lifetime, 44);
+        assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+        eng.clear_and_free();
     }
 }
