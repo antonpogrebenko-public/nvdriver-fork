@@ -2981,7 +2981,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             nv_rs_rmapi_node_lock();
             crate::gp102_events::release_stopped(pci);
             let node_ptr = RMAPI_NODE_PTR;
-            if !node_ptr.is_null() {
+            if !node_ptr.is_null() && !lost {
                 let node = &mut *node_ptr;
                 node.recover_mem_mapper_map_pins(
                     &mut KernelOs,
