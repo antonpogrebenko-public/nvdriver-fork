@@ -450,13 +450,13 @@ pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], encoder_ready: bool
         return status::INVALID_PARAM_STRUCT;
     }
     let count = ENGINES.len() - usize::from(!encoder_ready);
-    params[..4].copy_from_slice(&(count as u32).to_le_bytes());
-    for (word, &engine) in params[4..].as_chunks_mut::<4>().0.iter_mut().zip(
-        ENGINES
-            .iter()
-            .filter(|&&engine| encoder_ready || engine != 0x1b),
-    ) {
-        *word = core::hint::black_box(engine).to_le_bytes();
+    le::set::u32(params, 0, count as u32);
+    for (index, &engine) in ENGINES
+        .iter()
+        .filter(|&&engine| encoder_ready || engine != 0x1b)
+        .enumerate()
+    {
+        le::idx::put_u32_opaque(params, 4 + index * 4, engine);
     }
     status::OK
 }
@@ -482,14 +482,9 @@ pub(crate) fn p106_100_engines(params: &mut [u8]) -> NvStatus {
     if params.len() < ENGINES_BYTES {
         return status::INVALID_PARAM_STRUCT;
     }
-    params[..4].copy_from_slice(&(ENGINES.len() as u32).to_le_bytes());
-    for (word, &engine) in params[4..]
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(ENGINES.iter())
-    {
-        *word = core::hint::black_box(engine).to_le_bytes();
+    le::set::u32(params, 0, ENGINES.len() as u32);
+    for (index, &engine) in ENGINES.iter().enumerate() {
+        le::idx::put_u32_opaque(params, 4 + index * 4, engine);
     }
     status::OK
 }
@@ -503,6 +498,74 @@ mod tests {
         let mut params = [0xa5; ENGINES_BYTES - 1];
         assert_eq!(p106_100_engines(&mut params), status::INVALID_PARAM_STRUCT);
         assert_eq!(params, [0xa5; ENGINES_BYTES - 1]);
+    }
+
+    /// The recorded GP107 and P106-100 lists must encode through the same helpers as
+    /// `gtx_1080_ti_engines`. `copy_from_slice` / `to_le_bytes` in this module lower to
+    /// `memcpy`, which the kernel object must not call.
+    #[test]
+    fn recorded_engine_lists_encode_words_with_the_shared_le_helpers() {
+        let src = include_str!("kernel_ce.rs");
+        let body = |start: &str, end: &str| {
+            let rest = src.split_once(start).expect(start);
+            rest.1.split_once(end).expect(end).0
+        };
+        for (start, end) in [
+            ("fn gp107_four_copy_engine_list", "fn gtx_1080_ti_engines"),
+            ("fn p106_100_engines", "#[cfg(test)]"),
+        ] {
+            let body = body(start, end);
+            assert!(body.contains("le::set::u32(params, 0,"));
+            assert!(body.contains("le::idx::put_u32_opaque(params, 4 + index * 4, engine)"));
+            assert!(!body.contains("copy_from_slice"));
+            assert!(!body.contains("to_le_bytes"));
+        }
+    }
+
+    #[test]
+    fn gp107_and_p106_recorded_lists_keep_count_words_and_the_tail() {
+        let word = |block: &[u8], index: usize| {
+            u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap())
+        };
+
+        let mut short = [0xa5u8; ENGINES_BYTES - 1];
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut short, true),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xa5u8; ENGINES_BYTES - 1]);
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut short, false),
+            status::INVALID_PARAM_STRUCT
+        );
+        assert_eq!(short, [0xa5u8; ENGINES_BYTES - 1]);
+
+        let mut ready = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(gp107_four_copy_engine_list(&mut ready, true), status::OK);
+        assert_eq!(word(&ready, 0), 9);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(|index| word(&ready, index)),
+            [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]
+        );
+        assert_eq!(word(&ready, 10), 0xa5a5_a5a5);
+
+        let mut skipped = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(gp107_four_copy_engine_list(&mut skipped, false), status::OK);
+        assert_eq!(word(&skipped, 0), 8);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7, 8].map(|index| word(&skipped, index)),
+            [1, 9, 10, 11, 12, 0x13, 0x22, 0x26]
+        );
+        assert_eq!(word(&skipped, 9), 0xa5a5_a5a5);
+
+        let mut p106 = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(p106_100_engines(&mut p106), status::OK);
+        assert_eq!(word(&p106, 0), 7);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7].map(|index| word(&p106, index)),
+            [1, 9, 10, 11, 12, 0x22, 0x26]
+        );
+        assert_eq!(word(&p106, 8), 0xa5a5_a5a5);
     }
 
     #[test]
