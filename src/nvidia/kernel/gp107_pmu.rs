@@ -1365,7 +1365,16 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target(), board.gp102)
+        let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
+        RuntimeClock::allocate(
+            tables.fll,
+            vid,
+            baseline,
+            point,
+            levels.highest_target(),
+            board.gp102,
+            thermal_hard_latched,
+        )
     }
 
     #[inline(never)]
@@ -1697,6 +1706,7 @@ impl RuntimeClock {
         peak: OperatingPoint,
         highest_target: u32,
         gp102: bool,
+        thermal_hard_latched: bool,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -1742,7 +1752,9 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
-            core::ptr::addr_of_mut!((*hardware).thermal_guard).write(gp10x_mclk_p0::ThermalGuard::new());
+            core::ptr::addr_of_mut!((*hardware).thermal_guard).write(
+                gp10x_mclk_p0::ThermalGuard::from_persisted_latch(thermal_hard_latched),
+            );
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
@@ -2553,6 +2565,7 @@ impl ClockHardware {
                     .inspect_err(|err| io.note(0x4c47_0243, err.0))
             }
             gp10x_mclk_p0::ThermalAction::HardLatch => {
+                io.aperture.guard.latch_gp10x_thermal_hard();
                 io.note(0x4c47_0242, temp_c.unwrap_or(0xffff));
                 self.restore(io, transport)
                     .inspect_err(|err| io.note(0x4c47_0244, err.0))

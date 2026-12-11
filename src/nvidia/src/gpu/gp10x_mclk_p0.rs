@@ -1632,11 +1632,18 @@ impl Default for ThermalGuard {
 
 impl ThermalGuard {
     pub const fn new() -> Self {
+        Self::from_persisted_latch(false)
+    }
+
+    /// Creates a guard for a new runtime, seeding the hard latch from per-GPU state that
+    /// outlives runtime restarts (e.g. suspend/resume). Soft-trip, cooldown, and retirement
+    /// state start fresh for the new runtime.
+    pub const fn from_persisted_latch(latched: bool) -> Self {
         Self {
             over_limit_streak: 0,
             cooldown_streak: 0,
-            p0_denied: false,
-            latched: false,
+            p0_denied: latched,
+            latched,
             retire: false,
         }
     }
@@ -3513,6 +3520,84 @@ mod tests {
             let mut latched = true;
             assert!(thermal_tick(&mut g, temp_c, false, &mut latched, Ok(())));
             assert!(g.retirement_requested() && g.is_latched());
+        }
+    }
+
+    #[test]
+    fn thermal_guard_hard_latch_survives_restart_while_cooldown_resets() {
+        // 1) Soft trip + partial cooldown: does not set the per-GPU hard latch, so a
+        // runtime restart resets p0_denied, over-limit streak, and cooldown counters.
+        let mut gpu_hard_latched = false;
+        let mut g = ThermalGuard::from_persisted_latch(gpu_hard_latched);
+        for _ in 0..2 {
+            assert_eq!(g.sample(Some(90), true, false, 0), ThermalAction::None);
+        }
+        assert_eq!(
+            g.sample(Some(90), true, false, 0),
+            ThermalAction::StepDownMclkP8
+        );
+        assert!(g.p0_denied() && !g.is_latched());
+        assert!(!gpu_hard_latched);
+        // Partial cooldown (10 of 30 samples) before a runtime restart.
+        for _ in 0..10 {
+            assert_eq!(g.sample(Some(84), false, false, 0), ThermalAction::None);
+        }
+        assert!(g.p0_denied());
+
+        // Simulated restart (e.g. suspend/resume): new ThermalGuard from per-GPU latch.
+        let mut g = ThermalGuard::from_persisted_latch(gpu_hard_latched);
+        assert!(!g.is_latched());
+        assert!(!g.p0_denied());
+        assert!(!g.retirement_requested());
+        // Over-limit streak also started fresh (2 samples do not trip, 3rd does).
+        assert_eq!(g.sample(Some(90), true, false, 0), ThermalAction::None);
+        assert_eq!(g.sample(Some(90), true, false, 0), ThermalAction::None);
+        assert_eq!(
+            g.sample(Some(90), true, false, 0),
+            ThermalAction::StepDownMclkP8
+        );
+        // Cooldown requires the full 30 samples, not 20 leftover from the prior runtime.
+        for _ in 0..29 {
+            assert_eq!(g.sample(Some(84), false, false, 0), ThermalAction::None);
+        }
+        assert_eq!(
+            g.sample(Some(84), false, false, 0),
+            ThermalAction::CooldownCleared
+        );
+
+        // 2) Partial over-limit streak before restart resets to 0.
+        assert_eq!(g.sample(Some(90), true, false, 0), ThermalAction::None);
+        assert_eq!(g.sample(Some(90), true, false, 0), ThermalAction::None);
+        let mut g = ThermalGuard::from_persisted_latch(gpu_hard_latched);
+        assert_eq!(g.sample(Some(90), true, false, 0), ThermalAction::None);
+        assert_eq!(g.sample(Some(90), true, false, 0), ThermalAction::None);
+        assert!(!g.p0_denied());
+
+        // 3) Hard latch (both 91 C and invalid sensor) survives a runtime restart, while
+        // the old runtime's retirement request does not carry over.
+        for trigger in [Some(91), None] {
+            gpu_hard_latched = false;
+            let mut g = ThermalGuard::from_persisted_latch(gpu_hard_latched);
+            let action = g.sample(trigger, true, false, 0);
+            assert_eq!(action, ThermalAction::HardLatch);
+            if action == ThermalAction::HardLatch {
+                gpu_hard_latched = true;
+            }
+            assert!(g.settle(action, Err(NvStatus(0x40)), false));
+            assert!(g.retirement_requested() && g.is_latched());
+
+            // Simulated restart (suspend/resume or post-retirement restart).
+            let mut g = ThermalGuard::from_persisted_latch(gpu_hard_latched);
+            assert!(g.is_latched());
+            assert!(g.p0_denied());
+            assert!(!g.retirement_requested());
+            // Never clears after cooldown and never re-emits HardLatch.
+            for _ in 0..60 {
+                assert_eq!(g.sample(Some(40), false, false, 0), ThermalAction::None);
+            }
+            assert_eq!(g.sample(Some(91), true, false, 0), ThermalAction::None);
+            assert_eq!(g.sample(None, true, false, 0), ThermalAction::None);
+            assert!(g.is_latched() && g.p0_denied());
         }
     }
 }
