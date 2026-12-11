@@ -1693,7 +1693,12 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        if self.gp102 { return self.restore_gp102(io, transport); }
+        if self.gp102 {
+            return gp107_boost::settle_retry_budget(
+                self.restore_gp102(io, transport),
+                &mut self.rollback_retries,
+            );
+        }
         if !self.voltage_changed && !self.clock_changed {
             return Ok(());
         }
@@ -1745,8 +1750,7 @@ impl ClockHardware {
             self.voltage_restore_accepted = false;
             io.note(0x4c47_01a8, duty);
         }
-        self.rollback_retries = 0;
-        Ok(())
+        gp107_boost::settle_retry_budget(Ok(()), &mut self.rollback_retries)
     }
 }
 
