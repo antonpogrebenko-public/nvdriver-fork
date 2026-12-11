@@ -164,6 +164,15 @@ impl<'a> Scrubber<'a> {
         range(image, 0, plain_size)?;
         range(image, secure_offset, secure_size)?;
         range(image, data_base, data_size)?;
+        let secure_base = secure_offset.checked_next_multiple_of(BLOCK as u32)?;
+        // `write_code` ORs these addresses into the IMEM control word. A base or a
+        // byte of its range that already has one of those bits aliases another block
+        // or flips auto-increment / secure.
+        if imem_range_hits_ctrl(plain_base, plain_size)
+            || imem_range_hits_ctrl(secure_base, secure_size)
+        {
+            return None;
+        }
         Some(Self {
             image,
             signatures: [
@@ -173,7 +182,7 @@ impl<'a> Scrubber<'a> {
             patch: patch as usize,
             plain_base,
             plain_bytes: plain_size as usize,
-            secure_base: secure_offset.checked_next_multiple_of(BLOCK as u32)?,
+            secure_base,
             secure: (secure_offset as usize, secure_size as usize),
             data: (data_base as usize, data_size as usize),
         })
@@ -224,6 +233,27 @@ fn disable<I: Io>(io: &mut I, engine: Engine) -> Result<(), Error> {
     super::level_guard::first_error([interrupts, clear, reset]).map_err(Error::from)
 }
 
+/// Bits of the IMEM control word beside the address (gm200_flcn_pio_imem_wr_init,
+/// falcon/gm200.c:97). `write_code` ORs the address with these.
+const IMEM_AUTO_INC: u32 = 1 << 24;
+const IMEM_SECURE: u32 = 1 << 28;
+const IMEM_CTRL_MASK: u32 = IMEM_AUTO_INC | IMEM_SECURE;
+/// Lowest control bit. The control bits are constant inside an aligned window of this size.
+const IMEM_CTRL_SHIFT: u32 = IMEM_CTRL_MASK.trailing_zeros();
+
+/// True when `[base, base + size)` contains an address that shares a bit with
+/// [`IMEM_CTRL_MASK`], or `base + size` does not fit in `u32`.
+fn imem_range_hits_ctrl(base: u32, size: u32) -> bool {
+    let Some(end) = base.checked_add(size) else {
+        return true;
+    };
+    if end == base {
+        return (base & IMEM_CTRL_MASK) != 0;
+    }
+    let last = end - 1;
+    (base & IMEM_CTRL_MASK) != 0 || (base >> IMEM_CTRL_SHIFT) != (last >> IMEM_CTRL_SHIFT)
+}
+
 /// gm200_flcn_pio_imem_wr_init and _wr (falcon/gm200.c:97-112) under nvkm_falcon_pio_wr.
 fn write_code<I: Io>(
     io: &mut I,
@@ -236,7 +266,7 @@ fn write_code<I: Io>(
 ) -> Result<(), Error> {
     io.write32(
         engine.base + 0x180,
-        (u32::from(secure) << 28) | (1 << 24) | address,
+        (if secure { IMEM_SECURE } else { 0 }) | IMEM_AUTO_INC | address,
     )?;
     for (block, start) in (start..start + bytes).step_by(BLOCK).enumerate() {
         io.write32(engine.base + 0x188, (address >> 8) + block as u32)?;
@@ -511,6 +541,56 @@ mod tests {
         blob
     }
 
+    /// [`blob`] with the falcon plain base and the secure-code offset chosen by the
+    /// caller. The image is only as long as those ranges and its bytes stay zero:
+    /// `parse` checks bounds, not contents.
+    fn code_image(plain_base: u32, secure_offset: u32) -> Vec<u8> {
+        let secure_size = 0x100u32;
+        let plain_size = 0x100u32;
+        let data_base = 0x100u32;
+        let data_size = 0x100u32;
+        let image_bytes = (secure_offset + secure_size)
+            .max(data_base + data_size)
+            .max(plain_size);
+        let mut out = std::vec![0u8; 0x200 + image_bytes as usize];
+        let mut put = |offset: usize, value: u32| {
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        for (index, value) in [0x10de, 1, 0x200 + image_bytes, 0x100, 0x200, image_bytes]
+            .into_iter()
+            .enumerate()
+        {
+            put(index * 4, value);
+        }
+        for (index, value) in [0x120, 0x10, 0x130, 0x10, 0x140, 0x144, 0x148, 0x24]
+            .into_iter()
+            .enumerate()
+        {
+            put(0x100 + index * 4, value);
+        }
+        put(0x140, data_base);
+        put(0x144, 0);
+        for (index, value) in [
+            plain_base,
+            plain_size,
+            data_base,
+            data_size,
+            1,
+            secure_offset,
+            secure_size,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(0x148 + index * 4, value);
+        }
+        for index in 0..4 {
+            put(0x120 + index * 4, 0xdddd_0000 + index as u32);
+            put(0x130 + index * 4, 0xaaaa_0000 + index as u32);
+        }
+        out
+    }
+
     #[test]
     fn scrub_is_required_only_while_index_two_has_bit_four() {
         let mut device = Device::new();
@@ -623,6 +703,26 @@ mod tests {
         let mut blob = aligned.clone();
         blob[0x148 + 5 * 4..][..4].copy_from_slice(&0xfcu32.to_le_bytes());
         assert!(Scrubber::parse(&blob).is_some());
+    }
+
+    /// Bit 24 and bit 28 of an IMEM address are the control word `write_code` ORs in.
+    /// A base that has either, or a range that reaches one, is refused. Fixture
+    /// addresses that are only 256-byte aligned still parse.
+    #[test]
+    fn code_address_overlapping_imem_control_bits_is_refused() {
+        assert!(Scrubber::parse(&blob(0x200)).is_some());
+        assert!(Scrubber::parse(&code_image(0, 0x100)).is_some());
+        // Last whole block before bit 24. The block itself does not collide.
+        assert!(Scrubber::parse(&code_image(0x00ff_ff00, 0x100)).is_some());
+
+        assert!(Scrubber::parse(&code_image(0x0100_0000, 0x100)).is_none());
+
+        let mut crossing = code_image(0x00ff_ff00, 0x100);
+        crossing[0x14c..0x150].copy_from_slice(&0x200u32.to_le_bytes());
+        assert!(Scrubber::parse(&crossing).is_none());
+
+        // `secure_base` is this offset rounded up to a block, so bit 28 is set.
+        assert!(Scrubber::parse(&code_image(0, 0x1000_0000)).is_none());
     }
 
     #[test]
