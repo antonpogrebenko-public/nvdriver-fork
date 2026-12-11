@@ -436,8 +436,14 @@ pub fn assemble_prom_image(prom: &[u8], out: &mut [u8]) -> Result<usize, NvStatu
         if idx == 0 && (header[4..6] != [0xde, 0x10] || image_type != 0) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        // End of the last header that sized this image.
+        // End of the last header that sized this image. The 0x18-byte prefix
+        // is only the minimum: a declared PCIR length of at least that prefix
+        // extends the header, so one that runs past the image is rejected.
         let mut headers_end = pcir + 0x18;
+        if hdr_len >= 0x18 {
+            let declared = pcir.checked_add(hdr_len).ok_or_else(invalid)?;
+            headers_end = headers_end.max(declared);
+        }
         if image_type == 0x70 {
             last = true;
         } else if let Some(npde) = pcir.checked_add(hdr_len).map(|end| (end + 0x0f) & !0x0f)
@@ -675,6 +681,22 @@ mod tests {
         prom[0x18..0x1a].copy_from_slice(&0x20u16.to_le_bytes());
         prom.copy_within(0x1e8..0x200, 0x20);
         prom.copy_within(0x200..0x20c, 0x40);
+        assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
+
+        // A declared PCIR length of 0x400 runs past this 512-byte image.
+        let mut prom = std::vec![0u8; 512];
+        prom[0..2].copy_from_slice(&0xaa55u16.to_le_bytes());
+        prom[0x18..0x1a].copy_from_slice(&0x20u16.to_le_bytes());
+        prom[0x20..0x24].copy_from_slice(b"PCIR");
+        prom[0x24..0x28].copy_from_slice(&[0xde, 0x10, 0x06, 0x1b]);
+        prom[0x2a..0x2c].copy_from_slice(&0x400u16.to_le_bytes());
+        prom[0x30..0x32].copy_from_slice(&1u16.to_le_bytes());
+        prom[0x34] = 0x00;
+        prom[0x35] = 0x80;
+        assert_eq!(assemble_prom_image(&prom, &mut out), Err(invalid()));
+
+        // The same image with the 0x18-byte PCIR length is accepted.
+        prom[0x2a..0x2c].copy_from_slice(&0x18u16.to_le_bytes());
         assert_eq!(assemble_prom_image(&prom, &mut out), Ok(512));
     }
 
