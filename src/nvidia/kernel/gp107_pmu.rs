@@ -1529,7 +1529,11 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
             core::ptr::addr_of_mut!((*hardware).seq_buf).write(seq_buf);
             core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 {
-                gp10x_mclk_p0::MclkGenState::new(nv_rs_gp10x_mclk_p0(), nv_rs_gp10x_mclk_p0_gen())
+                // Generation before mode: the setter stores mode, smp_wmb, then bumps gen.
+                gp10x_mclk_p0::sample_initial_mclk_gen(
+                    || unsafe { nv_rs_gp10x_mclk_p0_gen() },
+                    || unsafe { nv_rs_gp10x_mclk_p0() },
+                )
             } else {
                 gp10x_mclk_p0::MclkGenState::new(0, 0)
             });

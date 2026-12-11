@@ -1106,6 +1106,22 @@ pub const fn initial_mclk_gen(mode: u32, current_gen: u32) -> u32 {
     }
 }
 
+/// Generation a new runtime has already consumed, sampled from the live parameter.
+///
+/// Required order: `read_gen`, then `read_mode`. The sysfs setter stores the mode,
+/// `smp_wmb`, then increments the generation, and `read_gen` issues `smp_rmb` after
+/// its load. Reading the mode first can pair the old mode with the new generation,
+/// so [`initial_mclk_gen`] records that write as already serviced and the idle tick
+/// drops it.
+pub fn sample_initial_mclk_gen(
+    read_gen: impl FnOnce() -> u32,
+    read_mode: impl FnOnce() -> u32,
+) -> MclkGenState {
+    let generation = read_gen();
+    let mode = read_mode();
+    MclkGenState::new(mode, generation)
+}
+
 /// Maximum retries after an initial retryable pre-write error (such as a transient
 /// scope-register read failure before any hardware write or latch) when servicing a
 /// `gp10x_mclk_p0` generation change. Software policy bound only (not a hardware
@@ -1865,6 +1881,50 @@ mod tests {
             }
         }
         assert_eq!(initial_mclk_gen(2, 0), u32::MAX);
+    }
+
+    #[test]
+    fn sample_initial_mclk_gen_reads_generation_before_mode() {
+        use core::cell::Cell;
+        // A sysfs write lands between the two reads: mode 0 -> 3, generation 4 -> 5.
+        // Whichever read runs first observes the old value and then publishes, so the
+        // second read observes the write. Generation-first keeps mode 3 pending;
+        // mode-first pairs mode 0 with generation 5 and drops the write.
+        let mode = Cell::new(0u32);
+        let generation = Cell::new(4u32);
+        let published = Cell::new(false);
+        let order = Cell::new([0u8; 2]);
+        let n = Cell::new(0usize);
+        let note = |tag: u8| {
+            let i = n.get();
+            let mut seen = order.get();
+            seen[i] = tag;
+            order.set(seen);
+            n.set(i + 1);
+        };
+        let publish = || {
+            if !published.replace(true) {
+                mode.set(3);
+                generation.set(5);
+            }
+        };
+        let state = sample_initial_mclk_gen(
+            || {
+                let seen = generation.get();
+                note(1);
+                publish();
+                seen
+            },
+            || {
+                let seen = mode.get();
+                note(2);
+                publish();
+                seen
+            },
+        );
+        assert_eq!(order.get(), [1, 2], "generation must be read before mode");
+        assert_eq!(state, MclkGenState::new(3, 4));
+        assert!(state.is_pending(generation.get()));
     }
 
     #[test]
