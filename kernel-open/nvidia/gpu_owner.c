@@ -1561,6 +1561,18 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
      * or the worker misses the deadline. A later preflight can retry. */
     smp_store_release(&owner->runtime_draining, true);
     status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, true);
+    {
+        int quarantine_error = 0;
+
+        /* Quarantine and runtime_error are already on this owner. Removal's
+         * reboot line is too late: a failed preparation must not be unbound. */
+        if (!status && nv_rs_gp107_prepare_remove_quarantine_error(
+                status, nv_rs_gp107_runtime_quarantined(owner->pci),
+                READ_ONCE(owner->runtime_error), &quarantine_error))
+            dev_err(nv_rs_pci_device(owner->pci),
+                    "nvidia_rs: GP107 runtime quarantined (error %d), reboot required before reuse or unload\n",
+                    quarantine_error);
+    }
     if (!status && (!nv_rs_gpu_owner_gp107_runtime_retired(owner) ||
                     !nv_rs_gpu_owner_quiesce_retained_dma(owner)))
         status = -EIO;

@@ -689,6 +689,25 @@ fn monolithic(firmware: PmuFirmware<'_>, id: u32) -> Result<Client<'_>, Error> {
     })
 }
 
+/// Whether `prepare_remove` should log the quarantine it already tracks.
+///
+/// `stop_status == 0` means the worker stop finished. `quarantined` is
+/// `nv_rs_gp107_runtime_quarantined`. The value is the owner's stored
+/// `runtime_error`. A non-zero stop status is a timeout or interrupt: that
+/// attempt can be retried, and this does not report it as quarantine.
+#[inline]
+pub const fn prepare_remove_quarantine_error(
+    stop_status: i32,
+    quarantined: bool,
+    runtime_error: i32,
+) -> Option<i32> {
+    if stop_status == 0 && quarantined {
+        Some(runtime_error)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 #[path = "gp107_pmu_wpr_tests.rs"]
 mod pmu_tests;

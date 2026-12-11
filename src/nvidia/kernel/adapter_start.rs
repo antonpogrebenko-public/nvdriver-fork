@@ -2375,6 +2375,29 @@ pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) 
     }
 }
 
+/// Writes the owner's stored `runtime_error` when a finished stop left the
+/// runtime quarantined. A non-zero stop status is not quarantine.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_prepare_remove_quarantine_error(
+    stop_status: i32,
+    quarantined: bool,
+    runtime_error: i32,
+    out_error: *mut i32,
+) -> bool {
+    let Some(error) = nv_rs_core::gpu::gp107_wpr::prepare_remove_quarantine_error(
+        stop_status,
+        quarantined,
+        runtime_error,
+    ) else {
+        return false;
+    };
+    if out_error.is_null() {
+        return false;
+    }
+    unsafe { out_error.write(error) };
+    true
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn park_legacy_runtime(

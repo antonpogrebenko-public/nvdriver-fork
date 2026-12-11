@@ -99,6 +99,10 @@ bool nv_rs_gpu_owner_gp107_runtime_retired(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_quiesce_retained_dma(struct nv_rs_gpu_owner *owner);
 bool nv_rs_runtime_is_current(struct nv_rs_pci *pci);
 bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci);
+/* True when a finished stop left the runtime quarantined. *out_error is the
+ * stored runtime_error. A non-zero stop status stays retryable and returns false. */
+bool nv_rs_gp107_prepare_remove_quarantine_error(int stop_status, bool quarantined,
+                                                 int runtime_error, int *out_error);
 bool nv_rs_gp107_pmu_runtime_clock_control(void);
 void nv_rs_runtime_stop_from_worker(struct nv_rs_pci *pci);
 unsigned int nv_rs_gp102_events(void);

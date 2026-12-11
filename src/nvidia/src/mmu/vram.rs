@@ -1584,4 +1584,27 @@ mod tests {
         assert_eq!(maxwell_fbpa_enable_mask(64, 0), 0xffff_ffff);
         assert_eq!(maxwell_fbpa_enable_mask(65, 0xffff), 0xffff_0000);
     }
+
+    #[test]
+    fn gp107_insufficient_vram_note_is_the_size_after_the_vram_limit_cap() {
+        // 4 GiB detected with vram_limit_mb=512 is the note value 0x200.
+        let detected = 4u64 << 30;
+        let effective = clamp_vram_bytes(detected, 512);
+        assert_eq!(effective >> 20, 0x200);
+        assert!(effective < detected);
+        // A zero cap means no cap. A logged zero is still an empty probe.
+        assert_eq!(clamp_vram_bytes(detected, 0), detected);
+        assert_eq!(clamp_vram_bytes(0, 512), 0);
+
+        let docs = include_str!("../../../../docs/INSTALL.md");
+        let at = docs.find("bringup note 4c470026").expect("vram note");
+        let para = &docs[at..at + 800];
+        assert!(
+            para.contains("effective usable VRAM in MiB (after any"),
+            "{para}"
+        );
+        assert!(para.contains("`vram_limit_mb` cap)"), "{para}");
+        assert!(para.contains("Check that cap first"), "{para}");
+        assert!(!para.contains("detected usable VRAM"), "{para}");
+    }
 }

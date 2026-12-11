@@ -349,7 +349,8 @@ scheduling work.
 
 If GP107 initialization stops for insufficient memory, look in the kernel
 log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
-hexadecimal value is the detected usable VRAM in MiB. A zero value can
+hexadecimal value is the effective usable VRAM in MiB (after any
+`vram_limit_mb` cap). Check that cap first. A zero value can
 indicate that the platform firmware did not initialize the GPU. Check the
 platform's GPU initialization and firmware configuration before retrying;
 do not treat a zero value as a working CUDA device.
@@ -368,10 +369,13 @@ to the driver's `unbind` file. Preparation stops the runtime worker and
 blocks new runtime starts until the next bind. Only proceed with unbind if
 preparation succeeds. If preparation is interrupted or times out, the driver
 keeps the device bound while the worker retires, and the write can be retried.
+A retry does not clear a quarantine.
 
 If firmware retirement fails and the driver reports that a reboot is required,
-it retains the hardware backing and keeps the module pinned. Reboot before
-trying to bind this GPU again or unload the module.
+`dmesg` shows the quarantine reason (`GP107 runtime quarantined` and the stored
+runtime error) while the device is still bound. The driver retains the hardware
+backing and keeps the module pinned. Reboot before trying to bind this GPU
+again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 

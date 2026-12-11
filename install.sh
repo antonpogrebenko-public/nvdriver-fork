@@ -211,7 +211,8 @@ sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 bound=(/sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*)
 prepared=()
 preparing=
-# nv_rs_gpu_owner_remove logs this when GP107 firmware retirement fails.
+# prepare_remove logs this when a stopped GP107 runtime is quarantined.
+# nv_rs_gpu_owner_remove logs the same phrase when retirement fails.
 # A drain or a busy stop does not, and installation can be retried.
 driver_reports_reboot_required() {
   local bdf=$1 log line

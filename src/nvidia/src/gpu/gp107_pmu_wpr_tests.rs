@@ -32,6 +32,62 @@ fn words(slice: &[u8], count: usize) -> impl Iterator<Item = u32> + '_ {
     (0..count).map(|index| word(slice, index * 4))
 }
 
+#[test]
+fn prepare_remove_reports_the_stored_error_only_after_a_finished_quarantined_stop() {
+    assert_eq!(
+        super::prepare_remove_quarantine_error(0, true, -5),
+        Some(-5)
+    );
+    assert_eq!(super::prepare_remove_quarantine_error(0, true, 0), Some(0));
+    assert_eq!(super::prepare_remove_quarantine_error(0, false, -5), None);
+    // -110 is ETIMEDOUT, -4 is EINTR. Both stay retryable.
+    assert_eq!(super::prepare_remove_quarantine_error(-110, true, -5), None);
+    assert_eq!(super::prepare_remove_quarantine_error(-4, true, -5), None);
+
+    let owner = include_str!("../../../../kernel-open/nvidia/gpu_owner.c");
+    let start = owner
+        .find("int nv_rs_gpu_owner_prepare_remove(")
+        .expect("prepare_remove");
+    let body = &owner[start..];
+    let end = body
+        .find("\nvoid nv_rs_gpu_owner_begin_remove(")
+        .expect("begin_remove");
+    let body = &body[..end];
+    assert!(
+        body.contains("nv_rs_gp107_prepare_remove_quarantine_error("),
+        "prepare_remove must ask for the tracked quarantine error"
+    );
+    assert!(
+        body.contains("READ_ONCE(owner->runtime_error)"),
+        "the logged reason is the runtime_error the owner already stores"
+    );
+    assert!(
+        body.contains(
+            "\"nvidia_rs: GP107 runtime quarantined (error %d), reboot required before reuse or unload\\n\""
+        ),
+        "dev_err must name the quarantine and the reboot phrase the installer matches"
+    );
+    assert!(
+        body.contains("dev_err("),
+        "the quarantine reason is logged with dev_err"
+    );
+
+    let docs = include_str!("../../../../docs/INSTALL.md");
+    let prep = docs
+        .find("### Preparing a GP107 device for manual unbind")
+        .expect("prepare section");
+    let section = &docs[prep..];
+    let section = &section[..section.find("\n### ").unwrap_or(section.len())];
+    assert!(
+        section.contains("the write can be retried"),
+        "timeout retry wording stays"
+    );
+    assert!(
+        section.contains("dmesg"),
+        "operators see the quarantine reason in dmesg while the device is still bound"
+    );
+}
+
 fn decode(record: Record<'_>, workspace: &mut Workspace) -> Vec<u8> {
     let mut result = vec![0; record.header.decoded_size as usize];
     let limits = Limits {

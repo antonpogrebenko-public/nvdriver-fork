@@ -93,4 +93,4 @@ audit-os-event: $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib
 $(OUT)/libnv_rs_kernel.a: kernel/rmapi_memory.rs
 
 # Retain the GP107 retirement query for the C GPU owner.
-$(OUT)/nv-rust.o_binary: private override LD += -u nv_rs_gp107_runtime_quarantined
+$(OUT)/nv-rust.o_binary: private override LD += -u nv_rs_gp107_runtime_quarantined -u nv_rs_gp107_prepare_remove_quarantine_error
