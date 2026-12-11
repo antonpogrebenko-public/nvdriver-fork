@@ -952,6 +952,9 @@ impl nv_rs_core::gpu::registers::RegisterIo for ScrubIo<'_> {
 }
 
 impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
+    fn monotonic_ns(&mut self) -> u64 {
+        crate::clock::LinuxClock.monotonic_ns()
+    }
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
     }

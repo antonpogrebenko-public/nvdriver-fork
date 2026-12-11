@@ -25,13 +25,15 @@ pub trait Io: RegisterIo {
     /// A delay of at least this long that gives up the CPU. `scrub` runs in a context that may
     /// sleep.
     fn sleep_ms(&mut self, milliseconds: u32);
+    /// Monotonic elapsed-time source, in nanoseconds.
+    fn monotonic_ns(&mut self) -> u64;
 }
 
 /// The halt wait of gm200_flcn_fw_boot is 2000 ms. The first millisecond is polled every 10 us
-/// without sleeping, which covers a scrubber that halts promptly; the rest is one sleeping poll
-/// per millisecond, so a scrubber that never halts does not hold a CPU for two seconds.
+/// without sleeping, which covers a scrubber that halts promptly; the rest uses sleeping polls
+/// bounded by elapsed time, since a sleep can take longer than requested.
 const HALT_BUSY_POLLS: u32 = 100;
-const HALT_SLEEP_POLLS: u32 = 1999;
+const HALT_TIMEOUT_NS: u64 = 2000 * 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -282,17 +284,23 @@ fn boot<I: Io>(io: &mut I, scrubber: &Scrubber<'_>, engine: Engine) -> Result<()
     io.write32(engine.base + 0x040, 0xcafe_beef)?;
     io.write32(engine.base + 0x104, scrubber.plain_base)?;
     io.write32(engine.base + 0x100, 2)?;
+    let start = io.monotonic_ns();
     let mut halted = false;
-    for poll in 0..HALT_BUSY_POLLS + HALT_SLEEP_POLLS {
+    let mut poll = 0;
+    while io.monotonic_ns().wrapping_sub(start) < HALT_TIMEOUT_NS {
         if io.read32(engine.base + 0x100)? & 0x10 != 0 {
             halted = true;
             break;
         }
         if poll < HALT_BUSY_POLLS {
             io.delay_us(10);
+            poll += 1;
         } else {
             io.sleep_ms(1);
         }
+    }
+    if !halted {
+        halted = io.read32(engine.base + 0x100)? & 0x10 != 0;
     }
     let mailbox = io.read32(engine.base + 0x040)?;
     io.read32(engine.base + 0x044)?;
@@ -348,6 +356,8 @@ mod tests {
         vpr_fault_after_start: Option<u32>,
         busy_us: u32,
         slept_ms: u32,
+        sleep_tick_ms: u32,
+        halt_after_ms: Option<u32>,
         top: [u32; 6],
     }
 
@@ -367,6 +377,8 @@ mod tests {
                 vpr_fault_after_start: None,
                 busy_us: 0,
                 slept_ms: 0,
+                sleep_tick_ms: 1,
+                halt_after_ms: None,
                 top: [
                     // GR: type 0, a chain of three entries.
                     0x8000_0003,
@@ -416,11 +428,23 @@ mod tests {
     }
 
     impl Io for Device {
+        fn monotonic_ns(&mut self) -> u64 {
+            u64::from(self.busy_us) * 1000 + u64::from(self.slept_ms) * 1_000_000
+        }
         fn delay_us(&mut self, microseconds: u32) {
             self.busy_us += microseconds;
         }
         fn sleep_ms(&mut self, milliseconds: u32) {
-            self.slept_ms += milliseconds;
+            self.slept_ms += milliseconds.max(self.sleep_tick_ms);
+            if self
+                .halt_after_ms
+                .is_some_and(|end| self.busy_us / 1000 + self.slept_ms >= end)
+            {
+                self.halts = true;
+                if self.releases {
+                    self.locked = false;
+                }
+            }
         }
     }
 
@@ -664,6 +688,30 @@ mod tests {
         device.halts = false;
         assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
         assert_eq!((device.busy_us, device.slept_ms), (1000, 1999));
+    }
+
+    #[test]
+    fn halt_wait_uses_elapsed_time() {
+        let mut device = Device::new();
+        device.halts = false;
+        device.sleep_tick_ms = 4;
+        assert_eq!(scrub(&mut device, &blob(0x100)), Err(Error::Timeout));
+        assert_eq!(device.busy_us, 1000);
+        assert_eq!(device.slept_ms, 2000);
+        assert_falcon_back_in_reset(&device);
+    }
+
+    #[test]
+    fn halt_wait_accepts_halt_during_final_sleep() {
+        for tick in [1, 4] {
+            let mut device = Device::new();
+            device.halts = false;
+            device.sleep_tick_ms = tick;
+            device.halt_after_ms = Some(2000);
+            assert_eq!(scrub(&mut device, &blob(0x100)), Ok(()));
+            assert_eq!(device.busy_us, 1000);
+            assert_eq!(device.slept_ms, 1999u32.next_multiple_of(tick));
+        }
     }
 
     /// The gm200_flcn_disable sequence ends the write log and NVDEC's PMC bit is clear.
