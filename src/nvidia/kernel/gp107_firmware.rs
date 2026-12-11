@@ -1175,7 +1175,7 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     // A P106-100 (GP106) FECS raises its host interrupt during boot (ucode code 0x18 in mailbox 6);
     // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. A GTX 1070
     // (GP104) and the GP107 path leave it clear, so this is a no-op there.
-    let pending = guard.read(0x409c18)?;
+    let pending = read_pri_status(guard, 0x409c18)?;
     if pending != 0 {
         let code = guard.read(FECS + 0x818)?;
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0224, code) };
@@ -1247,11 +1247,7 @@ fn context_method(
 }
 
 pub(super) fn read_pri_status(guard: &mut LockedGpuRegisters, register: u32) -> Result<u32, i32> {
-    let value = guard.read(register)?;
-    if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
-        return Err(-5);
-    }
-    Ok(value)
+    nv_rs_core::gpu::gr_golden::checked_pri_status(guard.read(register)?).ok_or(-5)
 }
 
 fn wait_register(
