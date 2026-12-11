@@ -5285,14 +5285,14 @@ impl LiveEngine {
             if i0 == u32::MAX {
                 return;
             }
-            if i0 != 0 {
+            if nv_rs_core::gpu::gr_golden::checked_pri_status(i0).is_some_and(|v| v != 0) {
                 self.wr32(0x4_0108 + p * 0x2000, i0);
             }
             let i1 = self.rd32(0x4_0148 + p * 0x2000);
             if i1 == u32::MAX {
                 return;
             }
-            if i1 != 0 {
+            if nv_rs_core::gpu::gr_golden::checked_pri_status(i1).is_some_and(|v| v != 0) {
                 self.wr32(0x4_0148 + p * 0x2000, i1);
             }
         }
@@ -5300,15 +5300,14 @@ impl LiveEngine {
         if intr == u32::MAX {
             return;
         }
-        if intr != 0 {
+        if nv_rs_core::gpu::gr_golden::checked_pri_status(intr).is_some_and(|v| v != 0) {
             self.wr32(0x2100, intr);
         }
-        let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
+        if self.read_pri_register(0x10_0e60).is_some_and(|f| f != 0) {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         let fid = self.rd32(0x259c);
-        if fid != 0 && fid != u32::MAX {
+        if nv_rs_core::gpu::gr_golden::checked_pri_status(fid).is_some_and(|v| v != 0) {
             self.wr32(0x259c, fid);
         }
         self.flush_bus();
@@ -7482,25 +7481,25 @@ impl LiveEngine {
             // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            let fstat = self.rd32(0x10_0e60);
-            let tsg_preempt = self.rd32(TSG_PREEMPT_REG);
-            if (fstat != u32::MAX && (fstat & 0x8000_0000) != 0)
-                || (tsg_preempt != u32::MAX && (tsg_preempt & (1 << 20)) != 0)
-            {
-                recovery_ran = true;
-                let pmc = self.rd32(0x200);
-                self.wr32(
-                    0x200,
-                    pmc & !nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
-                self.wr32(
-                    0x200,
-                    pmc | nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
-                );
-                let _ = self.rd32(0x200);
-                unsafe { nv_rs_os_busy_us(20) };
+            // Ignore PRI error words (`0xffff_ffff` / `0xbad0_xxxx`), which are not faults.
+            let fstat = self.read_pri_register(0x10_0e60).unwrap_or(0);
+            let tsg_preempt = self.read_pri_register(TSG_PREEMPT_REG as u32).unwrap_or(0);
+            if (fstat & 0x8000_0000) != 0 || (tsg_preempt & (1 << 20)) != 0 {
+                if let Some(pmc) = self.read_pri_register(0x200) {
+                    recovery_ran = true;
+                    self.wr32(
+                        0x200,
+                        pmc & !nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
+                    );
+                    let _ = self.rd32(0x200);
+                    unsafe { nv_rs_os_busy_us(20) };
+                    self.wr32(
+                        0x200,
+                        pmc | nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
+                    );
+                    let _ = self.rd32(0x200);
+                    unsafe { nv_rs_os_busy_us(20) };
+                }
             }
             self.clear_pfifo_pbdma_intrs();
             // If a recovery step (fault cancel or CE reset) ran after an initial runlist
@@ -7525,12 +7524,10 @@ impl LiveEngine {
                 }
             }
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
-            let rl_evt = self.rd32(0x2a00);
-            if rl_evt != 0 {
+            if let Some(rl_evt) = self.read_pri_register(0x2a00).filter(|&v| v != 0) {
                 self.wr32(0x2a00, rl_evt);
             }
-            let gr_intr = self.rd32(0x40_0100);
-            if gr_intr != 0 {
+            if let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&v| v != 0) {
                 self.wr32(0x40_0100, gr_intr);
             }
             let _ = self.rd32(0x2100);
@@ -8901,8 +8898,7 @@ impl LiveEngine {
                 }
             }
         }
-        let fstat = self.rd32(0x10_0e60);
-        if fstat != 0 && fstat != u32::MAX {
+        if self.read_pri_register(0x10_0e60).is_some_and(|f| f != 0) {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         self.rc_clear_pgraph_exceptions();
@@ -8974,7 +8970,7 @@ impl LiveEngine {
         //    `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), and invalidate MMU TLB.
         self.wr32(eng_reg, 0);
         self.wr32(0x262c, rl_bit);
-        if self.rd32(0x10_0e60) != 0 {
+        if self.read_pri_register(0x10_0e60).is_some_and(|f| f != 0) {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
         self.wr32(MMU_INVALIDATE_PDB_REG, 0);
@@ -24368,5 +24364,109 @@ mod tests {
         assert_eq!(eng.uvm_lifetime, 44);
         assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
         eng.clear_and_free();
+    }
+
+    #[test]
+    fn verified_deactivate_ignores_pri_error_word_in_hub_fault_status() {
+        const CHANNEL: u32 = 9;
+        const TSG: u32 = 6;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 76, CHANNEL, TSG, 44);
+        mock.with(|m| m.hub_fault_status = 0xbadf_5040);
+
+        assert!(eng.deactivate(), "a PRI error word is not a HUB fault");
+        let writes = mock.with(|m| m.reg_writes.clone());
+        assert!(
+            writes
+                .iter()
+                .all(|&(off, _)| off != 0x200 && off != 0x10_0e60),
+            "PRI error hub status must not reset CE or clear 0x100e60: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn gv100_deactivate_with_valid_hub_fault_still_resets_ce_and_clears_fault() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 48;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.hub_fault_status = 0x8000_0000;
+            m.runlist_preempt_val = 0;
+        });
+
+        assert!(eng.deactivate());
+        let writes = mock.with(|m| m.reg_writes.clone());
+        let pmc: Vec<u32> = writes
+            .iter()
+            .filter_map(|&(off, val)| (off == 0x200).then_some(val))
+            .collect();
+        assert_eq!(
+            pmc,
+            vec![0, nv_rs_core::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE],
+            "valid HUB fault must pulse CE reset: {writes:?}"
+        );
+        assert!(
+            writes
+                .iter()
+                .any(|&(off, val)| off == 0x10_0e60 && val == 0x8000_0000),
+            "valid HUB fault must be cleared: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn deactivate_skips_ce_reset_when_pmc_enable_is_unreadable() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 49;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng.used_runlists = 1 << 3;
+        mock.with(|m| {
+            m.hub_fault_status = 0x8000_0000;
+            m.pri_error_reads.insert(0x200, 0xbadf_1100);
+            m.runlist_preempt_val = 0;
+        });
+
+        let _ = eng.deactivate();
+        let writes = mock.with(|m| m.reg_writes.clone());
+        assert!(
+            writes.iter().all(|&(off, _)| off != 0x200),
+            "unreadable PMC_ENABLE must skip the CE reset: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn clear_pfifo_pbdma_intrs_skips_pri_error_words() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        mock.with(|m| {
+            for p in 4..14u64 {
+                m.pri_error_reads.insert(0x4_0108 + p * 0x2000, 0xbadf_1100);
+                m.pri_error_reads.insert(0x4_0148 + p * 0x2000, 0xbadf_1100);
+            }
+        });
+
+        eng.clear_pfifo_pbdma_intrs();
+        let writes = mock.with(|m| m.reg_writes.clone());
+        assert!(
+            writes.iter().all(|&(off, val)| {
+                pbdma_intr_index(off).is_none_or(|index| index < 4)
+                    && (val & 0xfff0_0000) != 0xbad0_0000
+            }),
+            "PRI error PBDMA words must not be written back: {writes:?}"
+        );
     }
 }
