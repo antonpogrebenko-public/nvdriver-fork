@@ -1557,6 +1557,7 @@ pub(super) struct Session {
     gating: [u32; GATING_REGISTERS.len()],
     reset_on_stop: bool,
     fan_loaded: bool,
+    pmgr: gp10x_boost3::PmgrOwnership,
 }
 
 pub(super) struct SessionStorage(ImageBuffer);
@@ -1598,7 +1599,12 @@ impl Session {
             gating: [0; GATING_REGISTERS.len()],
             reset_on_stop: false,
             fan_loaded: false,
+            pmgr: gp10x_boost3::PmgrOwnership::Unloaded,
         }
+    }
+
+    fn transport_unhealthy(&self) -> bool {
+        self.transport.has_failed() || self.transport.has_unretired_reply()
     }
 
     #[inline(never)]
@@ -1655,19 +1661,21 @@ impl Session {
         let baseline = read_clock_state(io.aperture.guard, board.is_gp102())
             .map_err(|status| StartError::Init(errno(status)))?;
         let mut vfe_touched = false;
-        let result =
-            Self::configure_runtime_clock(&mut io, &mut self.transport, board, &mut vfe_touched, &mut self.fan_loaded);
+        let result = self.configure_runtime_clock(&mut io, board, &mut vfe_touched);
         match result {
             Ok(clock) => Ok(clock),
             Err(error) => {
                 // A policy the PMU did not release stays recorded; `stop` finishes the job.
                 self.release_fan(&mut io);
+                if self.pmgr.requires_falcon_reset() {
+                    self.reset_on_stop = true;
+                }
                 let cleanup = if vfe_touched && !self.transport.has_failed() {
                     BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
                 } else {
                     Ok(())
                 };
-                if self.transport.has_failed() || self.transport.has_unretired_reply() {
+                if self.transport_unhealthy() {
                     // The signed transaction checks the saved operating point
                     // after the Falcon is reset and before allowing fallback.
                     self.reset_on_stop = true;
@@ -1690,24 +1698,26 @@ impl Session {
 
     #[inline(never)]
     fn configure_runtime_clock(
+        &mut self,
         io: &mut PmuIo<'_, '_>,
-        transport: &mut pmu_fbq::Transport,
         board: &BoardGroups,
         vfe_touched: &mut bool,
-        fan_loaded: &mut bool,
     ) -> Result<RuntimeClock, i32> {
-        let tables = board.load_tables(io, transport, fan_loaded).map_err(errno)?;
+        let tables = board
+            .load_tables(io, &mut self.transport, &mut self.fan_loaded)
+            .map_err(errno)?;
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
         gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
         *vfe_touched = true;
-        BoardGroups::set_vfe_active(io, transport, true).map_err(errno)?;
-        Self::apply_runtime_clock(io, transport, board, &tables, status).map_err(errno)
+        BoardGroups::set_vfe_active(io, &mut self.transport, true).map_err(errno)?;
+        self.apply_runtime_clock(io, board, &tables, status)
+            .map_err(errno)
     }
 
     #[inline(never)]
     fn init_pmgr_power(
+        &mut self,
         io: &mut PmuIo<'_, '_>,
-        transport: &mut pmu_fbq::Transport,
         ina: gp10x_boost3::Ina3221Config,
     ) -> Result<(ImageBuffer, u32), NvStatus> {
         // Upload PMGR I2C_DEVICE (0x2a), PWR_DEVICE (0x27), PWR_CHANNEL (0x28), then PMGR_LOAD.
@@ -1718,7 +1728,7 @@ impl Session {
         gp10x_boost3::serialize_pmgr_i2c_device_group(ina, i2c_buf.bytes_mut())?;
         BoardGroups::upload_group(
             io,
-            transport,
+            &mut self.transport,
             gp10x_boost3::UNIT_PMGR,
             gp10x_boost3::PMGR_CLASS_I2C_DEVICE,
             gp10x_boost3::PMGR_I2C_DEVICE_OFFSET,
@@ -1733,7 +1743,7 @@ impl Session {
         gp10x_boost3::serialize_pmgr_pwr_device_group(ina, pdev_buf.bytes_mut())?;
         BoardGroups::upload_group(
             io,
-            transport,
+            &mut self.transport,
             gp10x_boost3::UNIT_PMGR,
             gp10x_boost3::PMGR_CLASS_PWR_DEVICE,
             gp10x_boost3::PMGR_PWR_DEVICE_OFFSET,
@@ -1748,7 +1758,7 @@ impl Session {
         gp10x_boost3::serialize_pmgr_pwr_channel_group(ina, pch_buf.bytes_mut())?;
         BoardGroups::upload_group(
             io,
-            transport,
+            &mut self.transport,
             gp10x_boost3::UNIT_PMGR,
             gp10x_boost3::PMGR_CLASS_PWR_CHANNEL,
             gp10x_boost3::PMGR_PWR_CHANNEL_OFFSET,
@@ -1763,26 +1773,48 @@ impl Session {
         let mut status_buf = ImageBuffer::allocate(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_BYTES)
             .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let mut load = gp10x_boost3::build_pmgr_load_rpc();
-        let status = transport.execute(io, &mut load)?;
-        io.note(0x4c47_0273, status.0);
-        if status != NvStatus::OK {
-            return Err(status);
+        let load_res = self.transport.execute(io, &mut load);
+        if let Ok(status) = load_res {
+            io.note(0x4c47_0273, status.0);
         }
+        let published = self.transport.last_execute_published();
+        let unhealthy = self.transport_unhealthy();
+        self.pmgr.record_load(load_res, published, unhealthy)?;
 
-        let queried = Self::query_pmgr_power_mw(io, transport, ina, &mut status_buf, false, None);
+        let queried = Self::query_pmgr_power_mw(
+            io,
+            &mut self.transport,
+            ina,
+            &mut status_buf,
+            false,
+            None,
+        );
         if let Ok(Some(mw)) = queried {
             return Ok((status_buf, mw));
         }
-        Self::unload_pmgr_if_alive(io, transport);
-        Err(queried.err().unwrap_or(INVALID_STATE))
+        let sample_err = queried.err().unwrap_or(INVALID_STATE);
+        let unload_res = self.release_pmgr(io);
+        Err(unload_res.err().unwrap_or(sample_err))
     }
 
-    /// Gives PMGR (and its INA3221 polling) back when nothing will own it. A dead transport
-    /// cannot carry the request; the PMU is then reset on stop.
-    fn unload_pmgr_if_alive(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) {
-        if !transport.has_failed() {
-            let _ = Self::unload_pmgr_power(io, transport);
+    /// Asks the PMU to release an active `PMGR` instance (and its INA3221 polling). Only an
+    /// acknowledged `PMGR_UNLOAD` clears `pmgr`. A rejected unload, or a transport that cannot
+    /// carry one, keeps ownership recorded and sets `reset_on_stop` so `stop()` resets the
+    /// Falcon instead of detaching from a PMU that may still run PMGR.
+    fn release_pmgr(&mut self, io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        if !self.pmgr.is_owned() {
+            return Ok(());
         }
+        let attempt = if self.transport.has_failed() {
+            Err(INVALID_STATE)
+        } else {
+            Self::unload_pmgr_power(io, &mut self.transport)
+        };
+        let result = self.pmgr.record_unload(attempt);
+        if result.is_err() {
+            self.reset_on_stop = true;
+        }
+        result
     }
 
     #[inline(never)]
@@ -1862,8 +1894,8 @@ impl Session {
 
     #[inline(never)]
     fn try_init_boost3(
+        &mut self,
         io: &mut PmuIo<'_, '_>,
-        transport: &mut pmu_fbq::Transport,
         tables: &ClockTables<'_>,
         status: ImageBuffer,
         rated_peak: OperatingPoint,
@@ -1882,18 +1914,20 @@ impl Session {
                 return Ok(None);
             }
         };
-        let (pmgr_status, idle_power_mw) = match Self::init_pmgr_power(io, transport, cfg.ina3221) {
+        let (pmgr_status, idle_power_mw) = match self.init_pmgr_power(io, cfg.ina3221) {
             Ok(pair) => pair,
             Err(err) => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::Ina3221LiveProbe as u32);
-                return if transport.has_failed() { Err(err) } else { Ok(None) };
+                self.pmgr
+                    .resolve_setup_fallback(self.transport_unhealthy(), err)?;
+                return Ok(None);
             }
         };
         io.note(0x4c47_0261, idle_power_mw);
-        // PMGR is loaded from here on: every exit without a Boost3Box unloads it again.
+        // PMGR is owned from here on: every exit without a Boost3Box releases it or fails setup.
         let ready = Self::init_boost3_with_pmgr(
             io,
-            transport,
+            &mut self.transport,
             tables,
             status,
             rated_peak,
@@ -1901,10 +1935,19 @@ impl Session {
             pmgr_status,
             idle_power_mw,
         );
-        if !matches!(ready, Ok(Some(_))) {
-            Self::unload_pmgr_if_alive(io, transport);
+        match ready {
+            Ok(Some(pair)) => Ok(Some(pair)),
+            Ok(None) => {
+                let unload_err = self.release_pmgr(io).err().unwrap_or(INVALID_STATE);
+                self.pmgr
+                    .resolve_setup_fallback(self.transport_unhealthy(), unload_err)?;
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = self.release_pmgr(io);
+                Err(err)
+            }
         }
-        ready
     }
 
     #[inline(never)]
@@ -2030,20 +2073,20 @@ impl Session {
 
     #[inline(never)]
     fn apply_runtime_clock(
+        &mut self,
         io: &mut PmuIo<'_, '_>,
-        transport: &mut pmu_fbq::Transport,
         board: &BoardGroups,
         tables: &ClockTables<'_>,
         mut status: ImageBuffer,
     ) -> Result<RuntimeClock, NvStatus> {
-        BoardGroups::read_clock_curve(io, transport, status.bytes_mut())?;
+        BoardGroups::read_clock_curve(io, &mut self.transport, status.bytes_mut())?;
         let point = BoardGroups::note_operating_point(io, tables.rom, tables.fll, status.bytes())?;
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102)?;
         // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on GP102 only).
-        if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
+        if initial_uv != BoardGroups::read_logic_voltage(io, &mut self.transport)?
             || (!board.is_gp102() && initial_uv < point.rail.minimum_uv)
             || initial_uv >= point.rail.target_uv
             || initial.gpc_khz >= point.clocks.gpc_khz
@@ -2066,11 +2109,10 @@ impl Session {
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
         let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
         let (boost3, first_sample) = if board.gp102 {
-            Self::try_init_boost3(io, transport, tables, status, point)?.unzip()
+            self.try_init_boost3(io, tables, status, point)?.unzip()
         } else {
             (None, None)
         };
-        let pmgr_loaded = boost3.is_some();
         let clock = RuntimeClock::allocate(
             tables.fll,
             tables.rom,
@@ -2082,9 +2124,9 @@ impl Session {
             thermal_hard_latched,
             boost3,
         );
-        if clock.is_err() && pmgr_loaded {
-            // The Boost3 state went down with the failed allocation; nothing else owns PMGR.
-            Self::unload_pmgr_if_alive(io, transport);
+        if clock.is_err() {
+            // The Boost3 state went down with the failed allocation; release PMGR if owned.
+            let _ = self.release_pmgr(io);
         }
         if board.gp102 {
             let pci = io.aperture.guard.pci_token();
@@ -2146,9 +2188,7 @@ impl Session {
         hardware.report_new_mclk_latch(pci, latched_before);
         crate::rmapi_node::gp10x_publish_power_volt(pci, 0, 0, 0, None);
         crate::rmapi_node::gp10x_clear_vid_calibration(pci);
-        if hardware.boost3.is_some() {
-            Self::unload_pmgr_if_alive(&mut io, &mut self.transport);
-        }
+        let _ = self.release_pmgr(&mut io);
         let restored = if hardware.mclk_restore_failed {
             // Nothing after this lowers the rail: without a last resort the next owner of
             // the GPU inherits boost voltage and possibly DRAM at P0.
@@ -2407,9 +2447,11 @@ impl Session {
             self.release_fan(&mut io);
             BoardGroups::note_fan_pwm(&mut io, 0x4c47_022b, 0x4c47_022c);
         }
-        // On failure the session is kept and a retried stop finds `fan_loaded` still set
-        // for a policy that was never released, and tries the unload again.
-        io.stop(&mut self.transport, self.reset_on_stop).map_err(|status| {
+        let _ = self.release_pmgr(&mut io);
+        // On failure the session is kept and a retried stop finds `fan_loaded` / `pmgr`
+        // still set for anything that was never released, and tries the unload again.
+        let reset = self.reset_on_stop || self.pmgr.requires_falcon_reset();
+        io.stop(&mut self.transport, reset).map_err(|status| {
             io.note(0x4c47_00d3, status.0);
             errno(status)
         })?;
@@ -2418,6 +2460,7 @@ impl Session {
             crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
             self.fan_loaded = false;
         }
+        self.pmgr.record_stop_completed(reset);
         if was_fan_loaded {
             BoardGroups::note_fan_pwm(&mut io, 0x4c47_0231, 0x4c47_0232);
         }

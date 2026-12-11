@@ -1244,6 +1244,104 @@ pub fn build_pmgr_unload_rpc() -> [u8; PMGR_RPC_BYTES] {
     rpc
 }
 
+/// Tracks whether the PMU currently owns an active `PMGR` instance (and its INA3221 polling).
+///
+/// Ownership begins once `PMGR_LOAD` is acknowledged (or published without a negative reply) and
+/// is cleared only on an acknowledged `PMGR_UNLOAD` or a verified PMU Falcon reset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PmgrOwnership {
+    #[default]
+    Unloaded,
+    Owned,
+}
+
+impl PmgrOwnership {
+    /// True while the PMU may still own a loaded `PMGR` instance.
+    pub const fn is_owned(self) -> bool {
+        matches!(self, Self::Owned)
+    }
+
+    /// True when `Session::stop` must perform a verified Falcon reset rather than a clean detach
+    /// so PMGR (and its INA3221 polling) cannot remain active across teardown.
+    pub const fn requires_falcon_reset(self) -> bool {
+        self.is_owned()
+    }
+
+    /// Record the outcome of executing `PMGR_LOAD`.
+    ///
+    /// Clean firmware rejection without transport failure leaves PMGR unloaded. An acknowledged
+    /// load, or a load published to the PMU whose outcome cannot be confirmed (transport failure
+    /// or unretired reply), marks PMGR owned so cleanup/teardown must unload or reset the Falcon.
+    pub fn record_load(
+        &mut self,
+        result: Result<NvStatus, NvStatus>,
+        published: bool,
+        transport_unhealthy: bool,
+    ) -> Result<(), NvStatus> {
+        match result {
+            Ok(NvStatus::OK) => {
+                *self = Self::Owned;
+                Ok(())
+            }
+            Ok(status) => {
+                if published && transport_unhealthy {
+                    *self = Self::Owned;
+                }
+                Err(status)
+            }
+            Err(err) => {
+                if published || transport_unhealthy {
+                    *self = Self::Owned;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Record the outcome of attempting `PMGR_UNLOAD`.
+    ///
+    /// Ownership is released only on `Ok(())` (acknowledged unload). A rejected unload or dead
+    /// transport leaves PMGR owned and returns `Err`.
+    pub fn record_unload(&mut self, result: Result<(), NvStatus>) -> Result<(), NvStatus> {
+        if !self.is_owned() {
+            return Ok(());
+        }
+        match result {
+            Ok(()) => {
+                *self = Self::Unloaded;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Record a completed `Session::stop`.
+    ///
+    /// Only a verified Falcon reset (`falcon_reset_verified == true`) clears remaining ownership;
+    /// a clean detach without reset never clears an owned PMGR state.
+    pub fn record_stop_completed(&mut self, falcon_reset_verified: bool) {
+        if falcon_reset_verified {
+            *self = Self::Unloaded;
+        }
+    }
+
+    /// Decide whether Boost 3.0 setup may fall back to the legacy runtime (`Ok(())`) or must
+    /// fail setup (`Err(error)`) after a non-Boost-3.0 exit and cleanup attempt.
+    ///
+    /// Fallback is permitted only when PMGR is not owned and the PMU transport is healthy.
+    pub const fn resolve_setup_fallback(
+        self,
+        transport_unhealthy: bool,
+        error: NvStatus,
+    ) -> Result<(), NvStatus> {
+        if self.is_owned() || transport_unhealthy {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Initialize the `PMGR` class `0x28` `GET_STATUS` super-surface request buffer (`0x038690`).
 pub fn init_pmgr_channel_status_request(
     cfg: Ina3221Config,
@@ -4465,5 +4563,125 @@ mod tests {
         assert!(boost.tick(&mut policy).unwrap().highest_target.is_some());
         assert!(policy.gov.is_latched());
         assert!(!policy.fast_tick_on);
+    }
+
+    #[test]
+    fn pmgr_ownership_unload_rejected_keeps_ownership_and_fails_setup() {
+        let mut pmgr = PmgrOwnership::default();
+        assert!(!pmgr.is_owned());
+        assert!(!pmgr.requires_falcon_reset());
+
+        // PMGR_LOAD acknowledged -> PMGR is owned.
+        assert_eq!(pmgr.record_load(Ok(NvStatus::OK), true, false), Ok(()));
+        assert!(pmgr.is_owned());
+        assert!(pmgr.requires_falcon_reset());
+
+        // First sample is unusable and PMGR_UNLOAD is rejected without poisoning transport.
+        let rejected = NvStatus::NOT_SUPPORTED;
+        assert_eq!(pmgr.record_unload(Err(rejected)), Err(rejected));
+        assert!(pmgr.is_owned());
+        assert!(pmgr.requires_falcon_reset());
+
+        // Setup must fail instead of falling back to the legacy runtime with an orphaned PMGR.
+        assert_eq!(pmgr.resolve_setup_fallback(false, rejected), Err(rejected));
+
+        // A clean detach without a verified Falcon reset must not clear ownership.
+        pmgr.record_stop_completed(false);
+        assert!(pmgr.is_owned());
+
+        // Only a verified Falcon reset clears remaining PMGR ownership.
+        pmgr.record_stop_completed(true);
+        assert!(!pmgr.is_owned());
+        assert!(!pmgr.requires_falcon_reset());
+    }
+
+    #[test]
+    fn pmgr_ownership_unload_acked_releases_and_allows_legacy_fallback() {
+        let mut pmgr = PmgrOwnership::default();
+        assert_eq!(pmgr.record_load(Ok(NvStatus::OK), true, false), Ok(()));
+        assert!(pmgr.is_owned());
+
+        // Acknowledged PMGR_UNLOAD releases ownership and allows fallback on a healthy transport.
+        let invalid_state = NvStatus(0x40);
+        assert_eq!(pmgr.record_unload(Ok(())), Ok(()));
+        assert!(!pmgr.is_owned());
+        assert!(!pmgr.requires_falcon_reset());
+        assert_eq!(pmgr.resolve_setup_fallback(false, invalid_state), Ok(()));
+
+        // Even after release, an unhealthy transport still fails setup.
+        assert_eq!(
+            pmgr.resolve_setup_fallback(true, invalid_state),
+            Err(invalid_state)
+        );
+
+        // Repeated unload when already released is a no-op.
+        assert_eq!(pmgr.record_unload(Err(NvStatus::NOT_SUPPORTED)), Ok(()));
+        assert!(!pmgr.is_owned());
+    }
+
+    #[test]
+    fn pmgr_ownership_load_rejection_vs_ambiguous_publish() {
+        let invalid_state = NvStatus(0x40);
+        // Clean firmware rejection without poisoning leaves PMGR unloaded -> fallback allowed.
+        let mut pmgr = PmgrOwnership::default();
+        assert_eq!(
+            pmgr.record_load(Ok(NvStatus::NOT_SUPPORTED), true, false),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(!pmgr.is_owned());
+        assert_eq!(
+            pmgr.resolve_setup_fallback(false, NvStatus::NOT_SUPPORTED),
+            Ok(())
+        );
+
+        // Pre-publish I/O failure leaves PMGR unloaded.
+        let mut pmgr = PmgrOwnership::default();
+        assert_eq!(
+            pmgr.record_load(Err(invalid_state), false, false),
+            Err(invalid_state)
+        );
+        assert!(!pmgr.is_owned());
+
+        // Published PMGR_LOAD that times out (transport unhealthy) may have loaded PMGR.
+        let mut pmgr = PmgrOwnership::default();
+        let timeout = NvStatus(0x65);
+        assert_eq!(pmgr.record_load(Ok(timeout), true, true), Err(timeout));
+        assert!(pmgr.is_owned());
+        assert!(pmgr.requires_falcon_reset());
+        assert_eq!(pmgr.resolve_setup_fallback(true, timeout), Err(timeout));
+
+        // Published PMGR_LOAD with an unretired reply error also tracks ownership.
+        let mut pmgr = PmgrOwnership::default();
+        assert_eq!(
+            pmgr.record_load(Err(invalid_state), true, true),
+            Err(invalid_state)
+        );
+        assert!(pmgr.is_owned());
+        assert_eq!(
+            pmgr.resolve_setup_fallback(true, invalid_state),
+            Err(invalid_state)
+        );
+    }
+
+    #[test]
+    fn pmgr_ownership_retry_unload_on_stop_after_setup_rejection() {
+        let mut pmgr = PmgrOwnership::default();
+        assert_eq!(pmgr.record_load(Ok(NvStatus::OK), true, false), Ok(()));
+
+        // Unload rejected during setup cleanup -> still owned, setup fails.
+        assert_eq!(
+            pmgr.record_unload(Err(NvStatus::NOT_SUPPORTED)),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(pmgr.is_owned());
+        assert_eq!(
+            pmgr.resolve_setup_fallback(false, NvStatus::NOT_SUPPORTED),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        // Retried unload on teardown acknowledged -> released.
+        assert_eq!(pmgr.record_unload(Ok(())), Ok(()));
+        assert!(!pmgr.is_owned());
+        assert!(!pmgr.requires_falcon_reset());
     }
 }
