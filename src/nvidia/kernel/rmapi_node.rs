@@ -2570,9 +2570,13 @@ pub(crate) unsafe fn update_live_telemetry(
             let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
             nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
         };
-        if let Some(khz) = read_nafll_khz(0x13_2a58) {
-            f.live_gpc_khz = khz;
-        }
+        // Hwmon stamps each nonzero GPC value as fresh. Publish only this
+        // poll's sample (0 when the NAFLL read is not a sample) and keep the
+        // last-known kHz in `live_gpc_khz` for NVML-style clock queries.
+        let gpc_sample = read_nafll_khz(0x13_2a58);
+        let (published_gpc_mhz, cached_gpc_khz) =
+            nv_rs_core::gpu::gp107_clock_fll::nafll_gpc_publication(gpc_sample, f.live_gpc_khz);
+        f.live_gpc_khz = cached_gpc_khz;
         if let Some(khz) = read_nafll_khz(0x13_6458) {
             f.live_xbar_khz = khz;
         }
@@ -2668,12 +2672,15 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.temp_celsius.max(0) as u32,
                 f.live_power_mw,
                 f.live_volt_uv,
-                f.live_gpc_khz / 1000,
+                published_gpc_mhz,
                 f.live_mclk_khz / 1000,
                 f.live_gpu_util_pct,
                 f.live_mem_util_pct,
             );
         }
+        // `nv_rs_hwmon_update` is only called outside `cfg(test)`.
+        #[cfg(test)]
+        let _ = published_gpc_mhz;
     }
 }
 

@@ -57,6 +57,22 @@ pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
     }
 }
 
+/// Split one GPC NAFLL poll into the MHz published for this sample and the
+/// last-known kHz kept for NVML-style consumers.
+///
+/// `sample_khz` is this poll's [`decode_nafll_khz`] result (`None` is no
+/// sample). `cached_khz` is the previous last-known value.
+///
+/// Hwmon treats each nonzero GPC publication as a fresh sample, so a missing
+/// sample publishes 0 and leaves the cache unchanged. A sample updates both:
+/// the cache becomes that kHz and the published MHz is `kHz / 1000`.
+pub fn nafll_gpc_publication(sample_khz: Option<u32>, cached_khz: u32) -> (u32, u32) {
+    match sample_khz {
+        Some(khz) => (khz / 1000, khz),
+        None => (0, cached_khz),
+    }
+}
+
 pub fn frequency_scale(
     group: &[u8],
     domain: u32,
@@ -283,5 +299,23 @@ mod tests {
         assert_eq!(decode_nafll_khz(gp102_boot0, 301 << 4), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, 0xbadf_1100), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, u32::MAX), None);
+    }
+
+    #[test]
+    fn nafll_gpc_publication_publishes_this_poll_and_keeps_the_last_known_khz() {
+        let boot0 = 0x1320_00a1;
+        // GP100 architecture seed that `GpuFacts::live_gpc_khz` starts from.
+        let cached = 1_189_500;
+
+        let invalid = decode_nafll_khz(boot0, 0xbadf_1100);
+        assert_eq!(invalid, None);
+        assert_eq!(nafll_gpc_publication(invalid, cached), (0, cached));
+
+        let valid = decode_nafll_khz(boot0, 48 << 4);
+        assert_eq!(valid, Some(607_500));
+        assert_eq!(nafll_gpc_publication(valid, cached), (607, 607_500));
+
+        // A later dead poll must not republish the value the valid poll cached.
+        assert_eq!(nafll_gpc_publication(None, 607_500), (0, 607_500));
     }
 }
