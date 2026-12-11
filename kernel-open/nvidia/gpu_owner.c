@@ -1917,15 +1917,61 @@ static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
+    struct nv_rs_pci *pci = NULL;
     int error;
 
+    (void)inode;
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
-    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
-        return -EBUSY;
+    if (owner->gp107) {
+        if (smp_load_acquire(&owner->open_removing))
+            return -ENODEV;
+        if (smp_load_acquire(&owner->runtime_draining))
+            return -EBUSY;
+        pci = nv_rs_gpu_owner_pci_get(owner);
+        if (!pci)
+            return -ENODEV;
+        if (nv_rs_gp107_runtime_quarantined(pci)) {
+            nv_rs_pci_put(pci);
+            return -EIO;
+        }
+        if (nv_rs_runtime_stop_pending(owner) ||
+            smp_load_acquire(&owner->aer_recovering) ||
+            (nv_rs_gpu_pm_is_suspended(owner->gpu) &&
+             !nv_rs_gpu_pm_has_resume_failed(owner->gpu))) {
+            nv_rs_pci_put(pci);
+            return -EBUSY;
+        }
+        /* Acquire the runtime-PM power reference BEFORE taking diagnostic_open,
+         * matching nv_rs_gpu_owner_runtime_start()'s lock order:
+         *   misc_mtx (held by misc_open) -> runtime PM -> diagnostic_open -> runtime_lock.
+         * Holding diagnostic_open across open_gpu_locked() -> nv_rs_gpu_first_open()
+         * -> nv_rs_pci_power_get() inverts that order: if the GPU is runtime-suspended
+         * with NV_RS_PM_RESUME_RESTART_RUNTIME, resume calls
+         * nv_rs_gpu_owner_runtime_start(), whose mutex_trylock(&owner->diagnostic_open)
+         * fails with -EBUSY against this thread and forces resume to return -EIO.
+         * Neither runtime PM nor runtime_start() acquires misc_mtx, so taking the
+         * power reference first cannot deadlock against remove/misc_deregister, keeps
+         * the device active across open_gpu_locked(), and drops it only after
+         * diagnostic_open is released. */
+        error = nv_rs_pci_power_get(pci);
+        if (error) {
+            nv_rs_pci_put(pci);
+            return error;
+        }
+    }
+    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+        error = -EBUSY;
+        goto out_power;
+    }
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+out_power:
+    if (pci) {
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+    }
     return error;
 }
 
