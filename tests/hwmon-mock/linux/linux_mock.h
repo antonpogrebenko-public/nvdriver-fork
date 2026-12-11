@@ -50,6 +50,9 @@ struct mutex { int locked; };
 #define mutex_unlock(m) do { assert((m)->locked); (m)->locked = 0; } while (0)
 
 typedef struct { int locked; } spinlock_t;
+/* Same shape as the kernel macro: a valid unlocked lock for static
+ * initializers. It does not run on registration. */
+#define __SPIN_LOCK_UNLOCKED(name) ((spinlock_t){ .locked = 0 })
 #define spin_lock_init(l) do { (l)->locked = 0; } while (0)
 #define spin_lock_irqsave(l, f) do { assert(!(l)->locked); (l)->locked = 1; (void)(f); } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert((l)->locked); (l)->locked = 0; (void)(f); } while (0)

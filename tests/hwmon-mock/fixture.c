@@ -620,6 +620,39 @@ static void test_unregister_drain_skips_poll_and_keeps_gpu_id(void)
     CHECK(slot->gpu_id == 0 && !slot->in_use, "slot released cleanly after unregister drain");
 }
 
+/* A publisher can pass in_use / !removing / gpu_id and take sample_lock
+ * before unregister runs. Unregister then clears gpu_id and in_use under
+ * the global mutex only, and the next register must not spin_lock_init
+ * the lock that publisher still holds. */
+static void test_reregister_does_not_reinit_held_sample_lock(void)
+{
+    struct device dev_a;
+    struct device dev_b;
+    struct nv_rs_hwmon_slot *slot;
+    int rc;
+
+    reset_slot();
+    memset(&dev_a, 0, sizeof(dev_a));
+    memset(&dev_b, 0, sizeof(dev_b));
+    CHECK(nv_rs_hwmon_register_dev(&dev_a, 40) == 0, "register");
+    slot = dev_get_drvdata(&dev_a);
+    CHECK(slot != NULL, "registered slot");
+    if (!slot)
+        return;
+    slot->sample_lock.locked = 1;
+    nv_rs_hwmon_unregister_dev(&dev_a);
+    CHECK(slot->sample_lock.locked == 1,
+          "unregister leaves a held sample_lock held");
+    rc = nv_rs_hwmon_register_dev(&dev_b, 41);
+    CHECK(rc == 0, "re-register");
+    CHECK(dev_get_drvdata(&dev_b) == slot, "re-registration reuses the released slot");
+    CHECK(slot->sample_lock.locked == 1,
+          "re-registration does not reinitialize a held sample_lock");
+    slot->sample_lock.locked = 0;
+    if (rc == 0)
+        nv_rs_hwmon_unregister_dev(&dev_b);
+}
+
 static void mark_removing_during_poll(void)
 {
     struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
@@ -840,6 +873,7 @@ int main(void)
     test_cold_start_acquires_immediately();
     test_stale_and_dormant_channels_never_serve_beyond_the_bound();
     test_unregister_drain_skips_poll_and_keeps_gpu_id();
+    test_reregister_does_not_reinit_held_sample_lock();
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
