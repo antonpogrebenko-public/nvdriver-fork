@@ -3070,15 +3070,21 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 }
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
                 if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
-                    let has_user_override = gpu_power_limit_mw(gpu_id) != 0;
+                    let stored = gpu_power_limit_mw(gpu_id);
                     if let Some(lim) =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_power_limits(&rd)
                     {
-                        facts.set_vbios_pwr_limits(lim, has_user_override);
+                        if lim.is_ordered() {
+                            facts.vbios_pwr_limits = Some(lim);
+                            facts.power_limit_mw = lim.resolve_stored(stored);
+                        }
                         #[cfg(not(test))]
                         set_gpu_vbios_power_limits(gpu_id, lim.min_mw, lim.default_mw, lim.max_mw);
                     } else {
-                        facts.clear_vbios_pwr_limits(has_user_override);
+                        facts.clear_vbios_pwr_limits(stored != 0);
+                        if stored != 0 {
+                            facts.power_limit_mw = facts.pwr_limits().resolve_stored(stored);
+                        }
                         #[cfg(not(test))]
                         clear_gpu_vbios_power_limits(gpu_id, facts.arch(), facts.pci_device_id);
                     }
@@ -3103,16 +3109,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_bringup_note(pci, 0x4c47_0213, rd(0x00_e720));
                         nv_rs_bringup_note(pci, 0x4c47_0214, rd(0x00_e728));
                         nv_rs_bringup_note(pci, 0x4c47_0217, rd(0x10_eb14));
-                        let stored_pl = gpu_power_limit_mw(gpu_id);
-                        let lim = facts.pwr_limits();
-                        let init_cap_mw = if stored_pl >= lim.min_mw {
-                            stored_pl.min(lim.max_mw)
-                        } else {
-                            facts.power_limit_mw
-                        };
                         nv_rs_hwmon_set_limits(
                             gpu_id,
-                            init_cap_mw,
+                            facts.power_limit_mw,
                             nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
                             nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
                         );

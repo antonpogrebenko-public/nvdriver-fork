@@ -1735,6 +1735,13 @@ impl PwrLimits {
             current
         }
     }
+
+    /// Cap from the stored operator slot. `stored_mw == 0` is unset and resolves to `default_mw`.
+    /// Any other stored value is an override and is clamped, including one equal to the static
+    /// board fallback (the GP102 rated 250 W), which is not an unset sentinel.
+    pub const fn resolve_stored(&self, stored_mw: u32) -> u32 {
+        self.retarget(stored_mw, stored_mw == 0)
+    }
 }
 
 pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {

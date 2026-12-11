@@ -10815,6 +10815,36 @@ fn gp102_gtx1080ti_power_limits_are_125_to_300_w_and_reject_out_of_range() {
     assert_eq!(requested_mw(&mut ti), 250_000);
     assert_eq!(enforced_mw(&mut ti), 250_000);
 }
+
+/// A stored 250 W override on a board whose VBIOS default is 220 W is the cap both RM facts
+/// and the Boost 3.0 governor enforce. 250 W is also the static GP102 fallback, so it must
+/// not be treated as "unset". An empty slot still resolves to the VBIOS default.
+#[test]
+fn gp102_stored_250w_on_220w_default_is_the_rm_and_governor_cap() {
+    use crate::gpu::gp10x_boost3::resolve_power_limit_mw;
+    use crate::rmapi::nvml_ctrl::{PwrLimits, GP102_GTX_1080_TI_PWR_LIMITS};
+
+    let limits = PwrLimits {
+        min_mw: 130_000,
+        default_mw: 220_000,
+        max_mw: 260_000,
+    };
+    let stored = GP102_GTX_1080_TI_PWR_LIMITS.default_mw;
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+    facts.set_vbios_pwr_limits(limits, false);
+    assert_eq!(facts.power_limit_mw, limits.default_mw);
+
+    let cap = limits.resolve_stored(stored);
+    facts.vbios_pwr_limits = Some(limits);
+    facts.power_limit_mw = cap;
+    let governor = resolve_power_limit_mw(limits.min_mw, limits.default_mw, limits.max_mw, stored)
+        .expect("250 W is inside this board's envelope");
+    assert_eq!(cap, 250_000);
+    assert_eq!(governor, 250_000);
+    assert_eq!(facts.power_limit_mw, governor);
+    assert_eq!(limits.resolve_stored(0), limits.default_mw);
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {
