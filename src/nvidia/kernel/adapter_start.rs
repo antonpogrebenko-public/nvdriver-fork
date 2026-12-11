@@ -2428,6 +2428,7 @@ fn park_legacy_runtime(
                 rc if rc < 0 => return Err(rc),
                 _ => return Ok(true),
             }
+            crate::gp102_events::recheck_parked_stall(pci);
             if let Some(clock) = clock.as_deref_mut() {
                 // The node mutex also protects the PRAMIN window used by RM and UVM.
                 // An ioctl can hold it while waiting for its clock request, so a

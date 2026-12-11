@@ -336,6 +336,111 @@ pub fn rearm_stall(
     true
 }
 
+/// Minimum interval between parked GR stall rechecks (`100 ms`, matching `STORM_WINDOW_NS`).
+pub const STALL_RECHECK_INTERVAL_NS: u64 = STORM_WINDOW_NS;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParkedStallState {
+    pub rearm: RearmState,
+    pub parked: bool,
+    pub deferred: bool,
+    pub pending: bool,
+    pub stall_off: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkedRecheck {
+    /// Not eligible (not parked, active/deferred service in flight, stopped, lost, storm-tripped,
+    /// or GR stall disabled).
+    Skipped,
+    /// Parked, but within [`STALL_RECHECK_INTERVAL_NS`] of the previous recheck.
+    RateLimited,
+    /// Checked `PMC_INTR_STALL` and the bit is still pending (or read `u32::MAX`); stays parked.
+    StillPending,
+    /// Checked `PMC_INTR_STALL`, found the bit clear, and re-enabled it.
+    Rearmed,
+}
+
+/// Whether a parked GR stall recheck is due given the previous check timestamp (`None` before the
+/// first check) and current monotonic time `now_ns`.
+pub const fn stall_recheck_due(last_ns: Option<u64>, now_ns: u64, interval_ns: u64) -> bool {
+    match last_ns {
+        None => true,
+        Some(last) => now_ns < last || now_ns - last >= interval_ns,
+    }
+}
+
+/// Rate-limited recheck of a parked GR stall source.
+///
+/// When parked with no active/deferred service in flight, the vector is on and not lost or
+/// storm-tripped (`tripped` or `stall_off`), and [`STALL_RECHECK_INTERVAL_NS`] has elapsed since
+/// `last_check_ns`:
+/// - records `now_ns` in `*last_check_ns`;
+/// - re-arms the GR stall bit via [`rearm_stall`] if `PMC_INTR_STALL` no longer shows it pending,
+///   calling `set_parked(false)` before enabling;
+/// - if `PMC_INTR_STALL` is still pending (or `u32::MAX`), leaves the bit parked;
+/// - if `stall_off` flipped `true` concurrently with the enable write, calls `set_parked(true)`
+///   and (unless `lost` or already cleared by `rearm_stall`) clears `owned_stall` again so the GR
+///   stall storm guard is never bypassed.
+pub fn recheck_parked_stall(
+    io: &mut impl Bar0,
+    owned_nonstall: u32,
+    owned_stall: u32,
+    last_check_ns: &mut Option<u64>,
+    now_ns: u64,
+    mut read_state: impl FnMut() -> ParkedStallState,
+    mut set_parked: impl FnMut(bool),
+) -> ParkedRecheck {
+    let before = read_state();
+    if owned_stall == 0
+        || !before.parked
+        || before.deferred
+        || before.pending
+        || before.stall_off
+        || !before.rearm.on
+        || before.rearm.tripped
+        || before.rearm.lost
+    {
+        return ParkedRecheck::Skipped;
+    }
+    if !stall_recheck_due(*last_check_ns, now_ns, STALL_RECHECK_INTERVAL_NS) {
+        return ParkedRecheck::RateLimited;
+    }
+    *last_check_ns = Some(now_ns);
+    let mut after = before;
+    let mut unparked = false;
+    let rearmed = rearm_stall(
+        io,
+        owned_nonstall,
+        owned_stall,
+        || {
+            after = read_state();
+            after.rearm
+        },
+        || {
+            unparked = true;
+            set_parked(false);
+        },
+    );
+    if !rearmed {
+        return ParkedRecheck::StillPending;
+    }
+    if !unparked {
+        return ParkedRecheck::Skipped;
+    }
+    if after.stall_off {
+        set_parked(true);
+        if !after.rearm.lost && !rearm_needs_clear(after.rearm) {
+            clear_owned(io, 0, owned_stall);
+        }
+        return ParkedRecheck::Skipped;
+    }
+    if !after.rearm.on || after.rearm.tripped || after.rearm.lost {
+        return ParkedRecheck::Skipped;
+    }
+    ParkedRecheck::Rearmed
+}
+
 #[cfg(test)]
 #[path = "gp102_nonstall_tests.rs"]
 mod tests;

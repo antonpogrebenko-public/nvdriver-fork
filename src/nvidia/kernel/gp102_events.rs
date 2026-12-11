@@ -90,7 +90,9 @@ struct Entry {
     stall_pending: AtomicBool,
     stall_deferred: AtomicBool,
     stall_parked: AtomicBool,
+    stall_rearm_busy: AtomicBool,
     stall_requeues: AtomicU32,
+    stall_recheck_ns: AtomicU64,
     stall_off: AtomicBool,
     stall_win_start: AtomicU64,
     stall_win_count: AtomicU32,
@@ -129,7 +131,9 @@ const EMPTY: UnsafeCell<Entry> = UnsafeCell::new(Entry {
     stall_pending: AtomicBool::new(false),
     stall_deferred: AtomicBool::new(false),
     stall_parked: AtomicBool::new(false),
+    stall_rearm_busy: AtomicBool::new(false),
     stall_requeues: AtomicU32::new(0),
+    stall_recheck_ns: AtomicU64::new(0),
     stall_off: AtomicBool::new(false),
     stall_win_start: AtomicU64::new(0),
     stall_win_count: AtomicU32::new(0),
@@ -151,6 +155,14 @@ static GP102: Table = Table([EMPTY; MAX_GP102]);
 
 fn sat(v: u64) -> u32 {
     u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+struct RearmGuard<'a>(&'a AtomicBool);
+
+impl Drop for RearmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Entry {
@@ -246,8 +258,9 @@ impl Entry {
     }
 
     /// After a service pass: re-enable the GR stall bit, or, while it is still pending, queue
-    /// another deferred pass (`retry`). Nothing else re-enables a parked bit until an unrelated
-    /// interrupt wakes the thread, and in stall-only mode nothing ever does.
+    /// another deferred pass (`retry`). Once deferred retries are exhausted the bit stays parked
+    /// until either another interrupt wakes `gp102_thread` or `recheck_parked_stall` observes it
+    /// clear from the runtime wake loop.
     fn settle_stall(&self) {
         if self.rearm_stall() {
             return;
@@ -264,9 +277,38 @@ impl Entry {
         }
     }
 
+    fn try_lock_rearm(&self) -> Option<RearmGuard<'_>> {
+        if self.stall_rearm_busy.swap(true, Ordering::Acquire) {
+            None
+        } else {
+            Some(RearmGuard(&self.stall_rearm_busy))
+        }
+    }
+
+    fn rearm_state(&self) -> ns::RearmState {
+        ns::RearmState {
+            on: self.on.load(Ordering::Acquire),
+            tripped: self.tripped.load(Ordering::Acquire),
+            lost: self.lost.load(Ordering::Acquire),
+        }
+    }
+
+    fn set_stall_parked(&self, parked: bool) {
+        self.stall_parked.store(parked, Ordering::Release);
+        if !parked {
+            self.stall_requeues.store(0, Ordering::Release);
+        }
+    }
+
     /// Re-enables a parked GR stall bit only once its PMC stall bit is clear.
     /// Returns `true` when the bit is not left pending-parked.
     fn rearm_stall(&self) -> bool {
+        if !self.stall_parked.load(Ordering::Acquire) || self.stall_off.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(_guard) = self.try_lock_rearm() else {
+            return !self.stall_parked.load(Ordering::Acquire);
+        };
         if !self.stall_parked.load(Ordering::Acquire) || self.stall_off.load(Ordering::Acquire) {
             return true;
         }
@@ -275,17 +317,44 @@ impl Entry {
             &mut io,
             self.owned_nonstall(),
             self.owned_stall(),
-            || {
-                let on = self.on.load(Ordering::Acquire);
-                let tripped = self.tripped.load(Ordering::Acquire);
-                let lost = self.lost.load(Ordering::Acquire);
-                ns::RearmState { on, tripped, lost }
-            },
-            || {
-                self.stall_parked.store(false, Ordering::Release);
-                self.stall_requeues.store(0, Ordering::Release);
-            },
+            || self.rearm_state(),
+            || self.set_stall_parked(false),
         )
+    }
+
+    fn recheck_parked_stall(&self) {
+        if !self.stall_parked.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(_guard) = self.try_lock_rearm() else {
+            return;
+        };
+        let prev = match self.stall_recheck_ns.load(Ordering::Relaxed) {
+            0 => None,
+            ts => Some(ts),
+        };
+        let mut last = prev;
+        let mut io = Io::new(self.pci());
+        let _ = ns::recheck_parked_stall(
+            &mut io,
+            self.owned_nonstall(),
+            self.owned_stall(),
+            &mut last,
+            ga10x_gsp::now_ns(),
+            || ns::ParkedStallState {
+                rearm: self.rearm_state(),
+                parked: self.stall_parked.load(Ordering::Acquire),
+                deferred: self.stall_deferred.load(Ordering::Acquire),
+                pending: self.stall_pending.load(Ordering::Acquire),
+                stall_off: self.stall_off.load(Ordering::Acquire),
+            },
+            |parked| self.set_stall_parked(parked),
+        );
+        if last != prev {
+            if let Some(ts) = last {
+                self.stall_recheck_ns.store(ts.max(1), Ordering::Relaxed);
+            }
+        }
     }
 
     fn post(&self) {
@@ -496,7 +565,9 @@ fn reset(e: &Entry) {
     e.stall_pending.store(false, Ordering::Relaxed);
     e.stall_deferred.store(false, Ordering::Relaxed);
     e.stall_parked.store(false, Ordering::Relaxed);
+    e.stall_rearm_busy.store(false, Ordering::Relaxed);
     e.stall_requeues.store(0, Ordering::Relaxed);
+    e.stall_recheck_ns.store(0, Ordering::Relaxed);
     e.stall_off.store(false, Ordering::Relaxed);
     e.stall_win_start.store(0, Ordering::Relaxed);
     e.stall_win_count.store(0, Ordering::Relaxed);
@@ -693,6 +764,18 @@ fn stopped(pci: *mut c_void) -> Option<&'static Entry> {
 /// Whether `release_stopped` has a slot to free for this GPU.
 pub(crate) fn awaits_release(pci: *mut c_void) -> bool {
     stopped(pci).is_some()
+}
+
+/// Rate-limited recheck of a parked GR stall source, called from the runtime kthread wake loop
+/// (`park_legacy_runtime`). In stall-only mode no unrelated interrupt wakes `gp102_thread`, so a
+/// source parked after exhausted deferred retries would otherwise stay masked after clearing.
+pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    if let Some(e) = find(pci) {
+        e.recheck_parked_stall();
+    }
 }
 
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
