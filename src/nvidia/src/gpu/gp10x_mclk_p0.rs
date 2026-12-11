@@ -1406,6 +1406,82 @@ where
     }
 }
 
+/// How `Session::stop` should shut down the PMU after the GP102 runtime-clock teardown tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeardownStop {
+    /// VFE was deactivated over the healthy transport; `Session::stop` may detach cleanly.
+    Detach,
+    /// The transport failed or could not retire a reply, and hardware readback confirmed
+    /// saved clocks, VID, and safe P8 MCLK; `Session::stop` must reset the Falcon.
+    ResetOnStop,
+}
+
+/// Transport liveness observed around the GP102 teardown tail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportStatus {
+    pub failed: bool,
+    pub unretired_reply: bool,
+}
+
+impl TransportStatus {
+    pub const fn unusable(self) -> bool {
+        self.failed || self.unretired_reply
+    }
+}
+
+/// Finishes GP102 runtime-clock teardown after `restore` (or a `Restored` last resort).
+///
+/// Mirrors the GP107 stop path while requiring safe-MCLK readback alongside saved clocks
+/// and VID before choosing a Falcon reset:
+/// - If `restored` failed on a healthy transport, returns that error without touching VFE
+///   or resetting the Falcon.
+/// - If `restored` failed on an unusable transport (failed or unretired reply), skips VFE
+///   and verifies saved clocks, VID, and safe P8 MCLK by readback; succeeds with
+///   [`TeardownStop::ResetOnStop`] only when readback passes.
+/// - If `restored` succeeded and the transport has already failed (e.g. default-clock PMU
+///   death where `restore` issued no RPC), skips the poisoned VFE RPC, verifies saved
+///   clocks, VID, and safe P8 MCLK by readback, and succeeds with
+///   [`TeardownStop::ResetOnStop`] only when readback passes.
+/// - Otherwise disables VFE. On success returns [`TeardownStop::Detach`]. On failure with
+///   an unusable transport, verifies readback and returns [`TeardownStop::ResetOnStop`]
+///   only when readback passes; on failure with a healthy transport, returns that error.
+pub fn finish_gp102_teardown<Ctx, TransportState, DisableVfe, VerifyReadback>(
+    ctx: &mut Ctx,
+    restored: Result<(), NvStatus>,
+    mut transport_state: TransportState,
+    disable_vfe: DisableVfe,
+    verify_readback: VerifyReadback,
+) -> Result<TeardownStop, NvStatus>
+where
+    TransportState: FnMut(&Ctx) -> TransportStatus,
+    DisableVfe: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
+    VerifyReadback: FnOnce(&mut Ctx) -> Result<(), NvStatus>,
+{
+    let before = transport_state(ctx);
+    if let Err(status) = restored {
+        if !before.unusable() {
+            return Err(status);
+        }
+        verify_readback(ctx)?;
+        return Ok(TeardownStop::ResetOnStop);
+    }
+    if before.failed {
+        verify_readback(ctx)?;
+        return Ok(TeardownStop::ResetOnStop);
+    }
+    match disable_vfe(ctx) {
+        Ok(()) => Ok(TeardownStop::Detach),
+        Err(status) => {
+            if transport_state(ctx).unusable() {
+                verify_readback(ctx)?;
+                Ok(TeardownStop::ResetOnStop)
+            } else {
+                Err(status)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2522,5 +2598,298 @@ mod tests {
         assert_eq!(res, Ok(()));
         assert!(!failed && !clock_changed && !voltage_changed && !raised);
         assert_eq!(&events[..n], &["mclk", "core", "voltage"]);
+    }
+
+    #[test]
+    fn gp102_teardown_resets_falcon_after_default_clock_pmu_death_when_readback_passes() {
+        let mut mclk_restore_failed = false;
+        let mut clock_changed = false;
+        let mut voltage_changed = false;
+        let mut raised = false;
+        assert!(failed_at_default_clocks(DefaultClockState {
+            transport_failed: true,
+            clock_changed,
+            voltage_changed,
+            mclk_p0_active: false,
+            mclk_restore_failed,
+        }));
+
+        // Default-clock PMU death: restore succeeds without issuing any PMU request.
+        let mut restore_calls = 0u32;
+        let restored = restore_mclk_clock_and_voltage(
+            &mut restore_calls,
+            true,
+            RestoreFlags {
+                mclk_restore_failed: &mut mclk_restore_failed,
+                mclk_p0_active: false,
+                clock_changed: &mut clock_changed,
+                voltage_changed: &mut voltage_changed,
+                raised: &mut raised,
+            },
+            |c| {
+                *c += 1;
+                Err(NvStatus(0x40))
+            },
+            |c| {
+                *c += 1;
+                Err(NvStatus(0x40))
+            },
+            |c| {
+                *c += 1;
+                Err(NvStatus(0x40))
+            },
+        );
+        assert_eq!(restored, Ok(()));
+        assert_eq!(restore_calls, 0);
+        assert!(!mclk_restore_failed);
+
+        // Passing readback (clocks, VID, safe P8 MCLK) reaches ResetOnStop without calling
+        // set_vfe_active(false) on the poisoned FBQ.
+        let mut events = [""; 4];
+        let mut n = 0usize;
+        let mut status = TransportStatus {
+            failed: true,
+            unretired_reply: false,
+        };
+        let stop = finish_gp102_teardown(
+            &mut (&mut events, &mut n, &mut status),
+            restored,
+            |(_, _, st)| **st,
+            |(ev, len, _)| {
+                ev[**len] = "vfe";
+                **len += 1;
+                Err(NvStatus(0x40))
+            },
+            |(ev, len, _)| {
+                ev[**len] = "readback";
+                **len += 1;
+                assert!(mclk_reads_p8(1, 0x0004_3b01, 0x0667_1000));
+                Ok(())
+            },
+        );
+        assert_eq!(stop, Ok(TeardownStop::ResetOnStop));
+        assert_eq!(&events[..n], &["readback"]);
+
+        // A failed readback (e.g. MCLK not at P8, FLL/VID mismatch, or BAR0 I/O error)
+        // must never be bypassed.
+        for readback_err in [NvStatus(0x40), NvStatus(0xffff)] {
+            let mut n = 0usize;
+            let stop = finish_gp102_teardown(
+                &mut (&mut events, &mut n, &mut status),
+                Ok(()),
+                |(_, _, st)| **st,
+                |(ev, len, _)| {
+                    ev[**len] = "vfe";
+                    **len += 1;
+                    Err(NvStatus(0x40))
+                },
+                |(ev, len, _)| {
+                    ev[**len] = "readback";
+                    **len += 1;
+                    Err(readback_err)
+                },
+            );
+            assert_eq!(stop, Err(readback_err));
+            assert_eq!(&events[..n], &["readback"]);
+        }
+    }
+
+    #[test]
+    fn gp102_teardown_mirrors_gp107_for_vfe_and_restore_failures() {
+        let mut events = [""; 4];
+
+        // Healthy transport: VFE disable succeeds -> clean detach, no extra readback.
+        let mut n = 0usize;
+        let mut st = TransportStatus::default();
+        let stop = finish_gp102_teardown(
+            &mut (&mut events, &mut n, &mut st),
+            Ok(()),
+            |(_, _, st)| **st,
+            |(ev, len, _)| {
+                ev[**len] = "vfe";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len, _)| {
+                ev[**len] = "readback";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stop, Ok(TeardownStop::Detach));
+        assert_eq!(&events[..n], &["vfe"]);
+
+        // VFE disable poisons transport or leaves an unretired reply -> readback decides.
+        for after in [
+            TransportStatus {
+                failed: true,
+                unretired_reply: false,
+            },
+            TransportStatus {
+                failed: false,
+                unretired_reply: true,
+            },
+        ] {
+            let mut n = 0usize;
+            let mut st = TransportStatus::default();
+            let stop = finish_gp102_teardown(
+                &mut (&mut events, &mut n, &mut st),
+                Ok(()),
+                |(_, _, st)| **st,
+                |(ev, len, st)| {
+                    ev[**len] = "vfe";
+                    **len += 1;
+                    **st = after;
+                    Err(NvStatus(0x65))
+                },
+                |(ev, len, _)| {
+                    ev[**len] = "readback";
+                    **len += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(stop, Ok(TeardownStop::ResetOnStop));
+            assert_eq!(&events[..n], &["vfe", "readback"]);
+
+            let mut n = 0usize;
+            let mut st = TransportStatus::default();
+            let stop = finish_gp102_teardown(
+                &mut (&mut events, &mut n, &mut st),
+                Ok(()),
+                |(_, _, st)| **st,
+                |(ev, len, st)| {
+                    ev[**len] = "vfe";
+                    **len += 1;
+                    **st = after;
+                    Err(NvStatus(0x65))
+                },
+                |(ev, len, _)| {
+                    ev[**len] = "readback";
+                    **len += 1;
+                    Err(NvStatus(0x40))
+                },
+            );
+            assert_eq!(stop, Err(NvStatus(0x40)));
+            assert_eq!(&events[..n], &["vfe", "readback"]);
+        }
+
+        // VFE disable fails over a healthy transport -> error propagates, no readback.
+        let mut n = 0usize;
+        let mut st = TransportStatus::default();
+        let stop = finish_gp102_teardown(
+            &mut (&mut events, &mut n, &mut st),
+            Ok(()),
+            |(_, _, st)| **st,
+            |(ev, len, _)| {
+                ev[**len] = "vfe";
+                **len += 1;
+                Err(NvStatus(0x22))
+            },
+            |(ev, len, _)| {
+                ev[**len] = "readback";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stop, Err(NvStatus(0x22)));
+        assert_eq!(&events[..n], &["vfe"]);
+
+        // Restore failed on a healthy transport -> error propagates, no VFE or readback.
+        let mut n = 0usize;
+        let mut st = TransportStatus::default();
+        let stop = finish_gp102_teardown(
+            &mut (&mut events, &mut n, &mut st),
+            Err(NvStatus(0x65)),
+            |(_, _, st)| **st,
+            |(ev, len, _)| {
+                ev[**len] = "vfe";
+                **len += 1;
+                Ok(())
+            },
+            |(ev, len, _)| {
+                ev[**len] = "readback";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stop, Err(NvStatus(0x65)));
+        assert_eq!(n, 0);
+
+        // Restore failed on an unusable transport (lost reply) -> skips VFE, readback decides.
+        for before in [
+            TransportStatus {
+                failed: true,
+                unretired_reply: false,
+            },
+            TransportStatus {
+                failed: false,
+                unretired_reply: true,
+            },
+        ] {
+            let mut n = 0usize;
+            let mut st = before;
+            let stop = finish_gp102_teardown(
+                &mut (&mut events, &mut n, &mut st),
+                Err(NvStatus(0x65)),
+                |(_, _, st)| **st,
+                |(ev, len, _)| {
+                    ev[**len] = "vfe";
+                    **len += 1;
+                    Ok(())
+                },
+                |(ev, len, _)| {
+                    ev[**len] = "readback";
+                    **len += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(stop, Ok(TeardownStop::ResetOnStop));
+            assert_eq!(&events[..n], &["readback"]);
+
+            let mut n = 0usize;
+            let mut st = before;
+            let stop = finish_gp102_teardown(
+                &mut (&mut events, &mut n, &mut st),
+                Err(NvStatus(0x65)),
+                |(_, _, st)| **st,
+                |(ev, len, _)| {
+                    ev[**len] = "vfe";
+                    **len += 1;
+                    Ok(())
+                },
+                |(ev, len, _)| {
+                    ev[**len] = "readback";
+                    **len += 1;
+                    Err(NvStatus(0x40))
+                },
+            );
+            assert_eq!(stop, Err(NvStatus(0x40)));
+            assert_eq!(&events[..n], &["readback"]);
+        }
+
+        // Unretired reply (not failed) after successful restore still lets VFE retire cleanly.
+        let mut n = 0usize;
+        let mut st = TransportStatus {
+            failed: false,
+            unretired_reply: true,
+        };
+        let stop = finish_gp102_teardown(
+            &mut (&mut events, &mut n, &mut st),
+            Ok(()),
+            |(_, _, st)| **st,
+            |(ev, len, st)| {
+                ev[**len] = "vfe";
+                **len += 1;
+                st.unretired_reply = false;
+                Ok(())
+            },
+            |(ev, len, _)| {
+                ev[**len] = "readback";
+                **len += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(stop, Ok(TeardownStop::Detach));
+        assert_eq!(&events[..n], &["vfe"]);
     }
 }

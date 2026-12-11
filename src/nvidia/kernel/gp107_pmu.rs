@@ -1230,13 +1230,7 @@ impl Session {
                 }
                 // A lost reply may follow a completed transition. Confirm the
                 // FLL requests and regulator without issuing another PMU command.
-                BoardGroups::verify_fll(&mut io, hardware.fll.bytes(), hardware.baseline.clocks, false)
-                    .map_err(errno)?;
-                let uv = hardware.baseline.rail.target_uv;
-                let duty = hardware.vid.expected_duty(uv).map_err(errno)?;
-                if BoardGroups::read_vid(&mut io, &hardware.vid).map_err(errno)? != (duty, uv) {
-                    return Err(errno(INVALID_STATE));
-                }
+                hardware.verify_baseline_readback(&mut io).map_err(errno)?;
                 self.reset_on_stop = true;
                 return Ok(());
             }
@@ -1247,23 +1241,40 @@ impl Session {
             }
             return Ok(());
         }
-        let latched_before = clock.data().hardware.mclk_restore_failed;
-        let restored = clock.data().hardware.restore(&mut io, &mut self.transport);
-        clock.data().hardware.report_new_mclk_latch(io.aperture.guard.pci_token(), latched_before);
-        if clock.data().hardware.mclk_restore_failed {
+        let hardware = &mut clock.data().hardware;
+        let latched_before = hardware.mclk_restore_failed;
+        let restored = hardware.restore(&mut io, &mut self.transport);
+        hardware.report_new_mclk_latch(io.aperture.guard.pci_token(), latched_before);
+        let restored = if hardware.mclk_restore_failed {
             // Nothing after this lowers the rail: without a last resort the next owner of
             // the GPU inherits boost voltage and possibly DRAM at P0.
-            let outcome = clock.data().hardware
+            let outcome = hardware
                 .teardown_last_resort(&mut io, &mut self.transport, latched_before);
             io.note(0x4c47_01f0, outcome.note());
             if outcome != gp10x_mclk_p0::TeardownOutcome::Restored {
                 // DRAM is not shown at P8: leave VFE running with the clocks and the rail.
                 return restored.and(Err(INVALID_STATE)).map_err(errno);
             }
-            return BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).map_err(errno);
+            Ok(())
+        } else {
+            restored
+        };
+        let mut ctx = (&mut io, &mut self.transport, &*hardware);
+        let stop = gp10x_mclk_p0::finish_gp102_teardown(
+            &mut ctx,
+            restored,
+            |(_, transport, _)| gp10x_mclk_p0::TransportStatus {
+                failed: transport.has_failed(),
+                unretired_reply: transport.has_unretired_reply(),
+            },
+            |(io, transport, _)| BoardGroups::set_vfe_active(io, transport, false),
+            |(io, _, hardware)| hardware.verify_baseline_readback(io),
+        )
+        .map_err(errno)?;
+        if stop == gp10x_mclk_p0::TeardownStop::ResetOnStop {
+            self.reset_on_stop = true;
         }
-        let disabled = BoardGroups::set_vfe_active(&mut io, &mut self.transport, false);
-        restored.and(disabled).map_err(errno)
+        Ok(())
     }
 
     pub(super) fn failed_at_default_clocks(&self, clock: &mut RuntimeClock) -> bool {
@@ -1824,18 +1835,7 @@ impl ClockHardware {
             |(io, transport, seq_buf, _, mclk_active_flag)| {
                 Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
             },
-            |(io, _, _, _, _)| {
-                let (Ok(mux_f0), Ok(ref_coeff), Ok(ref_sdm)) = (
-                    io.register(0x0013_73f0),
-                    io.register(0x0013_2024),
-                    io.register(0x0013_2034),
-                ) else {
-                    return false;
-                };
-                io.note(0x4c47_01f1, mux_f0);
-                io.note(0x4c47_01f2, ref_coeff);
-                gp10x_mclk_p0::mclk_reads_p8(mux_f0, ref_coeff, ref_sdm)
-            },
+            |(io, _, _, _, _)| Self::read_mclk_p8_status(io, true).is_ok(),
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
@@ -1847,6 +1847,38 @@ impl ClockHardware {
                 BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, packet_buf)
             },
         )
+    }
+
+    #[inline(never)]
+    fn read_mclk_p8_status(io: &mut PmuIo<'_, '_>, record_notes: bool) -> Result<(), NvStatus> {
+        let mux_f0 = io.register(0x0013_73f0)?;
+        let ref_coeff = io.register(0x0013_2024)?;
+        let ref_sdm = io.register(0x0013_2034)?;
+        if record_notes {
+            io.note(0x4c47_01f1, mux_f0);
+            io.note(0x4c47_01f2, ref_coeff);
+        }
+        if gp10x_mclk_p0::mclk_reads_p8(mux_f0, ref_coeff, ref_sdm) {
+            Ok(())
+        } else {
+            Err(INVALID_STATE)
+        }
+    }
+
+    /// Confirms saved FLL requests, regulator VID, and (on GP102) safe P8 MCLK by BAR0
+    /// readback without issuing any PMU command.
+    #[inline(never)]
+    fn verify_baseline_readback(&self, io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)?;
+        let uv = self.baseline.rail.target_uv;
+        let duty = self.vid.expected_duty(uv)?;
+        if BoardGroups::read_vid(io, &self.vid)? != (duty, uv) {
+            return Err(INVALID_STATE);
+        }
+        if self.gp102 {
+            Self::read_mclk_p8_status(io, false)?;
+        }
+        Ok(())
     }
 
     #[inline(never)]
