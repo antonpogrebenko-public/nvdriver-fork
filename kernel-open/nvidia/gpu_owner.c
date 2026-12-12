@@ -266,6 +266,52 @@ u32 nv_rs_gp10x_mclk_p0_gen(void)
     smp_rmb();
     return gen;
 }
+static unsigned int gp10x_fan_pmu = 0;
+module_param(gp10x_fan_pmu, uint, 0644);
+MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12); read when the PMU starts with the runtime, so a change applies at the next runtime start");
+u32 nv_rs_gp10x_fan_pmu(void) { return READ_ONCE(gp10x_fan_pmu); }
+static char gp10x_fan_curve[128] = "";
+module_param_string(gp10x_fan_curve, gp10x_fan_curve, sizeof(gp10x_fan_curve), 0644);
+MODULE_PARM_DESC(gp10x_fan_curve, "Optional GP102 custom PMU fan curve as comma-separated temp_c:pwm_pct points, e.g. '50:30,65:50,75:70,82:100' (2..8 monotonic points, merged as max(VBIOS, custom) and clamped to VBIOS PWM bounds; active with gp10x_fan_pmu=1 or 2; default empty=VBIOS curve); read when the PMU starts with the runtime, so a change applies at the next runtime start");
+size_t nv_rs_gp10x_fan_curve_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || cap == 0)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(gp10x_fan_curve, sizeof(gp10x_fan_curve));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gp10x_fan_curve[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+static char gp10x_fan_curve_map[384] = "";
+module_param_string(gp10x_fan_curve_map, gp10x_fan_curve_map, sizeof(gp10x_fan_curve_map), 0644);
+MODULE_PARM_DESC(gp10x_fan_curve_map, "Optional per-PCI-BDF GP102 custom fan curve overrides separated by ';', e.g. '0000:01:00.0=50:30,65:50,75:70,82:100;02:00.0=off' (use 'off' or 'vbios' to keep VBIOS curve; absent entry uses gp10x_fan_curve); read when the PMU starts with the runtime, so a change applies at the next runtime start");
+size_t nv_rs_gp10x_fan_curve_map_copy(u8 *out, size_t cap)
+{
+    size_t n, i;
+    if (!out || cap == 0)
+        return 0;
+    kernel_param_lock(THIS_MODULE);
+    n = strnlen(gp10x_fan_curve_map, sizeof(gp10x_fan_curve_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gp10x_fan_curve_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    return n;
+}
+static unsigned int gp10x_thermal_trip_c = 0;
+module_param(gp10x_thermal_trip_c, uint, 0644);
+MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; 30..90 accepted, e.g. 60 for idle testing; any other value is ignored and the default applies). After a trip, memory P0 is denied until the die has cooled for 30 s and then returns at the next boost acquisition, not during the running one");
+u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
@@ -1694,6 +1740,121 @@ void nv_rs_open_trace(const char *where)
     if (!READ_ONCE(open_trace))
         return;
     pr_info("nvidia_rs: open-trace: %s\n", where);
+}
+static const char *nv_rs_fan_curve_reason_str(u32 reason)
+{
+    switch (reason) {
+    case 1: return "empty curve";
+    case 2: return "need at least 2 temp:pct points";
+    case 3: return "too many points (max 8)";
+    case 4: return "malformed temp:pct point";
+    case 5: return "temperature out of range (0..105 C)";
+    case 6: return "temperatures must be strictly increasing";
+    case 7: return "PWM percent out of range (0..100)";
+    case 8: return "PWM percent must be non-decreasing";
+    default: return "invalid curve";
+    }
+}
+void nv_rs_fan_curve_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 reason,
+                                 const u8 *raw, size_t len)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    char safe[129];
+    size_t i, n;
+
+    if (!dev)
+        return;
+    n = raw ? (len < 128 ? len : 128) : 0;
+    for (i = 0; i < n; i++) {
+        u8 c = raw[i];
+        safe[i] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+    }
+    safe[n] = '\0';
+    dev_warn(dev,
+             "gp10x_fan_curve: rejecting invalid curve from %s ('%s'): %s; falling back to VBIOS curve\n",
+             from_map ? "gp10x_fan_curve_map" : "gp10x_fan_curve",
+             safe, nv_rs_fan_curve_reason_str(reason));
+}
+void nv_rs_fan_curve_map_warn_log(struct nv_rs_pci *pci, const u8 *raw, size_t len)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    char safe[129];
+    size_t i, n;
+
+    if (!dev)
+        return;
+    n = raw ? (len < 128 ? len : 128) : 0;
+    for (i = 0; i < n; i++) {
+        u8 c = raw[i];
+        safe[i] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+    }
+    safe[n] = '\0';
+    dev_warn(dev,
+             "gp10x_fan_curve_map: ignoring malformed BDF entry '%s'\n",
+             safe);
+}
+void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
+                                   const struct nv_rs_fan_curve_info *info)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    char pts[96];
+    int pos = 0;
+    unsigned int i, count, tj_abs;
+    const char *sign;
+
+    if (!dev || !info)
+        return;
+    BUILD_BUG_ON(sizeof(struct nv_rs_fan_curve_info) != 44);
+    pts[0] = '\0';
+    count = info->sample_count;
+    if (count > NV_RS_FAN_CURVE_SAMPLES)
+        count = NV_RS_FAN_CURVE_SAMPLES;
+    for (i = 0; i < count; i++) {
+        pos += scnprintf(pts + pos, sizeof(pts) - (size_t)pos, "%s%u:%u",
+                         i ? "," : "", info->sample_temps[i], info->sample_pwms[i]);
+    }
+    sign = info->tj_mid_c10 < 0 ? "-" : "";
+    tj_abs = info->tj_mid_c10 < 0
+                 ? (unsigned int)(-(long long)info->tj_mid_c10)
+                 : (unsigned int)info->tj_mid_c10;
+    dev_info(dev,
+             "gp10x_fan effective curve (%s): mode=%s pwm=[%u..%u]%% rpm=[%u..%u] pivot=%s%u.%uC:%u%%(%urpm) slope0=%u.%02u%%/C slope1=%u.%02u%%/C points(C:%%)=%s\n",
+             dry_run ? "dry-run" : "live",
+             info->is_custom ? "custom" : "vbios",
+             info->pwm_min_pct, info->pwm_max_pct,
+             info->rpm_min, info->rpm_max,
+             sign, tj_abs / 10u, tj_abs % 10u,
+             info->pwm_mid_pct, info->rpm_mid,
+             info->pwm_slope0_c100 / 100u, info->pwm_slope0_c100 % 100u,
+             info->pwm_slope1_c100 / 100u, info->pwm_slope1_c100 % 100u,
+             pts);
+}
+void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
+                           u8 class_id, u32 surface_offset, const u8 *data, size_t len)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    size_t nonzero_len = len;
+    size_t off;
+
+    if (!dev || !data)
+        return;
+
+    while (nonzero_len > 0 && data[nonzero_len - 1] == 0)
+        nonzero_len--;
+
+    dev_info(dev,
+             "gp10x_fan dry-run (unit 0x12 skipped): pci=0x%08x pwm_cfg0=0x%08x therm_ref=0x%08x class=0x%02x surface=0x%06x bytes=0x%zx nonzero=0x%zx\n",
+             pci_id, pwm_cfg0, therm_ref, class_id, surface_offset, len, nonzero_len);
+
+    for (off = 0; off < nonzero_len; off += 16) {
+        size_t chunk = (len - off < 16) ? (len - off) : 16;
+        dev_info(dev, "gp10x_fan 0x%02x +%04zx: %*ph\n",
+                 class_id, off, (int)chunk, data + off);
+    }
+    if (off < len) {
+        dev_info(dev, "gp10x_fan 0x%02x +%04zx..+%04zx: all zero\n",
+                 class_id, off, len);
+    }
 }
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {

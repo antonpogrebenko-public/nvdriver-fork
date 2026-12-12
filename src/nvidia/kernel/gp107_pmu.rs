@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_mclk_p0, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -102,6 +102,17 @@ unsafe extern "C" {
     fn nv_rs_gp10x_mclk_p0() -> u32;
     fn nv_rs_gp10x_mclk_p0_gen() -> u32;
     fn nv_rs_gp10x_mclk_latch_log(pci: *mut core::ffi::c_void);
+    fn nv_rs_gp10x_fan_pmu() -> u32;
+    fn nv_rs_fan_dry_run_log(
+        pci: *mut c_void, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8,
+        surface_offset: u32, data: *const u8, len: usize,
+    );
+    fn nv_rs_fan_curve_effective_log(
+        pci: *mut c_void,
+        dry_run: bool,
+        info: *const gp10x_fan::FanCurveInfo,
+    );
+    fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
 }
 
@@ -272,6 +283,8 @@ struct ClockHardware {
     mclk_touched: bool,
     mclk_scope_checked: bool,
     mclk_supported: bool,
+    thermal_guard: gp10x_mclk_p0::ThermalGuard,
+    thermal_last_sample_ns: u64,
 }
 
 struct ClockGroup {
@@ -565,10 +578,158 @@ impl BoardGroups {
     }
 
     #[inline(never)]
+    fn try_load_fan(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        rom: &[u8],
+        dry_run: bool,
+        fan_loaded: &mut bool,
+    ) -> Result<bool, NvStatus> {
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        let pwm_cfg0 = io.register(gp10x_fan::PWM_CONFIG_REG)?;
+        let therm_ref = io.register(gp10x_fan::THERM_REF_REG)?;
+        let mut tables = match gp10x_fan::FanTables::from_rom(rom, pci_id, pwm_cfg0, therm_ref) {
+            Ok(tables) => tables,
+            Err(reason) => {
+                io.note(0x4c47_0220, reason as u32);
+                return Ok(false);
+            }
+        };
+        let pci = io.aperture.guard.pci_token();
+        let applied_curve = match crate::adapter_start::effective_gp10x_fan_curve(pci) {
+            // Refused for a VBIOS policy with a knot above the fit horizon: the VBIOS curve
+            // is uploaded and reported as such.
+            Ok(Some(curve)) if !tables.apply_custom_curve(&curve) => {
+                io.note(0x4c47_0234, 0);
+                None
+            }
+            Ok(Some(curve)) => {
+                let eff = tables.effective_curve();
+                let tj_mid_c = ((eff.tj_mid_24_8 + 128) >> 8).clamp(0, 255) as u32;
+                let mid_pct = eff.eval_pwm_pct(tj_mid_c as u8);
+                io.note(
+                    0x4c47_0228,
+                    (u32::from(eff.pwm_min_pct) << 16) | (tj_mid_c << 8) | u32::from(mid_pct),
+                );
+                Some(curve)
+            }
+            Ok(None) => None,
+            Err((err, from_map)) => {
+                io.note(0x4c47_0227, (err as u32) | if from_map { 0x100 } else { 0 });
+                None
+            }
+        };
+        let mut info = gp10x_fan::FanCurveInfo::zeroed();
+        tables.effective_curve().fill_summary_info(applied_curve.as_ref(), &mut info);
+        let info = &info;
+        io.log_fan_curve_effective(dry_run, info);
+
+        let mut cooler = ImageBuffer::allocate(gp10x_fan::COOLER_GROUP_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        let mut policy = ImageBuffer::allocate(gp10x_fan::POLICY_GROUP_BYTES)
+            .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
+        tables.serialize_cooler(cooler.bytes_mut())?;
+        tables.serialize_policy(policy.bytes_mut())?;
+
+        if dry_run {
+            io.log_fan_dry_run(
+                pci_id,
+                pwm_cfg0,
+                therm_ref,
+                gp10x_fan::CLASS_COOLER,
+                gp10x_fan::COOLER_SURFACE_OFFSET,
+                cooler.bytes(),
+            );
+            io.log_fan_dry_run(
+                pci_id,
+                pwm_cfg0,
+                therm_ref,
+                gp10x_fan::CLASS_POLICY,
+                gp10x_fan::POLICY_SURFACE_OFFSET,
+                policy.bytes(),
+            );
+            return Ok(false);
+        }
+
+        if let Err(status) = Self::upload_group(
+            io,
+            transport,
+            gp10x_fan::UNIT_FAN,
+            gp10x_fan::CLASS_COOLER,
+            gp10x_fan::COOLER_SURFACE_OFFSET,
+            gp10x_fan::COOLER_SCRATCH_BYTES,
+            cooler.bytes(),
+            0x4c47_0221,
+        ) {
+            return if transport.has_failed() { Err(status) } else { Ok(false) };
+        }
+        if let Err(status) = Self::upload_group(
+            io,
+            transport,
+            gp10x_fan::UNIT_FAN,
+            gp10x_fan::CLASS_POLICY,
+            gp10x_fan::POLICY_SURFACE_OFFSET,
+            gp10x_fan::POLICY_SCRATCH_BYTES,
+            policy.bytes(),
+            0x4c47_0222,
+        ) {
+            return if transport.has_failed() { Err(status) } else { Ok(false) };
+        }
+        let mut load_rpc = gp10x_fan::build_load_rpc(true);
+        let executed = transport.execute_on(io, pmu_fbq::Queue::Low, &mut load_rpc);
+        if let Ok(status) = executed {
+            io.note(0x4c47_0223, status.0);
+        }
+        // A submitted LOAD whose reply retired before `execute_on` failed (IRQ
+        // clear) leaves no transport failure flag. Record it before returning
+        // so `release_fan` unloads the policy or stop resets the Falcon.
+        // The hwmon summary is published only for an acknowledged OK reply.
+        let mut accounting = gp10x_fan::FanLoadAccounting {
+            fan_loaded: *fan_loaded,
+            reset_on_stop: false,
+        };
+        let publish = accounting.after_load(
+            executed,
+            transport.last_execute_published(),
+            transport.has_failed(),
+        );
+        *fan_loaded = accounting.fan_loaded;
+        if let Ok(true) = publish {
+            crate::rmapi_node::gp10x_publish_fan_curve(pci, Some(info));
+        }
+        publish
+    }
+
+    /// Unloads the fan policy. The hwmon summary is cleared only once the PMU has
+    /// acknowledged the unload: until then the uploaded curve may still be running.
+    fn unload_fan(
+        io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        let mut unload_rpc = gp10x_fan::build_load_rpc(false);
+        let status = transport.execute_on(io, pmu_fbq::Queue::Low, &mut unload_rpc)?;
+        io.note(0x4c47_0224, status.0);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
+        Ok(())
+    }
+
+    fn note_fan_pwm(io: &mut PmuIo<'_, '_>, note_div: u32, note_duty: u32) {
+        if let Ok(div) = io.register(gp10x_fan::PWM_CONFIG_REG) {
+            io.note(note_div, div);
+        }
+        if let Ok(duty) = io.register(0x10_eb14) {
+            io.note(note_duty, duty);
+        }
+    }
+
+    #[inline(never)]
     fn load_tables(
         &self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
+        fan_loaded: &mut bool,
     ) -> Result<ClockTables<'_>, NvStatus> {
         let clock = &self.clock;
         let mut rest = clock.groups.bytes();
@@ -600,6 +761,17 @@ impl BoardGroups {
                 payload,
                 0x4c47_019f + index as u32,
             )?;
+        }
+        let fan_mode = if self.gp102 { gp10x_fan::FanPmuMode::from_param(unsafe { nv_rs_gp10x_fan_pmu() }) } else { gp10x_fan::FanPmuMode::Off };
+        if fan_mode != gp10x_fan::FanPmuMode::Off {
+            let loaded = Self::try_load_fan(
+                io,
+                transport,
+                clock.rom.bytes(),
+                fan_mode == gp10x_fan::FanPmuMode::DryRun,
+                fan_loaded,
+            )?;
+            *fan_loaded = loaded;
         }
         let mut fll = None;
         let mut vf_points = None;
@@ -1028,6 +1200,7 @@ pub(super) struct Session {
     transport: pmu_fbq::Transport,
     gating: [u32; GATING_REGISTERS.len()],
     reset_on_stop: bool,
+    fan_loaded: bool,
 }
 
 pub(super) struct SessionStorage(ImageBuffer);
@@ -1068,6 +1241,7 @@ impl Session {
             transport: pmu_fbq::Transport::for_gp107(),
             gating: [0; GATING_REGISTERS.len()],
             reset_on_stop: false,
+            fan_loaded: false,
         }
     }
 
@@ -1126,10 +1300,12 @@ impl Session {
             .map_err(|status| StartError::Init(errno(status)))?;
         let mut vfe_touched = false;
         let result =
-            Self::configure_runtime_clock(&mut io, &mut self.transport, board, &mut vfe_touched);
+            Self::configure_runtime_clock(&mut io, &mut self.transport, board, &mut vfe_touched, &mut self.fan_loaded);
         match result {
             Ok(clock) => Ok(clock),
             Err(error) => {
+                // A policy the PMU did not release stays recorded; `stop` finishes the job.
+                self.release_fan(&mut io);
                 let cleanup = if vfe_touched && !self.transport.has_failed() {
                     BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
                 } else {
@@ -1162,8 +1338,9 @@ impl Session {
         transport: &mut pmu_fbq::Transport,
         board: &BoardGroups,
         vfe_touched: &mut bool,
+        fan_loaded: &mut bool,
     ) -> Result<RuntimeClock, i32> {
-        let tables = board.load_tables(io, transport).map_err(errno)?;
+        let tables = board.load_tables(io, transport, fan_loaded).map_err(errno)?;
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
         gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
         *vfe_touched = true;
@@ -1206,7 +1383,16 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target(), board.gp102)
+        let thermal_hard_latched = board.gp102 && io.aperture.guard.gp10x_thermal_hard_latched();
+        RuntimeClock::allocate(
+            tables.fll,
+            vid,
+            baseline,
+            point,
+            levels.highest_target(),
+            board.gp102,
+            thermal_hard_latched,
+        )
     }
 
     #[inline(never)]
@@ -1295,7 +1481,9 @@ impl Session {
     /// by the worker like any other unrecoverable rollback.
     pub(super) fn rollback_requires_retirement(&self, clock: &mut RuntimeClock) -> bool {
         let hardware = &clock.data().hardware;
-        hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport)
+        (hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport))
+            // A thermal trip the tick could not act on: only teardown may still lower anything.
+            || hardware.thermal_guard.retirement_requested()
     }
 
     #[inline(never)]
@@ -1319,11 +1507,6 @@ impl Session {
         request: Option<[u32; 5]>,
     ) -> Result<(), NvStatus> {
         let clock = clock.data();
-        // A latched MCLK failure alone does not retire the runtime (and skips periodic
-        // rollback retries below); a latch that coincides with a poisoned PMU queue (or
-        // exhausted rollback retries) and a pending rollback is retired by the worker via
-        // `rollback_requires_retirement` like any other unrecoverable rollback.
-        if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
@@ -1331,6 +1514,10 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        // Before the latch return below: a latched MCLK failure idles every transition, but
+        // the temperature guard has to keep sampling through it.
+        if clock.hardware.gp102 { clock.hardware.service_thermal_guard(&mut io, &mut self.transport); }
+        if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
         if request.is_none() && clock.hardware.has_pending_rollback() {
             return clock.hardware.retry_rollback(&mut io, &mut self.transport);
         }
@@ -1443,6 +1630,30 @@ impl Session {
         Ok(())
     }
 
+    /// Asks the PMU to release an uploaded fan policy. Only an acknowledged unload clears
+    /// `fan_loaded` (and, in `unload_fan`, the hwmon summary). A rejected unload, or a
+    /// transport that cannot carry one, is recorded (note 0x4c470233) and makes the stop
+    /// reset the Falcon instead of detaching from a PMU that may still run the policy.
+    fn release_fan(&mut self, io: &mut PmuIo<'_, '_>) {
+        let mut accounting = gp10x_fan::FanLoadAccounting {
+            fan_loaded: self.fan_loaded,
+            reset_on_stop: self.reset_on_stop,
+        };
+        if !accounting.fan_loaded {
+            return;
+        }
+        let released = if self.transport.has_failed() {
+            Err(INVALID_STATE)
+        } else {
+            BoardGroups::unload_fan(io, &mut self.transport)
+        };
+        if let Err(status) = accounting.after_release(released) {
+            io.note(0x4c47_0233, status.0);
+        }
+        self.fan_loaded = accounting.fan_loaded;
+        self.reset_on_stop = accounting.reset_on_stop;
+    }
+
     #[inline(never)]
     pub(super) fn stop(&mut self, aperture: &mut Aperture<'_>) -> Result<(), i32> {
         let mut io = PmuIo {
@@ -1452,10 +1663,26 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        let was_fan_loaded = self.fan_loaded;
+        if was_fan_loaded {
+            BoardGroups::note_fan_pwm(&mut io, 0x4c47_0225, 0x4c47_0226);
+            self.release_fan(&mut io);
+            BoardGroups::note_fan_pwm(&mut io, 0x4c47_022b, 0x4c47_022c);
+        }
+        // On failure the session is kept and a retried stop finds `fan_loaded` still set
+        // for a policy that was never released, and tries the unload again.
         io.stop(&mut self.transport, self.reset_on_stop).map_err(|status| {
             io.note(0x4c47_00d3, status.0);
             errno(status)
         })?;
+        if self.fan_loaded {
+            // The unload was not acknowledged, but the PMU that ran the policy is now reset.
+            crate::rmapi_node::gp10x_publish_fan_curve(io.aperture.guard.pci_token(), None);
+            self.fan_loaded = false;
+        }
+        if was_fan_loaded {
+            BoardGroups::note_fan_pwm(&mut io, 0x4c47_0231, 0x4c47_0232);
+        }
         self.transport.shut_down();
         Ok(())
     }
@@ -1499,6 +1726,7 @@ impl RuntimeClock {
         peak: OperatingPoint,
         highest_target: u32,
         gp102: bool,
+        thermal_hard_latched: bool,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
@@ -1544,6 +1772,10 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
             core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
+            core::ptr::addr_of_mut!((*hardware).thermal_guard).write(
+                gp10x_mclk_p0::ThermalGuard::from_persisted_latch(thermal_hard_latched),
+            );
+            core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -1576,10 +1808,35 @@ impl ClockHardware {
         }
     }
 
-    fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
-        if self.mclk_restore_failed {
-            return Err(INVALID_STATE);
+    fn at_baseline(&self) -> bool {
+        !self.raised
+            && !self.clock_changed
+            && !self.voltage_changed
+            && !self.mclk_p0_active
+            && !self.mclk_restore_failed
+    }
+
+    fn raise(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), gp107_boost::DemandError> {
+        if self.mclk_restore_failed || self.thermal_guard.is_latched() {
+            return Err(gp107_boost::latched_demand_error(
+                INVALID_STATE,
+                self.thermal_guard.is_latched(),
+                self.at_baseline(),
+            ));
         }
+        self.raise_unlatched(io, transport)
+            .map_err(gp107_boost::DemandError::Unverified)
+    }
+
+    fn raise_unlatched(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
         if self.raised {
             return Ok(());
         }
@@ -1589,7 +1846,9 @@ impl ClockHardware {
         self.restore(io, transport)?;
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
-        let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3 && self.mclk_in_scope(io)?;
+        let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3
+            && !self.thermal_guard.p0_denied()
+            && self.mclk_in_scope(io)?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
@@ -2308,14 +2567,71 @@ impl ClockHardware {
         res
     }
 
+    /// Samples the die temperature once a second and acts on a trip. It keeps sampling with
+    /// an MCLK failure latched or the PMU transport dead: the step-down or restore is then
+    /// refused, and `ThermalGuard::settle` turns that into a retirement request.
     #[inline(never)]
+    fn service_thermal_guard(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) {
+        let active = unsafe { nv_rs_gp10x_mclk_p0() } != 0
+            || self.mclk_p0_active
+            || self.mclk_restore_failed
+            || self.thermal_guard.p0_denied();
+        if !active || self.thermal_guard.is_latched() {
+            return;
+        }
+        let now = io.clock.monotonic_ns();
+        if self.thermal_last_sample_ns != 0
+            && now.wrapping_sub(self.thermal_last_sample_ns)
+                < gp10x_mclk_p0::THERMAL_SAMPLE_INTERVAL_NS
+        {
+            return;
+        }
+        self.thermal_last_sample_ns = now;
+        let temp_c = io
+            .register(gp10x_mclk_p0::GP100_THERM_SENSOR_REG)
+            .ok()
+            .and_then(gp10x_mclk_p0::decode_gp100_temp_c);
+        let trip_override_c = unsafe { nv_rs_gp10x_thermal_trip_c() };
+        let action = self.thermal_guard.sample(
+            temp_c,
+            self.mclk_p0_active,
+            self.mclk_restore_failed,
+            trip_override_c,
+        );
+        let acted = match action {
+            gp10x_mclk_p0::ThermalAction::None => Ok(()),
+            gp10x_mclk_p0::ThermalAction::StepDownMclkP8 => {
+                io.note(0x4c47_0240, temp_c.unwrap_or(0));
+                self.restore_mclk_p8(io, transport)
+                    .inspect_err(|err| io.note(0x4c47_0243, err.0))
+            }
+            gp10x_mclk_p0::ThermalAction::HardLatch => {
+                io.aperture.guard.latch_gp10x_thermal_hard();
+                io.note(0x4c47_0242, temp_c.unwrap_or(0xffff));
+                self.restore(io, transport)
+                    .inspect_err(|err| io.note(0x4c47_0244, err.0))
+            }
+            gp10x_mclk_p0::ThermalAction::CooldownCleared => {
+                io.note(0x4c47_0241, temp_c.unwrap_or(0));
+                Ok(())
+            }
+        };
+        if self.thermal_guard.settle(action, acted, self.at_baseline()) {
+            io.note(0x4c47_0245, temp_c.unwrap_or(0xffff));
+        }
+    }
+
     fn service_mclk_p0(
         &mut self,
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
         mode: u32,
     ) -> Result<(), NvStatus> {
-        if self.mclk_restore_failed || transport.has_failed() {
+        if self.mclk_restore_failed || self.thermal_guard.is_latched() || transport.has_failed() {
             return Err(INVALID_STATE);
         }
         self.mclk_touched = false;
@@ -2393,20 +2709,30 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
     }
 
     fn acquire_cuda(&mut self, _target: u32) -> Result<(), NvStatus> {
-        self.hardware.raise(self.io, self.transport)
+        self.hardware
+            .raise(self.io, self.transport)
+            .map_err(gp107_boost::DemandError::status)
     }
 
-    fn update_demand(&mut self, demand: gp107_boost::Demand) -> Result<(), NvStatus> {
+    fn update_demand(
+        &mut self,
+        demand: gp107_boost::Demand,
+    ) -> Result<(), gp107_boost::DemandError> {
         if demand.highest_target.is_some() {
             self.hardware.raise(self.io, self.transport)
         } else {
-            self.hardware.restore(self.io, self.transport).map_err(|status| {
-                if self.hardware.has_pending_rollback() && !self.hardware.can_retry_rollback(self.transport) {
-                    gp107_boost::RESET_REQUIRED
-                } else {
-                    status
-                }
-            })
+            self.hardware
+                .restore(self.io, self.transport)
+                .map_err(|status| {
+                    let status = if self.hardware.has_pending_rollback()
+                        && !self.hardware.can_retry_rollback(self.transport)
+                    {
+                        gp107_boost::RESET_REQUIRED
+                    } else {
+                        status
+                    };
+                    gp107_boost::DemandError::Unverified(status)
+                })
         }
     }
 }
@@ -2422,6 +2748,34 @@ struct PmuIo<'a, 'b> {
 impl PmuIo<'_, '_> {
     fn note(&self, stage: u32, value: u32) {
         unsafe { nv_rs_bringup_note(self.aperture.guard.pci_token(), stage, value) }
+    }
+
+    fn log_fan_dry_run(
+        &self, pci_id: u32, pwm_cfg0: u32, therm_ref: u32, class_id: u8, surface_offset: u32,
+        bytes: &[u8],
+    ) {
+        unsafe {
+            nv_rs_fan_dry_run_log(
+                self.aperture.guard.pci_token(),
+                pci_id,
+                pwm_cfg0,
+                therm_ref,
+                class_id,
+                surface_offset,
+                bytes.as_ptr(),
+                bytes.len(),
+            );
+        }
+    }
+
+    fn log_fan_curve_effective(&self, dry_run: bool, info: &gp10x_fan::FanCurveInfo) {
+        unsafe {
+            nv_rs_fan_curve_effective_log(
+                self.aperture.guard.pci_token(),
+                dry_run,
+                info as *const _,
+            );
+        }
     }
 
     fn register(&mut self, offset: u32) -> Result<u32, NvStatus> {

@@ -61,6 +61,43 @@ pub struct Demand {
     pub slot_zero_active: bool,
 }
 
+/// Failure reported by [`Policy::update_demand`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DemandError {
+    /// Boost demand was refused while the clocks are at the verified baseline
+    /// (for example, after a GP102 thermal hard latch restored the baseline).
+    /// The tick still expires non-permanent countdowns so released demand does
+    /// not re-request on every later tick.
+    SuppressedAtBaseline(NvStatus),
+    /// The operating point is unverified or could not be updated; the tick
+    /// retains pending countdowns so a later tick can retry.
+    Unverified(NvStatus),
+}
+
+impl DemandError {
+    pub const fn status(self) -> NvStatus {
+        match self {
+            Self::SuppressedAtBaseline(status) | Self::Unverified(status) => status,
+        }
+    }
+}
+
+/// Classifies a raise rejection caused by a latch: a thermal hard latch whose
+/// restore left the clocks at the verified baseline suppresses demand without
+/// leaving the operating point unverified; any other latch rejection retains
+/// pending release countdowns.
+pub const fn latched_demand_error(
+    status: NvStatus,
+    thermal_latched: bool,
+    at_baseline: bool,
+) -> DemandError {
+    if thermal_latched && at_baseline {
+        DemandError::SuppressedAtBaseline(status)
+    } else {
+        DemandError::Unverified(status)
+    }
+}
+
 /// The real board policy and its transition or timer integration.
 ///
 /// Provider errors leave this module's references unchanged. Implementations
@@ -79,7 +116,7 @@ pub trait Policy {
     fn acquire_cuda(&mut self, target: u32) -> Result<(), NvStatus>;
 
     /// Accept the demand reported by the countdown tick modeled on NVIDIA's driver.
-    fn update_demand(&mut self, demand: Demand) -> Result<(), NvStatus>;
+    fn update_demand(&mut self, demand: Demand) -> Result<(), DemandError>;
 }
 
 #[derive(Debug, Default)]
@@ -196,13 +233,18 @@ impl State {
             highest_target,
             slot_zero_active: self.slots[0].countdown != 0,
         };
-        policy.update_demand(demand)?;
-        for slot in &mut self.slots {
-            if !slot.permanent {
-                slot.countdown = slot.countdown.saturating_sub(1);
+        let result = policy.update_demand(demand);
+        if matches!(result, Ok(()) | Err(DemandError::SuppressedAtBaseline(_))) {
+            for slot in &mut self.slots {
+                if !slot.permanent {
+                    slot.countdown = slot.countdown.saturating_sub(1);
+                }
             }
         }
-        Ok(demand)
+        match result {
+            Ok(()) => Ok(demand),
+            Err(error) => Err(error.status()),
+        }
     }
 }
 
@@ -228,7 +270,9 @@ mod tests {
         applied: Option<u32>,
         fail_acquire: bool,
         demand: Option<Demand>,
-        fail_update: bool,
+        fail_update: Option<DemandError>,
+        fail_raise: Option<DemandError>,
+        raise_requests: u32,
     }
 
     impl Default for Model {
@@ -241,7 +285,9 @@ mod tests {
                 applied: None,
                 fail_acquire: false,
                 demand: None,
-                fail_update: false,
+                fail_update: None,
+                fail_raise: None,
+                raise_requests: 0,
             }
         }
     }
@@ -267,9 +313,15 @@ mod tests {
             Ok(())
         }
 
-        fn update_demand(&mut self, demand: Demand) -> Result<(), NvStatus> {
-            if self.fail_update {
-                return Err(NvStatus::NOT_SUPPORTED);
+        fn update_demand(&mut self, demand: Demand) -> Result<(), DemandError> {
+            if let Some(error) = self.fail_update {
+                return Err(error);
+            }
+            if demand.highest_target.is_some() {
+                self.raise_requests += 1;
+                if let Some(error) = self.fail_raise {
+                    return Err(error);
+                }
             }
             self.demand = Some(demand);
             Ok(())
@@ -451,10 +503,10 @@ mod tests {
             .control(&mut owner, &mut policy, ACQUIRE_CUDA, PERMANENT)
             .unwrap();
         state.destroy(&mut owner).unwrap();
-        policy.fail_update = true;
+        policy.fail_update = Some(DemandError::Unverified(NvStatus::NOT_SUPPORTED));
         assert_eq!(state.tick(&mut policy), Err(NvStatus::NOT_SUPPORTED));
         assert_eq!(state.slots[0].countdown, 1);
-        policy.fail_update = false;
+        policy.fail_update = None;
         assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
         assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
     }
@@ -469,5 +521,99 @@ mod tests {
         assert_eq!(clock_service_status(Ok(())), 0);
         assert_eq!(clock_service_status(Ok(())), 0);
         assert_eq!(clock_service_status(Err(RESET_REQUIRED)), RESET_REQUIRED.0);
+    }
+
+    #[test]
+    fn latched_demand_error_distinguishes_verified_baseline_from_unverified() {
+        let invalid_state = NvStatus(0x40);
+        assert_eq!(
+            latched_demand_error(invalid_state, true, true),
+            DemandError::SuppressedAtBaseline(invalid_state)
+        );
+        assert_eq!(
+            latched_demand_error(invalid_state, true, false),
+            DemandError::Unverified(invalid_state)
+        );
+        assert_eq!(
+            latched_demand_error(invalid_state, false, true),
+            DemandError::Unverified(invalid_state)
+        );
+        assert_eq!(
+            latched_demand_error(invalid_state, false, false),
+            DemandError::Unverified(invalid_state)
+        );
+    }
+
+    #[test]
+    fn latched_rejection_at_baseline_consumes_release_countdown_and_stops_re_requesting() {
+        let mut state = State::default();
+        let mut owner = Owner::default();
+        let mut policy = Model::default();
+        let invalid_state = NvStatus(0x40);
+        state
+            .control(&mut owner, &mut policy, ACQUIRE_CUDA, PERMANENT)
+            .unwrap();
+        state.destroy(&mut owner).unwrap();
+        assert_eq!(state.slots[0].countdown, 1);
+
+        policy.fail_raise = Some(latched_demand_error(invalid_state, true, true));
+        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.slots[0].countdown, 0);
+        assert_eq!(policy.raise_requests, 1);
+
+        let idle = Demand {
+            highest_target: None,
+            slot_zero_active: false,
+        };
+        assert_eq!(state.tick(&mut policy), Ok(idle));
+        assert_eq!(state.tick(&mut policy), Ok(idle));
+        assert_eq!(policy.raise_requests, 1);
+    }
+
+    #[test]
+    fn unverified_latched_rejection_retains_release_countdown() {
+        let mut state = State::default();
+        let mut owner = Owner::default();
+        let mut policy = Model::default();
+        let invalid_state = NvStatus(0x40);
+        state
+            .control(&mut owner, &mut policy, ACQUIRE_CUDA, PERMANENT)
+            .unwrap();
+        state
+            .control(&mut owner, &mut policy, CLEAR_CUDA, 0)
+            .unwrap();
+        assert_eq!(state.slots[0].countdown, 1);
+
+        policy.fail_raise = Some(latched_demand_error(invalid_state, true, false));
+        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.slots[0].countdown, 1);
+        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.slots[0].countdown, 1);
+        assert_eq!(policy.raise_requests, 2);
+    }
+
+    #[test]
+    fn latched_rejection_at_baseline_keeps_permanent_slot_until_released() {
+        let mut state = State::default();
+        let mut owner = Owner::default();
+        let mut policy = Model::default();
+        let invalid_state = NvStatus(0x40);
+        state
+            .control(&mut owner, &mut policy, ACQUIRE_CUDA, PERMANENT)
+            .unwrap();
+
+        policy.fail_raise = Some(latched_demand_error(invalid_state, true, true));
+        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert!(state.slots[0].permanent);
+        assert_eq!(state.slots[0].countdown, PERMANENT);
+
+        state
+            .control(&mut owner, &mut policy, CLEAR_CUDA, 0)
+            .unwrap();
+        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.slots[0].countdown, 0);
+        assert_eq!(policy.raise_requests, 2);
+        assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
+        assert_eq!(policy.raise_requests, 2);
     }
 }

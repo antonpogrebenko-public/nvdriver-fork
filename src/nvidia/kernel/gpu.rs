@@ -101,6 +101,9 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Per-GPU hard thermal latch for GP102 MCLK P0 thermal guard; survives runtime
+    // restarts and suspend/resume until PCI removal / module reload.
+    gp10x_thermal_hard_latched: AtomicBool,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -1000,6 +1003,20 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
+    pub(crate) fn gp10x_thermal_hard_latched(&self) -> bool {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .gp10x_thermal_hard_latched
+                .load(Ordering::Acquire)
+        }
+    }
+    pub(crate) fn latch_gp10x_thermal_hard(&mut self) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .gp10x_thermal_hard_latched
+                .store(true, Ordering::Release);
+        }
+    }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
         Ok((
             self.registers.gpu.pci_identity()?,
@@ -1194,6 +1211,7 @@ impl KernelGpu {
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp10x_thermal_hard_latched: AtomicBool::new(false),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
@@ -1327,6 +1345,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp10x_thermal_hard_latched),
+                self.gp10x_thermal_hard_latched,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),

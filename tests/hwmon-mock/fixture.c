@@ -812,6 +812,138 @@ static void test_custom_poll_callback_live_gpc_clock(void)
           "unregister drains poll_lock and clears poll_fn/poll_cookie before freeing slot");
 }
 
+static void test_fan_curve_summary(void)
+{
+    long v = 0;
+
+    (void)v;
+    reset_slot();
+    mock_poll_rc = -ENODEV;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 23) == 0, "register fan curve slot");
+    /* Fan curve sysfs exposure: -ENODATA before publish, formatted after, -ENODATA after clear. */
+    {
+        char buf[512];
+        struct nv_rs_fan_curve_info info;
+        ssize_t n;
+
+        CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+              "fan_curve returns -ENODATA before publication");
+        memset(&info, 0, sizeof(info));
+        info.is_custom = 1;
+        info.pwm_min_pct = 30;
+        info.pwm_max_pct = 100;
+        info.pwm_mid_pct = 66;
+        info.rpm_min = 1110;
+        info.rpm_max = 3700;
+        info.rpm_mid = 2442;
+        info.tj_mid_c10 = 730;
+        info.pwm_slope0_c100 = 158;
+        info.pwm_slope1_c100 = 378;
+        info.sample_temps[0] = 50;
+        info.sample_pwms[0] = 30;
+        info.sample_temps[1] = 82;
+        info.sample_pwms[1] = 100;
+        info.sample_count = 2;
+        nv_rs_hwmon_set_fan_curve(23, &info);
+        n = fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf);
+        CHECK(n > 0 && strstr(buf, "mode=custom") != NULL
+                  && strstr(buf, "pivot=73.0C:66%(2442rpm)") != NULL
+                  && strstr(buf, "points=50:30,82:100") != NULL,
+              "fan_curve formats published custom curve summary");
+        nv_rs_hwmon_set_fan_curve(23, NULL);
+        CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+              "fan_curve returns -ENODATA after clear");
+    }
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static long read_pwm(void)
+{
+    long v = 0;
+    int rc = nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &v);
+
+    return rc ? rc : v;
+}
+
+static void test_pwm_expires_and_refreshes(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 24) == 0, "register pwm slot");
+    mock_poll_calls = 0;
+    CHECK(read_pwm() == -ENODATA, "pwm1 returns -ENODATA before publication");
+    CHECK(mock_poll_calls == 1, "a pwm1 read asks for the on-demand refresh");
+    nv_rs_hwmon_update_pwm(24, 128);
+    CHECK(read_pwm() == 128, "pwm1 serves a fresh duty");
+    nv_rs_hwmon_update_pwm(24, 0);
+    mock_jiffies += 1000;
+    CHECK(read_pwm() == 0, "a fresh duty of 0 is a valid reading");
+    /* The publisher stops (runtime stopped or device suspended). */
+    mock_jiffies += 6000;
+    CHECK(read_pwm() == -ENODATA, "pwm1 expires past the maximum age");
+    mock_jiffies -= 6000;
+    CHECK(read_pwm() == -ENODATA, "an expired duty stays invalid until republished");
+    nv_rs_hwmon_update_pwm(24, 255);
+    CHECK(read_pwm() == 255, "pwm1 recovers on the next publication");
+    nv_rs_hwmon_update_pwm(24, -1);
+    CHECK(read_pwm() == -ENODATA, "an unreadable duty is published as -ENODATA");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+/* The slot is unregistered and registered again for GPU 26 while a
+ * publisher for GPU 25 waits for its lock. */
+static void reuse_slot_for_another_gpu(void)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+
+    WRITE_ONCE(slot->gpu_id, 26);
+}
+
+static void test_fan_publishers_recheck_the_slot_under_the_lock(void)
+{
+    char buf[512];
+    struct nv_rs_fan_curve_info info;
+    struct nv_rs_hwmon_slot *slot;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    memset(&info, 0, sizeof(info));
+    info.sample_count = 2;
+    info.sample_temps[1] = 82;
+    info.sample_pwms[1] = 100;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 25) == 0, "register fan publisher slot");
+    slot = dev_get_drvdata(&mock_dev);
+
+    mock_before_spin_lock = reuse_slot_for_another_gpu;
+    nv_rs_hwmon_update_pwm(25, 200);
+    CHECK(read_pwm() == -ENODATA, "a pwm publication that lost its slot stores nothing");
+    WRITE_ONCE(slot->gpu_id, 25);
+    mock_before_spin_lock = reuse_slot_for_another_gpu;
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+          "a fan curve publication that lost its slot stores nothing");
+    WRITE_ONCE(slot->gpu_id, 25);
+
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_update_pwm(25, 200);
+    WRITE_ONCE(slot->removing, false);
+    mock_before_spin_lock = mark_removing_during_poll;
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    /* Removal already visible before the lock: update_pwm did not test it. */
+    nv_rs_hwmon_update_pwm(25, 200);
+    WRITE_ONCE(slot->removing, false);
+    CHECK(read_pwm() == -ENODATA, "a pwm publication during removal stores nothing");
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) == -ENODATA,
+          "a fan curve publication during removal stores nothing");
+
+    nv_rs_hwmon_update_pwm(25, 200);
+    nv_rs_hwmon_set_fan_curve(25, &info);
+    CHECK(read_pwm() == 200, "an undisturbed pwm publication is stored");
+    CHECK(fan_curve_show(&mock_dev, &dev_attr_fan_curve, buf) > 0,
+          "an undisturbed fan curve publication is stored");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -837,8 +969,10 @@ static void test_disabled_hwmon_stubs(void)
           "disabled register_dev_poll succeeds as no-op");
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
     nv_rs_hwmon_update_sample(77, &m);
+    nv_rs_hwmon_update_pwm(77, 128);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_set_fan_curve(77, NULL);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -877,6 +1011,9 @@ int main(void)
     test_removal_during_failing_poll_returns_enodata();
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
+    test_fan_curve_summary();
+    test_pwm_expires_and_refreshes();
+    test_fan_publishers_recheck_the_slot_under_the_lock();
 #else
     test_disabled_hwmon_stubs();
 #endif

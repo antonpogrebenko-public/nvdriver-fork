@@ -54,7 +54,15 @@ typedef struct { int locked; } spinlock_t;
  * initializers. It does not run on registration. */
 #define __SPIN_LOCK_UNLOCKED(name) ((spinlock_t){ .locked = 0 })
 #define spin_lock_init(l) do { (l)->locked = 0; } while (0)
-#define spin_lock_irqsave(l, f) do { assert(!(l)->locked); (l)->locked = 1; (void)(f); } while (0)
+/* Runs just before a sample_lock acquisition: models a publisher that is
+ * preempted between finding its slot and taking the lock. One-shot. */
+static void (*mock_before_spin_lock)(void);
+#define spin_lock_irqsave(l, f) do { \
+        void (*hook_)(void) = mock_before_spin_lock; \
+        mock_before_spin_lock = NULL; \
+        if (hook_) hook_(); \
+        assert(!(l)->locked); (l)->locked = 1; (void)(f); \
+    } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert((l)->locked); (l)->locked = 0; (void)(f); } while (0)
 
 #define module_param(name, type, perm) \
@@ -96,6 +104,7 @@ enum hwmon_sensor_types {
 #define hwmon_power_average 1
 #define hwmon_power_cap 2
 #define hwmon_in_input 1
+#define hwmon_pwm_input 1
 #define BIT(x) (1UL << (x))
 #define HWMON_T_INPUT BIT(0)
 #define HWMON_T_MAX BIT(1)
@@ -106,6 +115,7 @@ enum hwmon_sensor_types {
 #define HWMON_P_AVERAGE BIT(0)
 #define HWMON_P_CAP BIT(1)
 #define HWMON_I_INPUT BIT(0)
+#define HWMON_PWM_INPUT BIT(0)
 struct hwmon_channel_info { enum hwmon_sensor_types type; const u32 *config; };
 #define HWMON_CHANNEL_INFO(stype, ...) \
     &(struct hwmon_channel_info){ .type = hwmon_##stype, .config = (u32[]){ __VA_ARGS__ } }

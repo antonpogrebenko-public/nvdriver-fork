@@ -66,6 +66,34 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 temp_max_c,
                             u32 temp_crit_c);
 
+/* Update per-GPU read-only fan PWM duty (0..=255, or < 0 when unavailable). */
+void nv_rs_hwmon_update_pwm(u32 gpu_id, int pwm);
+
+#ifndef NV_RS_FAN_CURVE_INFO_DEFINED
+#define NV_RS_FAN_CURVE_INFO_DEFINED
+#define NV_RS_FAN_CURVE_SAMPLES 10
+/* Layout-identical to Rust `nv_rs_core::gpu::gp10x_fan::FanCurveInfo` (44 bytes). */
+struct nv_rs_fan_curve_info {
+    u8 is_custom;
+    u8 pwm_min_pct;
+    u8 pwm_max_pct;
+    u8 pwm_mid_pct;
+    u16 rpm_min;
+    u16 rpm_max;
+    u16 rpm_mid;
+    u8 sample_count;
+    u8 _pad;
+    s32 tj_mid_c10;
+    u32 pwm_slope0_c100;
+    u32 pwm_slope1_c100;
+    u8 sample_temps[NV_RS_FAN_CURVE_SAMPLES];
+    u8 sample_pwms[NV_RS_FAN_CURVE_SAMPLES];
+};
+#endif
+
+/* Publish or clear (info == NULL) the active GP102 PMU effective fan curve summary. */
+void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *info);
+
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 
