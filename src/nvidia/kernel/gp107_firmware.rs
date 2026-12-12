@@ -2148,10 +2148,13 @@ pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
 pub(crate) fn prepare_runtime_clock(
     lease: &GpuLease,
     shadow: u64,
+    chip: ChipId,
 ) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
-    let fuses = pmu::read_vin_fuses(&mut guard)?;
+    let gp102 = chip == ChipId::Gp102;
+    if gp102 && guard.read(0x0008_8000)? != 0x1b06_10de { return Err(-95); }
+    let fuses = pmu::read_vin_fuses(&mut guard, gp102)?;
     let debug = guard.read(PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: guard.read(PMU + 0x108)?,
@@ -2160,8 +2163,15 @@ pub(crate) fn prepare_runtime_clock(
     };
     drop(guard);
     let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
-    let board = unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses)? };
-    let firmware = unsafe { prepare_image(ChipId::Gp107, pci, shadow, protected, debug, Some(registers))? };
+    // GP102 (10de:1b06) is a desktop board without ACPI _ROM; its tables come from
+    // the BAR0 PROM image, which is the path validated on silicon.
+    let board = if gp102 {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        pmu::BoardGroups::from_prom(&mut guard, &fuses)?
+    } else {
+        unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses, false)? }
+    };
+    let firmware = unsafe { prepare_image(chip, pci, shadow, protected, debug, Some(registers))? };
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
@@ -2173,6 +2183,10 @@ pub(crate) struct RuntimeClockControl<'lease, 'runtime> {
 }
 
 impl RuntimeClockControl<'_, '_> {
+    /// Returns true when the worker must retire the runtime. A latched MCLK failure alone
+    /// does not retire the runtime; a latch that coincides with a poisoned PMU queue (or
+    /// exhausted rollback retries) and a pending rollback is retired by the worker like any
+    /// other unrecoverable rollback.
     pub(crate) fn service_requires_retirement(&mut self) -> bool {
         self.aperture_to_restore.is_some() || self.session.rollback_requires_retirement(self.clock)
     }
@@ -2182,7 +2196,7 @@ impl RuntimeClockControl<'_, '_> {
             if destroy != 0 {
                 return self
                     .clock
-                    .destroy(client, handle)
+                    .destroy(client, handle, self.lease.pci_token())
                     .err()
                     .map_or(0, |status| status.0);
             }
@@ -2326,7 +2340,7 @@ impl PreparedFirmware {
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
         let pmu_baseline = if board.is_some() {
-            Some(pmu::read_clock_state(&mut guard).map_err(|error| Fallback(pmu::errno(error)))?)
+            Some(pmu::read_clock_state(&mut guard, board.is_some_and(|board| board.0.is_gp102())).map_err(|error| Fallback(pmu::errno(error)))?)
         } else {
             None
         };
@@ -2512,7 +2526,7 @@ struct ActiveAcrCycle {
     pmu: Option<pmu::SessionStorage>,
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
-    pmu_baseline: Option<[u32; 10]>,
+    pmu_baseline: Option<pmu::ClockState>,
     restore_selector: Option<u32>,
     _owner_lease: GpuLease,
 }
@@ -2527,7 +2541,7 @@ impl ActiveAcrCycle {
         fb_bytes: u64,
         encoder_bytes: usize,
         owner_lease: GpuLease,
-        pmu_baseline: Option<[u32; 10]>,
+        pmu_baseline: Option<pmu::ClockState>,
     ) -> Result<(), Gp107ClockRunError> {
         let staged = core::mem::ManuallyDrop::new(Self::prepare(
             firmware,
@@ -2568,7 +2582,7 @@ impl ActiveAcrCycle {
         fb_bytes: u64,
         encoder_bytes: usize,
         owner_lease: GpuLease,
-        pmu_baseline: Option<[u32; 10]>,
+        pmu_baseline: Option<pmu::ClockState>,
     ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
         let region = if with_pmu {

@@ -1,0 +1,125 @@
+{
+  "evidence_class": "original-driver mmiotrace observation",
+  "owner_approved": true,
+  "capture_tool": "tools/capture_original_mmiotrace.py",
+  "gpu": {
+    "pci": "0000:01:00.0",
+    "pci_id": "10de:1b06",
+    "chip": "GP102 (EVGA GTX 1080 Ti, GDDR5X, strap 0, 11 active subpartitions / active_subp0=0x3e)",
+    "original_driver": "NVIDIA UNIX x86_64 Kernel Module 580.178.04",
+    "kernel": "7.3.6-2-mmiotrace"
+  },
+  "raw_traces_not_committed": [
+    {
+      "label": "original-mmiotrace-gp102-mclk",
+      "path": "reports/original-mmiotrace-gp102-mclk/mmiotrace.txt",
+      "bytes": 127061327,
+      "lines": 3146949,
+      "lost_marks": 0,
+      "sha256": "e04ad4fb393f532321153b16196b8531078c247f861aa7b74774a28dfec61d20",
+      "notes": "Initial mclk_hold.py capture (driver stayed at P5 810 MHz)"
+    },
+    {
+      "label": "original-mmiotrace-gp102-mclk-p0",
+      "path": "reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt",
+      "bytes": 462932340,
+      "lines": 11213091,
+      "lost_marks": 0,
+      "sha256": "7744fd76f65b6228637d0acc86e1717f70ffba43bff9bfdf9cd8092824d2cbf8",
+      "notes": "Cold insmod + nvidia-smi -lmc 405,405 / 5505,5505 / 405,405 across P8 (405 MHz) <-> P0 (5508 MHz) <-> P5 (810 MHz) <-> P8 (405 MHz); primary source for all decoded tables and SEQ1..SEQ4 scripts"
+    }
+  ],
+  "host_tables": {
+    "fbpa_cg_init": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "445543,445584,445593,445626-445627",
+      "entries": 4
+    },
+    "fbio_shadow_bank_init": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "445633-445842",
+      "entries": 72
+    },
+    "training_pattern_ram": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "865636-866595",
+      "entries": 96
+    },
+    "fbpa_04xx_safe": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "865616-865626",
+      "entries": 6
+    },
+    "fbpa_04xx_p0": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "875206-875216",
+      "entries": 6
+    },
+    "fbpa_04xx_p5": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "1048617-1048627",
+      "entries": 6
+    },
+    "cold_boot_pre_existing_reads": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "drampll_coeff_0x132004": {
+        "value": "0x00011401",
+        "lines": "874548"
+      },
+      "pad_cal_cfg_0x9a0b00": {
+        "value": "0x22222206",
+        "lines": "866752,874579,1044293"
+      },
+      "mrs14_0x9a035c": {
+        "value": "0x00e00000",
+        "lines": "866632,874449,1044161"
+      }
+    }
+  },
+  "decoded_seq_scripts_headless_cycle1": {
+    "note": "Headless scripts omit the 17-word PDISP vblank preamble and 0x62c000 write; hashes are little-endian u32 word streams for active_subp0=0x3e matching Cycle 1 warm-trace inputs",
+    "seq1_init_p8": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "866797-866902",
+      "kick_line": 867164,
+      "trace_words": 209,
+      "headless_words": 192,
+      "headless_bytes": 768,
+      "fnv1a_32": "0x49efc8eb",
+      "sha256": "e91b0e63759f663c62e6d99273b0e3cf6aa8b2595f427065322cf0780db90572"
+    },
+    "seq2_p8_to_p0": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "874638-874819",
+      "kick_line": 875081,
+      "cross_check_cycle4_line": 3900813,
+      "trace_words": 362,
+      "headless_words": 345,
+      "headless_bytes": 1380,
+      "fnv1a_32": "0xe93841ef",
+      "sha256": "dcc34e499c74c9a3b4b3a7d106d2795da8e3100f8b3cc8f007eb5788aef6810f"
+    },
+    "seq3_p0_to_p5": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "1044352-1044533",
+      "kick_line": 1044795,
+      "cross_check_cycle4_line": 4064439,
+      "trace_words": 362,
+      "headless_words": 345,
+      "headless_bytes": 1380,
+      "fnv1a_32": "0x7a966151",
+      "sha256": "aaeecd5a17fcf52ad26ec920fa7066570fc45b5f9cb4baba1780f12f46cee640"
+    },
+    "seq4_p5_to_p8": {
+      "trace": "original-mmiotrace-gp102-mclk-p0",
+      "lines": "1083752-1083877",
+      "kick_line": 1084139,
+      "cross_check_cycle4_line": 4098763,
+      "trace_words": 251,
+      "headless_words": 234,
+      "headless_bytes": 936,
+      "fnv1a_32": "0x5b59dd08",
+      "sha256": "e82ac3751008c29dba1751d5ce0ba52ea312883567e737cf3ce82ee804df7ebd"
+    }
+  }
+}

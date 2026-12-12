@@ -184,7 +184,10 @@ pub fn boost_operating_point(
     status: &[u8],
 ) -> Result<OperatingPoint, NvStatus> {
     let pstates = ClockPstates::from_rom(rom)?;
-    let boost = pstates.boost_clock(0).ok_or(NvStatus::NOT_SUPPORTED)?;
+    let boost = pstates
+        .turbo_boost_clock(0)
+        .or_else(|| pstates.boost_clock(0))
+        .ok_or(NvStatus::NOT_SUPPORTED)?;
     let active = pstates
         .state_by_id(boost.pstate_id)
         .ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -239,6 +242,33 @@ pub fn boost_operating_point(
         minimum_uv,
     };
     Ok(OperatingPoint { clocks, rail })
+}
+
+/// Restore the FLL clocks, then the logic-rail voltage. Clocks come first and gate the
+/// rail: when the clock restore fails the clocks may still be above what the baseline
+/// voltage supports, so the voltage restore is not attempted and both flags stay set for
+/// the caller's retry or retirement. A rail that stays raised is safe; a rail lowered
+/// under boost clocks is not.
+pub fn restore_clock_and_voltage<C, F, V>(
+    ctx: &mut C,
+    clock_changed: &mut bool,
+    voltage_changed: &mut bool,
+    restore_clocks: F,
+    restore_voltage: V,
+) -> Result<(), NvStatus>
+where
+    F: FnOnce(&mut C) -> Result<(), NvStatus>,
+    V: FnOnce(&mut C) -> Result<(), NvStatus>,
+{
+    if *clock_changed {
+        restore_clocks(ctx)?;
+        *clock_changed = false;
+    }
+    if *voltage_changed {
+        restore_voltage(ctx)?;
+        *voltage_changed = false;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -398,5 +428,116 @@ mod tests {
             active.clocks[usize::from(MEMORY_DOMAIN)].nominal_mhz,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn restore_keeps_the_rail_raised_when_the_fll_restore_fails() {
+        let mut log = std::vec::Vec::new();
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let fll_err = NvStatus(0x65);
+        let result = restore_clock_and_voltage(
+            &mut log,
+            &mut clock_changed,
+            &mut voltage_changed,
+            |log| {
+                log.push("fll");
+                Err(fll_err)
+            },
+            |log| {
+                log.push("volt");
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(fll_err));
+        assert_eq!(log, std::vec!["fll"]);
+        assert!(clock_changed);
+        assert!(voltage_changed);
+    }
+
+    #[test]
+    fn restore_reports_a_voltage_failure_after_the_clocks_and_clears_on_success() {
+        let mut log = std::vec::Vec::new();
+        let mut clock_changed = true;
+        let mut voltage_changed = true;
+        let volt_err = NvStatus(0x40);
+        let result = restore_clock_and_voltage(
+            &mut log,
+            &mut clock_changed,
+            &mut voltage_changed,
+            |log| {
+                log.push("fll");
+                Ok(())
+            },
+            |log| {
+                log.push("volt");
+                Err(volt_err)
+            },
+        );
+        assert_eq!(result, Err(volt_err));
+        assert_eq!(log, std::vec!["fll", "volt"]);
+        assert!(!clock_changed);
+        assert!(voltage_changed);
+
+        // The retry finds the clocks restored and only lowers the rail.
+        log.clear();
+        let ok = restore_clock_and_voltage(
+            &mut log,
+            &mut clock_changed,
+            &mut voltage_changed,
+            |log| {
+                log.push("fll");
+                Ok(())
+            },
+            |log| {
+                log.push("volt");
+                Ok(())
+            },
+        );
+        assert_eq!(ok, Ok(()));
+        assert_eq!(log, std::vec!["volt"]);
+        assert!(!clock_changed);
+        assert!(!voltage_changed);
+
+        // Voltage-only dirty (e.g. failure during raise before FLL write) skips FLL restore.
+        log.clear();
+        voltage_changed = true;
+        assert_eq!(
+            restore_clock_and_voltage(
+                &mut log,
+                &mut clock_changed,
+                &mut voltage_changed,
+                |log| {
+                    log.push("fll");
+                    Ok(())
+                },
+                |log| {
+                    log.push("volt");
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(log, std::vec!["volt"]);
+        assert!(!voltage_changed);
+
+        log.clear();
+        assert_eq!(
+            restore_clock_and_voltage(
+                &mut log,
+                &mut clock_changed,
+                &mut voltage_changed,
+                |log| {
+                    log.push("fll");
+                    Ok(())
+                },
+                |log| {
+                    log.push("volt");
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert!(log.is_empty());
     }
 }

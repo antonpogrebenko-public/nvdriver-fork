@@ -20,6 +20,27 @@ pub const PERMANENT: u32 = u32::MAX;
 /// NV_ERR_RESET_REQUIRED: the runtime retains an unverified operating point.
 pub const RESET_REQUIRED: NvStatus = NvStatus(0x62);
 
+/// Status of a failed acquire once its rollback has been attempted: the acquire's own
+/// error when the rollback finished, `RESET_REQUIRED` when it did not (the `Policy`
+/// contract: an unfinished rollback is never reported as an ordinary rejection).
+pub fn failed_acquire_status(error: NvStatus, rollback: Result<(), NvStatus>) -> NvStatus {
+    match rollback {
+        Ok(()) => error,
+        Err(_) => RESET_REQUIRED,
+    }
+}
+
+/// Applies one restore result to the rollback retry count.
+///
+/// A finished restore spends the count back to zero so a later transient failure
+/// can retry. A failed restore leaves the count the caller already recorded.
+pub fn settle_retry_budget(result: Result<(), NvStatus>, retries: &mut u8) -> Result<(), NvStatus> {
+    if result.is_ok() {
+        *retries = 0;
+    }
+    result
+}
+
 const CUDA_LIMIT: u32 = 0x13;
 const MAX_FINITE_SECONDS: u32 = 3600;
 const REFERENCE_ERROR: NvStatus = NvStatus(0xffff);
@@ -253,6 +274,38 @@ mod tests {
             self.demand = Some(demand);
             Ok(())
         }
+    }
+
+    #[test]
+    fn failed_acquire_reports_reset_required_only_for_an_unfinished_rollback() {
+        let error = NvStatus(0x65);
+        assert_eq!(failed_acquire_status(error, Ok(())), error);
+        assert_eq!(
+            failed_acquire_status(error, Err(NvStatus(0x40))),
+            RESET_REQUIRED
+        );
+    }
+
+    /// Two failed restores, then success on retry 2 (`LIVE_ROLLBACK_RETRIES` in
+    /// `ClockHardware`). `retry_rollback` increments before each retry;
+    /// `settle_retry_budget` is what `restore` applies on both chip paths.
+    #[test]
+    fn gp102_restore_success_on_retry_two_clears_rollback_budget() {
+        let mut retries = 0u8;
+        let failed = Err(NvStatus(0x40));
+        assert!(settle_retry_budget(failed, &mut retries).is_err());
+        assert_eq!(retries, 0);
+
+        retries += 1;
+        assert!(settle_retry_budget(failed, &mut retries).is_err());
+        assert_eq!(retries, 1);
+
+        retries += 1;
+        assert_eq!(retries, 2);
+        assert!(settle_retry_budget(Ok(()), &mut retries).is_ok());
+        assert_eq!(retries, 0);
+        let transport_failed = false;
+        assert!(!transport_failed && retries < 2);
     }
 
     #[test]

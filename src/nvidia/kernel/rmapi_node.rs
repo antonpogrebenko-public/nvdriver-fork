@@ -2518,6 +2518,23 @@ pub(crate) unsafe fn activate_runtime(
     Ok(())
 }
 
+/// On-demand rate-limited hwmon refresh for pre-GSP GPUs (Maxwell/Pascal/Volta).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
+    unsafe {
+        if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
+            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
+            return;
+        }
+        let pci = (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(ptr::null_mut(), |e| e.pci);
+        if !pci.is_null() {
+            update_live_telemetry(pci, 0, None, None, None);
+        }
+    }
+}
+
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2533,6 +2550,7 @@ pub(crate) unsafe fn update_live_telemetry(
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
             fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+            fn nv_rs_gp10x_mclk_p0() -> u32;
         }
         if pci.is_null() {
             return;
@@ -2567,20 +2585,16 @@ pub(crate) unsafe fn update_live_telemetry(
             f.temp_celsius = 0;
         }
         let read_nafll_khz = |reg: u64| -> Option<u32> {
-            let v = rd(reg);
-            if (v >> 20) == 0xbad || v == u32::MAX {
-                return None;
-            }
-            let ndiv = (v >> 4) & 0x1ff;
-            if (40..=300).contains(&ndiv) {
-                Some(ndiv * 7_500)
-            } else {
-                None
-            }
+            let boot0 = if (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de { f.boot0 } else { 0 };
+            nv_rs_core::gpu::gp107_clock_fll::decode_nafll_khz(boot0, rd(reg))
         };
-        if let Some(khz) = read_nafll_khz(0x13_2a58) {
-            f.live_gpc_khz = khz;
-        }
+        // Hwmon stamps each nonzero GPC value as fresh. Publish only this
+        // poll's sample (0 when the NAFLL read is not a sample) and keep the
+        // last-known kHz in `live_gpc_khz` for NVML-style clock queries.
+        let gpc_sample = read_nafll_khz(0x13_2a58);
+        let (published_gpc_mhz, cached_gpc_khz) =
+            nv_rs_core::gpu::gp107_clock_fll::nafll_gpc_publication(gpc_sample, f.live_gpc_khz);
+        f.live_gpc_khz = cached_gpc_khz;
         if let Some(khz) = read_nafll_khz(0x13_6458) {
             f.live_xbar_khz = khz;
         }
@@ -2597,16 +2611,34 @@ pub(crate) unsafe fn update_live_telemetry(
             use nv_rs_core::gpu::legacy_hal::chip::{profile_for_arch_impl, ChipId};
 
             let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(f.boot0, 0);
-            let profile =
-                profile_for_arch_impl((boot_id.boot0_arch >> 4) as u8, boot_id.boot0_impl as u8);
+            let profile = profile_for_arch_impl(
+                (boot_id.boot0_arch >> 4) as u8,
+                boot_id.boot0_impl as u8,
+            );
+            let checked_read = |off: u32| {
+                let mut v = 0;
+                (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+            };
             let live_mclk_khz = match profile.map(|p| p.id) {
-                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(|off| {
-                    let mut v = 0;
-                    (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
-                }),
+                Some(ChipId::Gm107) => nv_rs_core::gpu::gm107_clock::live_mclk_khz(checked_read),
                 Some(ChipId::Gp100) => {
                     // GP100 HBM2 PLL coefficient at FBPA site 2.
                     nv_rs_core::gpu::hbm_clock::gp100_live_mclk_khz(rd(0x90_9250))
+                }
+                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de => {
+                    // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
+                    let sample = if nv_rs_gp10x_mclk_p0() != 0 {
+                        nv_rs_core::gpu::gp10x_mclk_p0::live_mclk_khz(checked_read)
+                    } else {
+                        None
+                    };
+                    if sample.is_none() {
+                        // No sample (switch turned off again, failed or undecodable read): drop
+                        // the previous value so hwmon stops stamping it as current.
+                        f.live_mclk_khz = 0;
+                        f.live_mclk_observed = false;
+                    }
+                    sample
                 }
                 _ => None,
             };
@@ -2658,12 +2690,15 @@ pub(crate) unsafe fn update_live_telemetry(
                 f.temp_celsius.max(0) as u32,
                 f.live_power_mw,
                 f.live_volt_uv,
-                f.live_gpc_khz / 1000,
+                published_gpc_mhz,
                 f.live_mclk_khz / 1000,
                 f.live_gpu_util_pct,
                 f.live_mem_util_pct,
             );
         }
+        // `nv_rs_hwmon_update` is only called outside `cfg(test)`.
+        #[cfg(test)]
+        let _ = published_gpc_mhz;
     }
 }
 

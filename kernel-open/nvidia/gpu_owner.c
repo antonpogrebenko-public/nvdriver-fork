@@ -208,7 +208,7 @@ bool nv_rs_runtime_engines(void) { return runtime_engines; }
 
 static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
-MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock control for CUDA boost");
+MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable signed-PMU runtime clock control (CUDA boost) on GP107 and GP102 (GTX 1080 Ti); 0 keeps boot clocks and starts the runtime without clock control");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
@@ -239,6 +239,30 @@ u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
 u32 nv_rs_v100_hbm_ndiv_gen(void)
 {
     u32 gen = (u32)atomic_read(&v100_hbm_ndiv_gen);
+    smp_rmb();
+    return gen;
+}
+static unsigned int gp10x_mclk_p0 = 0;
+static atomic_t gp10x_mclk_p0_gen = ATOMIC_INIT(0);
+static int gp10x_mclk_p0_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_uint(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_mclk_p0_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_mclk_p0_ops = {
+    .set = gp10x_mclk_p0_set,
+    .get = param_get_uint,
+};
+module_param_cb(gp10x_mclk_p0, &gp10x_mclk_p0_ops, &gp10x_mclk_p0, 0644);
+MODULE_PARM_DESC(gp10x_mclk_p0, "GP102 GDDR5X P8(405MHz)<->P0(5508MHz) MCLK switch (0=off/restore, 1=state dump (arms and restores the 0x132128 clock counter) + no-op/FB_STOP SEQ probe, 2=FBIO init+SEQ1 at 405MHz, 3=enable P0 5508MHz during CUDA boost). A change is not applied live: modes 0-2 are serviced when the GPU is next idle (no boost owner, clocks and rail at baseline), mode 3 takes effect at the next boost acquisition, and writing 0 during a boost leaves memory at P0 until that boost is released. A non-zero mode set before a runtime starts is serviced at that runtime's first idle tick");
+u32 nv_rs_gp10x_mclk_p0(void) { return READ_ONCE(gp10x_mclk_p0); }
+u32 nv_rs_gp10x_mclk_p0_gen(void)
+{
+    u32 gen = (u32)atomic_read(&gp10x_mclk_p0_gen);
     smp_rmb();
     return gen;
 }
@@ -1657,6 +1681,13 @@ void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err)
         dev_err(dev, "%s: %d\n", what, err);
     else
         pr_err("nvidia_rs: %s: %d\n", what, err);
+}
+void nv_rs_gp10x_mclk_latch_log(struct nv_rs_pci *pci)
+{
+    if (!pci)
+        return;
+    dev_err(nv_rs_pci_device(pci),
+            "GP102 memory clock transition failed after its first write; memory clock state is unverified. CUDA boost and further memory clock transitions are refused and the current clocks and logic rail are held until the runtime stops (bringup notes 4c4701df, 4c4701f0)\n");
 }
 void nv_rs_open_trace(const char *where)
 {

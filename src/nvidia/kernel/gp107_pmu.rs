@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -41,11 +41,25 @@ const FLL_READBACK: [(u32, u8); 4] = [(GPC2CLK, 3), (GPC2CLK, 4), (XBAR2CLK, 2),
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
-/// Snapshot the voltage command and the clock controllers before loading the
+const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
+    (GPC2CLK, 3, 0x1e0200), (GPC2CLK, 4, 0x1e0600),
+    (GPC2CLK, 5, 0x1e0a00), (GPC2CLK, 6, 0x1e0e00),
+    (GPC2CLK, 7, 0x1e1200), (GPC2CLK, 8, 0x1e1600),
+    (XBAR2CLK, 2, 0x136400), (SYS2CLK, 0, 0x136e00),
+];
+const PROM_BASE: u32 = 0x30_0000;
+const PROM_BYTES: usize = 0x40000;
+
+pub(super) struct ClockState {
+    words: [u32; 18],
+    gp102: bool,
+}
+
+/// Snapshot the voltage command and active clock controllers before loading the
 /// optional firmware policy. Keep the raw requests for comparison even when a
 /// controller has not been initialized by the PMU yet.
 #[inline(never)]
-pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters) -> Result<[u32; 10], NvStatus> {
+pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> Result<ClockState, NvStatus> {
     let read = |guard: &mut LockedGpuRegisters, register| {
         let value = guard.read(register).map_err(|_| IO_ERROR)?;
         if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
@@ -53,23 +67,29 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters) -> Result<[u32; 1
         }
         Ok(value)
     };
-    let mut state = [0; 10];
+    let mut state = [0; 18];
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
     for (pair, base) in state[2..].chunks_exact_mut(2).zip(FLL_BASES) {
         pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
         pair[1] = read(guard, base + 0x58)?;
     }
-    Ok(state)
+    if gp102 {
+        for (pair, &(_, _, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..6]) {
+            pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
+            pair[1] = read(guard, base + 0x58)?;
+        }
+    }
+    Ok(ClockState { words: state, gp102 })
 }
 
 #[inline(never)]
 pub(super) fn verify_clock_state(
     guard: &mut LockedGpuRegisters,
-    state: &[u32; 10],
+    state: &ClockState,
 ) -> Result<(), NvStatus> {
-    let observed = read_clock_state(guard)?;
-    for (actual, expected) in observed.iter().zip(state) {
+    let observed = read_clock_state(guard, state.gp102)?;
+    for (actual, expected) in observed.words.iter().zip(&state.words) {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
         if unsafe { core::ptr::read_volatile(actual) } != *expected {
             return Err(INVALID_STATE);
@@ -77,6 +97,26 @@ pub(super) fn verify_clock_state(
     }
     Ok(())
 }
+
+unsafe extern "C" {
+    fn nv_rs_gp10x_mclk_p0() -> u32;
+    fn nv_rs_gp10x_mclk_p0_gen() -> u32;
+    fn nv_rs_gp10x_mclk_latch_log(pci: *mut core::ffi::c_void);
+    fn nv_rs_os_busy_us(microseconds: u32);
+}
+
+/// `(note, register)` pairs of the error-only MCLK restore fault snapshot.
+static MCLK_RESTORE_FAULT_REGISTERS: [(u32, u32); 9] = [
+    (0x4c47_01e1, 0x0040_0700),
+    (0x4c47_01e2, 0x0040_0100),
+    (0x4c47_01e3, 0x0040_0110),
+    (0x4c47_01e4, 0x0000_2100),
+    (0x4c47_01e5, 0x0000_259c),
+    (0x4c47_01e6, 0x0010_0e60),
+    (0x4c47_01e7, 0x0010_a100),
+    (0x4c47_01e8, 0x0010_a04c),
+    (0x4c47_01e9, 0x0010_a008),
+];
 
 const GATING_REGISTERS: [u32; 4] = [
     pmu_ls_start::GATING_FIRST[0].0,
@@ -159,17 +199,24 @@ fn inputs(framebuffer: Framebuffer) -> pmu_ls_start::Inputs {
 
 pub(super) fn read_vin_fuses(
     guard: &mut LockedGpuRegisters,
+    gp102: bool,
 ) -> Result<gp107_clock_vin::Fuses, i32> {
     Ok(gp107_clock_vin::Fuses {
+        // nvgpu@1ae0167 hw_fuse_gp106.h:139-258 (fuse_vin_cal_*_r).
         revision: guard.read(0x2164c)?,
         gpc0: guard.read(0x21650)?,
         gpc1: guard.read(0x21654)?,
+        gpc2: if gp102 { guard.read(0x21658)? } else { 0 },
+        gpc3: if gp102 { guard.read(0x2165c)? } else { 0 },
+        gpc4: if gp102 { guard.read(0x21660)? } else { 0 },
+        gpc5: if gp102 { guard.read(0x21664)? } else { 0 },
         shared: guard.read(0x21668)?,
         sram: guard.read(0x2166c)?,
     })
 }
 
 pub(super) struct BoardGroups {
+    gp102: bool,
     voltage: ImageBuffer,
     clock: ClockBoard,
 }
@@ -202,6 +249,7 @@ struct BoostOwner {
 }
 
 struct ClockHardware {
+    gp102: bool,
     fll: ImageBuffer,
     vid: gp107_voltage::ThermalVid,
     baseline: OperatingPoint,
@@ -214,6 +262,16 @@ struct ClockHardware {
     voltage_restore_accepted: bool,
     rollback_retries: u8,
     packet: ImageBuffer,
+    seq_buf: Option<ImageBuffer>,
+    mclk_gen: gp10x_mclk_p0::MclkGenState,
+    mclk_init_done: bool,
+    mclk_p0_active: bool,
+    mclk_restore_failed: bool,
+    mclk_active_subp0: u8,
+    /// Set immediately before the first FBPA/FBIO/SEQ write of an MCLK operation.
+    mclk_touched: bool,
+    mclk_scope_checked: bool,
+    mclk_supported: bool,
 }
 
 struct ClockGroup {
@@ -293,11 +351,21 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 ];
 
 impl BoardGroups {
+    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool) -> Result<Self, i32> {
+        let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
+        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses)?, rom: image };
+        Ok(Self { voltage, clock, gp102 })
+    }
+
+    pub(super) fn is_gp102(&self) -> bool { self.gp102 }
+
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
     pub(super) unsafe fn from_board_rom(
         pci: *mut c_void,
         fuses: &gp107_clock_vin::Fuses,
+        gp102: bool,
     ) -> Result<Self, i32> {
         unsafe {
             let image = Self::acquire_board_rom(pci)?;
@@ -308,8 +376,29 @@ impl BoardGroups {
                 groups: Self::make_clock_groups(image.bytes(), fuses)?,
                 rom: image,
             };
-            Ok(Self { voltage, clock })
+            Ok(Self { voltage, clock, gp102 })
         }
+    }
+
+    /// Read the board VBIOS from BAR0 PROM (0x300000..0x340000) and assemble its
+    /// runtime image (skipping UEFI 0x03) when ACPI `_ROM` is unavailable.
+    #[inline(never)]
+    pub(super) fn from_prom(
+        guard: &mut LockedGpuRegisters, fuses: &gp107_clock_vin::Fuses,
+    ) -> Result<Self, i32> {
+        let mut raw = ImageBuffer::allocate(PROM_BYTES)?;
+        for (index, chunk) in raw.bytes_mut().chunks_exact_mut(4).enumerate() {
+            let word = guard.read(PROM_BASE + (index as u32) * 4)?;
+            nv_rs_core::le::idx::put_u32_opaque(chunk, 0, word);
+        }
+        let mut assembled = ImageBuffer::allocate(PROM_BYTES)?;
+        let len = gp107_voltage::assemble_prom_image(raw.bytes(), assembled.bytes_mut())
+            .map_err(errno)?;
+        drop(raw);
+        let mut image = ImageBuffer::allocate(len)?;
+        nv_rs_core::le::idx::copy(image.bytes_mut(), &assembled.bytes()[..len]);
+        drop(assembled);
+        Self::from_image(image, fuses, true)
     }
 
     unsafe fn acquire_board_rom(pci: *mut c_void) -> Result<ImageBuffer, i32> {
@@ -579,6 +668,35 @@ impl BoardGroups {
         }
     }
 
+    fn set_fll_requests(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, fll: &[u8], point: OperatingPoint, ascending: bool, packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES]) -> Result<(), NvStatus> {
+        Self::request_fll(io, transport, point, ascending, packet)?;
+        Self::verify_fll(io, fll, point.clocks, true)
+    }
+
+    /// Lowers the GP102 logic rail to the baseline, the last step of a restore. The FLLs are
+    /// read back at the baseline clocks first, also when this call did not restore them
+    /// (an earlier attempt did, or the raise failed before its FLL request), as the GP107
+    /// restore does: the rail never drops under clocks that are not shown to be at baseline.
+    #[inline(never)]
+    fn lower_gp102_rail(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        fll: &[u8],
+        vid: &gp107_voltage::ThermalVid,
+        baseline: OperatingPoint,
+        packet_buf: &mut ImageBuffer,
+    ) -> Result<(), NvStatus> {
+        Self::verify_fll(io, fll, baseline.clocks, true)
+            .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        // The caller's flags already track the rail; this request keeps its own record.
+        let mut voltage_set = false;
+        let duty = Self::set_verified_voltage(io, transport, vid, baseline.rail, packet, &mut voltage_set)?;
+        io.note(0x4c47_01a8, duty);
+        Ok(())
+    }
+
     #[inline(never)]
     fn request_fll(
         io: &mut PmuIo<'_, '_>,
@@ -605,10 +723,10 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn verify_fll(io: &mut PmuIo<'_, '_>, fll: &[u8], expected: FllClocks) -> Result<(), NvStatus> {
+    fn verify_fll(io: &mut PmuIo<'_, '_>, fll: &[u8], expected: FllClocks, gp102: bool) -> Result<(), NvStatus> {
         let start = io.clock.monotonic_ns();
         loop {
-            let observed = Self::read_fll_requests(io, fll);
+            let observed = Self::read_fll_requests(io, fll, gp102);
             if observed == Ok(expected) {
                 return Ok(());
             }
@@ -631,36 +749,35 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn read_fll_requests(io: &mut PmuIo<'_, '_>, fll: &[u8]) -> Result<FllClocks, NvStatus> {
-        // Controller IDs 3, 4, 2 and 0 in the signed GP107 firmware's
-        // register table. Match the class-04 descriptors before sampling.
-        let read = |io: &mut PmuIo<'_, '_>, index: usize| {
-            let (domain, id) = FLL_READBACK[index];
-            let base = FLL_BASES[index];
-            let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
+    fn read_fll_requests(io: &mut PmuIo<'_, '_>, fll: &[u8], gp102: bool) -> Result<FllClocks, NvStatus> {
+        let read_with_scale = |io: &mut PmuIo<'_, '_>, scale: gp107_clock_fll::FllScale, base| {
             let control = super::read_pri_status(io.aperture.guard, base).map_err(|_| IO_ERROR)?;
-            let request =
-                super::read_pri_status(io.aperture.guard, base + 0x58).map_err(|_| IO_ERROR)?;
+            let request = super::read_pri_status(io.aperture.guard, base + 0x58).map_err(|_| IO_ERROR)?;
             let coefficient = ((request >> 4) & 0x1ff) as u16;
-            if control & FLL_LOCK_ENABLED != FLL_LOCK_ENABLED
-                || coefficient == 0
-                || !matches!((request >> 2) & 3, 1 | 3)
-            {
+            let required = if gp102 { 1 } else { FLL_LOCK_ENABLED };
+            if control & required != required || coefficient == 0 || !matches!((request >> 2) & 3, 1 | 3) {
                 return Err(INVALID_STATE);
             }
-            scale
-                .coefficient_mhz(coefficient)
-                .checked_mul(1000)
-                .ok_or(INVALID_STATE)
+            scale.coefficient_mhz(coefficient).checked_mul(1000).ok_or(INVALID_STATE)
         };
-        let gpc_khz = read(io, 0)?;
-        if gpc_khz != read(io, 1)? {
-            return Err(INVALID_STATE);
+        let mut gpc_khz = None;
+        for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
+            if !gp102 && id > 4 { continue; }
+            let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
+            let khz = read_with_scale(io, scale, base)?;
+            if gpc_khz.is_some_and(|prev| prev != khz) {
+                return Err(INVALID_STATE);
+            }
+            gpc_khz = Some(khz);
         }
+        let gpc_khz = gpc_khz.ok_or(INVALID_STATE)?;
+        let xbar_scale = gp107_clock_fll::frequency_scale(fll, XBAR2CLK, Some(2))?;
+        let xbar_khz = read_with_scale(io, xbar_scale, FLL_CONTROLLERS[6].2)?;
+        let sys_scale = gp107_clock_fll::frequency_scale(fll, SYS2CLK, Some(0))?;
         Ok(FllClocks {
             gpc_khz,
-            xbar_khz: read(io, 2)?,
-            sys_khz: read(io, 3)?,
+            xbar_khz,
+            sys_khz: read_with_scale(io, sys_scale, FLL_CONTROLLERS[7].2)?,
         })
     }
 
@@ -1005,7 +1122,7 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        let baseline = read_clock_state(io.aperture.guard)
+        let baseline = read_clock_state(io.aperture.guard, board.is_gp102())
             .map_err(|status| StartError::Init(errno(status)))?;
         let mut vfe_touched = false;
         let result =
@@ -1067,9 +1184,10 @@ impl Session {
         let vid = gp107_voltage::ThermalVid::from_groups(board.voltage.bytes())?;
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
-        let initial = BoardGroups::read_fll_requests(io, tables.fll)?;
+        let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102)?;
+        // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on GP102 only).
         if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || initial_uv < point.rail.minimum_uv
+            || (!board.is_gp102() && initial_uv < point.rail.minimum_uv)
             || initial_uv >= point.rail.target_uv
             || initial.gpc_khz >= point.clocks.gpc_khz
             || initial.xbar_khz > point.clocks.xbar_khz
@@ -1088,7 +1206,7 @@ impl Session {
             return Err(INVALID_STATE);
         }
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target())
+        RuntimeClock::allocate(tables.fll, vid, baseline, point, levels.highest_target(), board.gp102)
     }
 
     #[inline(never)]
@@ -1104,26 +1222,56 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        let hardware = &mut clock.data().hardware;
-        if let Err(status) = hardware.restore_with_retries(&mut io, &mut self.transport) {
-            if !self.transport.has_failed() && !self.transport.has_unretired_reply() {
-                return Err(errno(status));
+        if !clock.data().hardware.gp102 {
+            let hardware = &mut clock.data().hardware;
+            if let Err(status) = hardware.restore_with_retries(&mut io, &mut self.transport) {
+                if !self.transport.has_failed() && !self.transport.has_unretired_reply() {
+                    return Err(errno(status));
+                }
+                // A lost reply may follow a completed transition. Confirm the
+                // FLL requests and regulator without issuing another PMU command.
+                hardware.verify_baseline_readback(&mut io).map_err(errno)?;
+                self.reset_on_stop = true;
+                return Ok(());
             }
-            // A lost reply may follow a completed transition. Confirm the
-            // FLL requests and regulator without issuing another PMU command.
-            BoardGroups::verify_fll(&mut io, hardware.fll.bytes(), hardware.baseline.clocks)
-                .map_err(errno)?;
-            let uv = hardware.baseline.rail.target_uv;
-            let duty = hardware.vid.expected_duty(uv).map_err(errno)?;
-            if BoardGroups::read_vid(&mut io, &hardware.vid).map_err(errno)? != (duty, uv) {
-                return Err(errno(INVALID_STATE));
+            if BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).is_err() {
+                // The clock and regulator rollback succeeded. Disable VFE by
+                // resetting the Falcon if firmware rejects or loses the request.
+                self.reset_on_stop = true;
             }
-            self.reset_on_stop = true;
             return Ok(());
         }
-        if BoardGroups::set_vfe_active(&mut io, &mut self.transport, false).is_err() {
-            // The clock and regulator rollback succeeded. Disable VFE by
-            // resetting the Falcon if firmware rejects or loses the request.
+        let hardware = &mut clock.data().hardware;
+        let latched_before = hardware.mclk_restore_failed;
+        let restored = hardware.restore(&mut io, &mut self.transport);
+        hardware.report_new_mclk_latch(io.aperture.guard.pci_token(), latched_before);
+        let restored = if hardware.mclk_restore_failed {
+            // Nothing after this lowers the rail: without a last resort the next owner of
+            // the GPU inherits boost voltage and possibly DRAM at P0.
+            let outcome = hardware
+                .teardown_last_resort(&mut io, &mut self.transport, latched_before);
+            io.note(0x4c47_01f0, outcome.note());
+            if outcome != gp10x_mclk_p0::TeardownOutcome::Restored {
+                // DRAM is not shown at P8: leave VFE running with the clocks and the rail.
+                return restored.and(Err(INVALID_STATE)).map_err(errno);
+            }
+            Ok(())
+        } else {
+            restored
+        };
+        let mut ctx = (&mut io, &mut self.transport, &*hardware);
+        let stop = gp10x_mclk_p0::finish_gp102_teardown(
+            &mut ctx,
+            restored,
+            |(_, transport, _)| gp10x_mclk_p0::TransportStatus {
+                failed: transport.has_failed(),
+                unretired_reply: transport.has_unretired_reply(),
+            },
+            |(io, transport, _)| BoardGroups::set_vfe_active(io, transport, false),
+            |(io, _, hardware)| hardware.verify_baseline_readback(io),
+        )
+        .map_err(errno)?;
+        if stop == gp10x_mclk_p0::TeardownStop::ResetOnStop {
             self.reset_on_stop = true;
         }
         Ok(())
@@ -1131,9 +1279,20 @@ impl Session {
 
     pub(super) fn failed_at_default_clocks(&self, clock: &mut RuntimeClock) -> bool {
         let hardware = &clock.data().hardware;
-        self.transport.has_failed() && !hardware.clock_changed && !hardware.voltage_changed
+        gp10x_mclk_p0::failed_at_default_clocks(gp10x_mclk_p0::DefaultClockState {
+            transport_failed: self.transport.has_failed(),
+            clock_changed: hardware.clock_changed,
+            voltage_changed: hardware.voltage_changed,
+            mclk_p0_active: hardware.mclk_p0_active,
+            mclk_restore_failed: hardware.mclk_restore_failed,
+        })
     }
 
+    /// Returns true when a pending core clock/rail rollback cannot be retried
+    /// (poisoned PMU queue or exhausted rollback retries). A latched MCLK failure
+    /// alone does not retire the runtime; a latch that coincides with a poisoned
+    /// PMU queue (or exhausted rollback retries) and a pending rollback is retired
+    /// by the worker like any other unrecoverable rollback.
     pub(super) fn rollback_requires_retirement(&self, clock: &mut RuntimeClock) -> bool {
         let hardware = &clock.data().hardware;
         hardware.has_pending_rollback() && !hardware.can_retry_rollback(&self.transport)
@@ -1146,7 +1305,25 @@ impl Session {
         clock: &mut RuntimeClock,
         request: Option<[u32; 5]>,
     ) -> Result<(), NvStatus> {
+        let latched_before = clock.data().hardware.mclk_restore_failed;
+        let result = self.service_runtime_clock_inner(aperture, clock, request);
+        clock.data().hardware.report_new_mclk_latch(aperture.guard.pci_token(), latched_before);
+        result
+    }
+
+    #[inline(never)]
+    fn service_runtime_clock_inner(
+        &mut self,
+        aperture: &mut Aperture<'_>,
+        clock: &mut RuntimeClock,
+        request: Option<[u32; 5]>,
+    ) -> Result<(), NvStatus> {
         let clock = clock.data();
+        // A latched MCLK failure alone does not retire the runtime (and skips periodic
+        // rollback retries below); a latch that coincides with a poisoned PMU queue (or
+        // exhausted rollback retries) and a pending rollback is retired by the worker via
+        // `rollback_requires_retirement` like any other unrecoverable rollback.
+        if request.is_none() && clock.hardware.gp102 && clock.hardware.mclk_restore_failed { return Ok(()); }
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
@@ -1162,7 +1339,15 @@ impl Session {
             transport: &mut self.transport,
             hardware: &mut clock.hardware,
         };
-        if let Some([client, handle, flags, duration, _]) = request {
+        if let Some([client, handle, flags, duration, destroy]) = request {
+            if policy.hardware.gp102 && (destroy != 0 || flags == gp107_boost::CLEAR_CUDA)
+                && unsafe { nv_rs_gp10x_mclk_p0() } != 0
+            {
+                policy.io.note(0x4c47_0201, destroy);
+                policy.io.note(0x4c47_0202, client);
+                policy.io.note(0x4c47_0203, handle);
+                policy.io.note(0x4c47_0204, flags);
+            }
             let existing = clock.owners.iter().position(|slot| {
                 slot.as_ref()
                     .is_some_and(|owner| owner.client == client && owner.handle == handle)
@@ -1204,7 +1389,28 @@ impl Session {
             }
             result
         } else {
-            clock.boost.tick(&mut policy).map(|_| ())
+            let tick_res = clock.boost.tick(&mut policy).map(|_| ());
+            let all_idle = clock.owners.iter().all(|slot| slot.is_none())
+                && !clock.hardware.raised
+                && !clock.hardware.clock_changed
+                && !clock.hardware.voltage_changed;
+            if clock.hardware.gp102 && all_idle {
+                let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
+                if clock.hardware.mclk_gen.is_pending(mclk_gen) {
+                    let mode = unsafe { nv_rs_gp10x_mclk_p0() };
+                    let result = clock.hardware.service_mclk_p0(&mut io, &mut self.transport, mode);
+                    let _ = clock.hardware.mclk_gen.record_attempt(
+                        mclk_gen,
+                        gp10x_mclk_p0::MclkGenAttempt {
+                            result,
+                            touched: clock.hardware.mclk_touched,
+                            mclk_restore_failed: clock.hardware.mclk_restore_failed,
+                            transport_failed: self.transport.has_failed(),
+                        },
+                    );
+                }
+            }
+            tick_res
         }
     }
 
@@ -1256,8 +1462,17 @@ impl Session {
 }
 
 impl RuntimeClock {
-    pub(super) fn destroy(&mut self, client: u32, handle: u32) -> Result<(), NvStatus> {
+    pub(super) fn destroy(&mut self, client: u32, handle: u32, pci: *mut c_void) -> Result<(), NvStatus> {
         let clock = self.data();
+        if clock.hardware.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } != 0 {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0201, 1);
+                nv_rs_bringup_note(pci, 0x4c47_0202, client);
+                nv_rs_bringup_note(pci, 0x4c47_0203, handle);
+                nv_rs_bringup_note(pci, 0x4c47_0204, 0);
+            }
+        }
+
         let existing = clock.owners.iter().position(|slot| {
             slot.as_ref()
                 .is_some_and(|owner| owner.client == client && owner.handle == handle)
@@ -1283,10 +1498,12 @@ impl RuntimeClock {
         baseline: OperatingPoint,
         peak: OperatingPoint,
         highest_target: u32,
+        gp102: bool,
     ) -> Result<Self, NvStatus> {
         let allocation =
             |bytes| ImageBuffer::allocate(bytes).map_err(|_| NvStatus::INSUFFICIENT_RESOURCES);
         let packet = allocation(gp107_clock_transition::REQUEST_BYTES)?;
+        let seq_buf = if gp102 { Some(allocation(gp10x_mclk_p0::SEQ_MAX_BYTES)?) } else { None };
         let mut fll_group = allocation(fll.len())?;
         for (byte, source) in fll_group.bytes_mut().iter_mut().zip(fll) {
             *byte = core::hint::black_box(*source);
@@ -1297,6 +1514,7 @@ impl RuntimeClock {
         // Initialize in place to avoid copying the aggregate in kernel code.
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
+            core::ptr::addr_of_mut!((*hardware).gp102).write(gp102);
             core::ptr::addr_of_mut!((*hardware).fll).write(fll_group);
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
             core::ptr::addr_of_mut!((*hardware).baseline).write(baseline);
@@ -1309,6 +1527,23 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).voltage_restore_accepted).write(false);
             core::ptr::addr_of_mut!((*hardware).rollback_retries).write(0);
             core::ptr::addr_of_mut!((*hardware).packet).write(packet);
+            core::ptr::addr_of_mut!((*hardware).seq_buf).write(seq_buf);
+            core::ptr::addr_of_mut!((*hardware).mclk_gen).write(if gp102 {
+                // Generation before mode: the setter stores mode, smp_wmb, then bumps gen.
+                gp10x_mclk_p0::sample_initial_mclk_gen(
+                    || unsafe { nv_rs_gp10x_mclk_p0_gen() },
+                    || unsafe { nv_rs_gp10x_mclk_p0() },
+                )
+            } else {
+                gp10x_mclk_p0::MclkGenState::new(0, 0)
+            });
+            core::ptr::addr_of_mut!((*hardware).mclk_init_done).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_p0_active).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_restore_failed).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_active_subp0).write(0);
+            core::ptr::addr_of_mut!((*hardware).mclk_touched).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_scope_checked).write(false);
+            core::ptr::addr_of_mut!((*hardware).mclk_supported).write(false);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -1329,11 +1564,22 @@ impl Drop for RuntimeClock {
 }
 
 impl ClockHardware {
-    fn raise(
-        &mut self,
-        io: &mut PmuIo<'_, '_>,
-        transport: &mut pmu_fbq::Transport,
-    ) -> Result<(), NvStatus> {
+    /// Reports the MCLK failure latch at error level the one time it is set. A latched
+    /// MCLK failure alone does not retire the runtime — it keeps serving at the retained
+    /// clocks and rail, and without this only bring-up notes would record that boost is
+    /// refused and the memory clock is unverified. A latch that coincides with a poisoned
+    /// PMU queue (or exhausted rollback retries) and a pending rollback is retired by the
+    /// worker like any other unrecoverable rollback.
+    fn report_new_mclk_latch(&self, pci: *mut core::ffi::c_void, latched_before: bool) {
+        if self.mclk_restore_failed && !latched_before {
+            unsafe { nv_rs_gp10x_mclk_latch_log(pci) };
+        }
+    }
+
+    fn raise(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed {
+            return Err(INVALID_STATE);
+        }
         if self.raised {
             return Ok(());
         }
@@ -1341,16 +1587,16 @@ impl ClockHardware {
             return Err(gp107_boost::RESET_REQUIRED);
         }
         self.restore(io, transport)?;
-        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] = self
-            .packet
-            .bytes_mut()
-            .try_into()
-            .map_err(|_| INVALID_STATE)?;
+        // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
+        // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
+        let mclk_p0 = self.gp102 && unsafe { nv_rs_gp10x_mclk_p0() } == 3 && self.mclk_in_scope(io)?;
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
-        let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes())?;
+        let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp102)?;
         if self.vid.expected_duty(actual_uv)? != duty
             || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || actual_uv < self.peak.rail.minimum_uv
+            || (!self.gp102 && actual_uv < self.peak.rail.minimum_uv)
             || actual_uv >= self.peak.rail.target_uv
             || clocks.gpc_khz >= self.peak.clocks.gpc_khz
             || clocks.xbar_khz > self.peak.clocks.xbar_khz
@@ -1379,15 +1625,27 @@ impl ClockHardware {
             io.note(0x4c47_01aa, 1);
             self.clock_changed = true;
             BoardGroups::request_fll(io, transport, self.peak, true, packet)?;
-            BoardGroups::verify_fll(io, self.fll.bytes(), self.peak.clocks)?;
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.peak.clocks, self.gp102)?;
             Ok(())
         })();
         if let Err(error) = result {
             // An exhausted rollback belongs to the runtime, even when the
             // first acquire failed and the caller owns no boost reference.
-            self.restore_with_retries(io, transport)
-                .map_err(|_| gp107_boost::RESET_REQUIRED)?;
-            return Err(error);
+            let rollback = self.restore_with_retries(io, transport);
+            return Err(gp107_boost::failed_acquire_status(error, rollback));
+        }
+        if mclk_p0 {
+            // An untouched failure leaves `mclk_restore_failed` clear, so this restore
+            // lowers the core clocks and the rail again; a touched one refuses to, and the
+            // boost point is then retained with no owner: that is `RESET_REQUIRED`, not an
+            // ordinary rejection. A latched MCLK failure alone does not retire the runtime
+            // (and skips periodic rollback retries); a latch that coincides with a poisoned
+            // PMU queue (or exhausted rollback retries) and this pending rollback is retired
+            // by the worker like any other unrecoverable rollback.
+            if let Err(error) = self.raise_mclk_p0(io, transport) {
+                let rollback = self.restore(io, transport);
+                return Err(gp107_boost::failed_acquire_status(error, rollback));
+            }
         }
         self.raised = true;
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
@@ -1435,6 +1693,12 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
+        if self.gp102 {
+            return gp107_boost::settle_retry_budget(
+                self.restore_gp102(io, transport),
+                &mut self.rollback_retries,
+            );
+        }
         if !self.voltage_changed && !self.clock_changed {
             return Ok(());
         }
@@ -1454,7 +1718,7 @@ impl ClockHardware {
                 BoardGroups::request_fll(io, transport, self.baseline, false, packet)?;
                 self.fll_restore_accepted = true;
             }
-            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks)
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)
                 .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
             self.clock_changed = false;
             self.fll_restore_accepted = false;
@@ -1464,7 +1728,7 @@ impl ClockHardware {
             // A previous restore attempt may have reached the FLL baseline
             // before failing to lower the rail. Verify it is still there.
             if !fll_needed_restore {
-                BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks)
+                BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)
                     .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
             }
             let target = self.baseline.rail.target_uv;
@@ -1486,7 +1750,629 @@ impl ClockHardware {
             self.voltage_restore_accepted = false;
             io.note(0x4c47_01a8, duty);
         }
-        self.rollback_retries = 0;
+        gp107_boost::settle_retry_budget(Ok(()), &mut self.rollback_retries)
+    }
+}
+
+impl ClockHardware {
+    fn restore_gp102(&mut self, io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
+        let transport_failed = transport.has_failed();
+        let mclk_p0_active = self.mclk_p0_active;
+        let fll = self.fll.bytes();
+        let vid = &self.vid;
+        let baseline = self.baseline;
+        let active_subp0 = self.mclk_active_subp0;
+        let seq_buf = self.seq_buf.as_mut().ok_or(INVALID_STATE)?;
+        let packet_buf = &mut self.packet;
+        let mclk_active_flag = &mut self.mclk_p0_active;
+        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag);
+        gp10x_mclk_p0::restore_mclk_clock_and_voltage(
+            &mut ctx,
+            transport_failed,
+            gp10x_mclk_p0::RestoreFlags {
+                mclk_restore_failed: &mut self.mclk_restore_failed,
+                mclk_p0_active,
+                clock_changed: &mut self.clock_changed,
+                voltage_changed: &mut self.voltage_changed,
+                raised: &mut self.raised,
+            },
+            |(io, transport, seq_buf, _, mclk_active_flag)| {
+                Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
+            },
+            |(io, transport, _, packet_buf, _)| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                io.note(0x4c47_01ae, 1);
+                Ok(())
+            },
+            |(io, transport, _, packet_buf, _)| {
+                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, packet_buf)
+            },
+        )
+    }
+}
+
+impl ClockHardware {
+    /// Teardown with `mclk_restore_failed` latched; see `gp10x_mclk_p0::teardown_last_resort`.
+    ///
+    /// The P0 -> P8 scripts are replayed only when DRAM was left at P0 by a failure that
+    /// predates this teardown: `restore()` has just run them if the latch is new, and a
+    /// latch without `mclk_p0_active` means SEQ2 never completed, a state SEQ3 was never
+    /// observed from. `mclk_p0_active` also stays set when a restore failed after SEQ3
+    /// (DRAM at P5 or P8), so the replay additionally needs the clock registers to read
+    /// P0. In every case the rail moves only on a positive P8 readback.
+    #[inline(never)]
+    fn teardown_last_resort(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        latched_before: bool,
+    ) -> gp10x_mclk_p0::TeardownOutcome {
+        let transport_failed = transport.has_failed();
+        let retry_mclk = latched_before && self.mclk_p0_active;
+        let fll = self.fll.bytes();
+        let vid = &self.vid;
+        let baseline = self.baseline;
+        let active_subp0 = self.mclk_active_subp0;
+        let Some(seq_buf) = self.seq_buf.as_mut() else { return gp10x_mclk_p0::TeardownOutcome::MclkRestoreFailed(INVALID_STATE); };
+        let packet_buf = &mut self.packet;
+        let mclk_active_flag = &mut self.mclk_p0_active;
+        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag);
+        gp10x_mclk_p0::teardown_last_resort(
+            &mut ctx,
+            gp10x_mclk_p0::TeardownFlags {
+                transport_failed,
+                retry_mclk,
+                clock_changed: &mut self.clock_changed,
+                voltage_changed: &mut self.voltage_changed,
+            },
+            |(io, _, _, _, _)| {
+                let (Ok(mux_f0), Ok(ref_coeff), Ok(ref_sdm), Ok(dram_coeff)) = (
+                    io.register(0x0013_73f0),
+                    io.register(0x0013_2024),
+                    io.register(0x0013_2034),
+                    io.register(0x0013_2004),
+                ) else {
+                    return false;
+                };
+                io.note(0x4c47_01f3, mux_f0);
+                io.note(0x4c47_01f4, dram_coeff);
+                gp10x_mclk_p0::mclk_reads_p0(mux_f0, ref_coeff, ref_sdm, dram_coeff)
+            },
+            |(io, transport, seq_buf, _, mclk_active_flag)| {
+                Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
+            },
+            |(io, _, _, _, _)| Self::read_mclk_p8_status(io, true).is_ok(),
+            |(io, transport, _, packet_buf, _)| {
+                let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+                    packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                io.note(0x4c47_01ae, 1);
+                Ok(())
+            },
+            |(io, transport, _, packet_buf, _)| {
+                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, packet_buf)
+            },
+        )
+    }
+
+    #[inline(never)]
+    fn read_mclk_p8_status(io: &mut PmuIo<'_, '_>, record_notes: bool) -> Result<(), NvStatus> {
+        let mux_f0 = io.register(0x0013_73f0)?;
+        let ref_coeff = io.register(0x0013_2024)?;
+        let ref_sdm = io.register(0x0013_2034)?;
+        if record_notes {
+            io.note(0x4c47_01f1, mux_f0);
+            io.note(0x4c47_01f2, ref_coeff);
+        }
+        if gp10x_mclk_p0::mclk_reads_p8(mux_f0, ref_coeff, ref_sdm) {
+            Ok(())
+        } else {
+            Err(INVALID_STATE)
+        }
+    }
+
+    /// Confirms saved FLL requests, regulator VID, and (on GP102) safe P8 MCLK by BAR0
+    /// readback without issuing any PMU command.
+    #[inline(never)]
+    fn verify_baseline_readback(&self, io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)?;
+        let uv = self.baseline.rail.target_uv;
+        let duty = self.vid.expected_duty(uv)?;
+        if BoardGroups::read_vid(io, &self.vid)? != (duty, uv) {
+            return Err(INVALID_STATE);
+        }
+        if self.gp102 {
+            Self::read_mclk_p8_status(io, false)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn read_mclk_counter_khz(io: &mut PmuIo<'_, '_>) -> Result<u32, NvStatus> {
+        // nvgpu gp106/clk_gp106.c@1ae0167:146-225 (dramdiv4_rec_clk1 * 4)
+        const CFG: u32 = 0x0013_2128;
+        const CNT: u32 = 0x0013_212c;
+        let save = io.register(CFG)?;
+        let raw: Result<u32, NvStatus> = (|| {
+            io.write_register(CFG, 0x0100_0000)?;
+            let _ = io.register(CFG)?;
+            for _ in 0..50 {
+                unsafe { nv_rs_os_busy_us(20) };
+                if io.register(CNT)? == 0 {
+                    break;
+                }
+            }
+            io.write_register(CFG, 0x3011_6978)?;
+            let _ = io.register(CFG)?;
+            unsafe { nv_rs_os_busy_us(1200) };
+            io.register(CNT)
+        })();
+        // The saved configuration goes back on every exit, a failed sample included. A
+        // restore that cannot be written, or that reads back a different word, is noted
+        // and nothing more: the sample stands and a diagnostic never fails or latches
+        // the transition it describes.
+        let _ = io.write_register(CFG, 0x0100_0000);
+        let _ = io.register(CFG);
+        match io.write_register(CFG, save).and_then(|()| io.register(CFG)) {
+            Err(status) => io.note(0x4c47_01f5, status.0),
+            Ok(readback) => {
+                if let Some(noted) = gp10x_mclk_p0::mclk_counter_cfg_mismatch(save, readback) {
+                    io.note(0x4c47_01f5, noted);
+                }
+            }
+        }
+        Ok(raw?.saturating_mul(4))
+    }
+
+    /// Diagnostic only: a snapshot that cannot be read is noted and never fails, aborts
+    /// or latches the MCLK transition it describes. It is not read-only: the frequency
+    /// sample arms the `0x132128` counter and puts its configuration back.
+    #[inline(never)]
+    fn log_mclk_snapshot(io: &mut PmuIo<'_, '_>, tag: u32) {
+        io.note(0x4c47_01d0, tag);
+        if let Err(err) = Self::read_mclk_snapshot(io) {
+            io.note(0x4c47_01ee, err.0);
+        }
+    }
+
+    #[inline(never)]
+    fn read_mclk_snapshot(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+        let cnt = Self::read_mclk_counter_khz(io)?;
+        io.note(0x4c47_01d1, cnt);
+        let r24 = io.register(0x0013_2024)?;
+        let r00 = io.register(0x0013_2000)?;
+        let r04 = io.register(0x0013_2004)?;
+        let f0 = io.register(0x0013_73f0)?;
+        let f4 = io.register(0x0013_73f4)?;
+        let r90 = io.register(0x0013_7390)?;
+        let d638 = io.register(0x0000_d638)?;
+        io.note(0x4c47_01d2, r24);
+        io.note(0x4c47_01d4, r00);
+        io.note(0x4c47_01d5, r04);
+        io.note(0x4c47_01d6, (f0 & 0xffff) | ((f4 & 0xffff) << 16));
+        io.note(0x4c47_01d7, r90);
+        io.note(0x4c47_01d8, d638);
+        let mut st_pack = 0u32;
+        for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
+            let st = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
+            st_pack |= (st & 0xf) << (fbp * 4);
+        }
+        io.note(0x4c47_01ea, st_pack);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn log_mclk_restore_fault(io: &mut PmuIo<'_, '_>) {
+        io.note(0x4c47_01e0, 0xdead);
+        for &(note, reg) in &MCLK_RESTORE_FAULT_REGISTERS {
+            if let Ok(v) = io.register(reg) {
+                io.note(note, v);
+            }
+        }
+        let mut st_pack = 0u32;
+        for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
+            if let Ok(st) = io.register(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE) {
+                st_pack |= (st & 0xf) << (fbp * 4);
+            }
+        }
+        io.note(0x4c47_01ea, st_pack);
+    }
+
+    /// Scope guard of the MCLK switch: reads only. A failed read of any of the
+    /// five probe words is `IO_ERROR` and is not cached; a readable layout
+    /// outside the traced scope is `NOT_SUPPORTED`. Host tests cover
+    /// `gp10x_mclk_p0::mclk_probe_scope`.
+    #[inline(never)]
+    fn verify_gp102_strap0(io: &mut PmuIo<'_, '_>) -> Result<u8, NvStatus> {
+        let probe = gp10x_mclk_p0::ScopeProbe {
+            boot0: io.register(0x0000_0000)?,
+            pci_id: io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?,
+            strap: io.register(0x0010_1000)?,
+            fbp_count: io.register(0x0002_2438)?,
+            fuse_subp0: io.register(0x0002_1c00)?,
+        };
+        match gp10x_mclk_p0::mclk_probe_scope(&probe) {
+            Err(_) => {
+                // Not a refusal of the board: the caller propagates it and asks again later.
+                if let Some(word) = probe.failed_word() {
+                    io.note(0x4c47_01ef, word);
+                }
+                Err(IO_ERROR)
+            }
+            Ok(None) => {
+                // The refused identity, so a log shows which term of the guard said no.
+                io.note(0x4c47_01eb, probe.pci_id);
+                io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
+                io.note(0x4c47_01ed, probe.fuse_subp0);
+                Err(NvStatus::NOT_SUPPORTED)
+            }
+            Ok(Some(active_subp0)) => {
+                io.note(0x4c47_01d3, u32::from(active_subp0) | ((probe.fuse_subp0 & 0xff) << 8));
+                Ok(active_subp0)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn write_seq_words_in(
+        seq_buf: &mut ImageBuffer,
+        build: impl FnOnce(&mut [u32]) -> Option<usize>,
+    ) -> Result<usize, NvStatus> {
+        let bytes = seq_buf.bytes_mut();
+        let words_cap = bytes.len() / 4;
+        if !bytes.as_ptr().cast::<u32>().is_aligned() {
+            return Err(INVALID_STATE);
+        }
+        // Safety: the pointer is aligned for u32 (checked above; ImageBuffer is a page-aligned
+        // kernel allocation), `words_cap * 4` bytes lie inside the exclusively borrowed buffer,
+        // and every bit pattern is a valid u32.
+        let words = unsafe {
+            core::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<u32>(), words_cap)
+        };
+        build(words).ok_or(INVALID_STATE)
+    }
+
+    #[inline(never)]
+    fn write_seq_words(
+        &mut self,
+        build: impl FnOnce(&mut [u32]) -> Option<usize>,
+    ) -> Result<usize, NvStatus> {
+        Self::write_seq_words_in(self.seq_buf.as_mut().ok_or(INVALID_STATE)?, build)
+    }
+
+    #[inline(never)]
+    fn run_seq_words_in(
+        seq_buf: &ImageBuffer,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        word_count: usize,
+        sequence: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        use pmu_fbq::Io;
+        if transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        let byte_len = word_count * 4;
+        if byte_len == 0 || byte_len > gp10x_mclk_p0::SEQ_MAX_BYTES {
+            return Err(INVALID_STATE);
+        }
+        let bytes = &seq_buf.bytes()[..byte_len];
+        io.surface_write(gp10x_mclk_p0::SEQ_SURFACE_OFFSET, bytes)?;
+        let mut rpc = gp10x_mclk_p0::build_seq_rpc(byte_len as u32);
+        io.note(0x4c47_0205, (sequence << 16) | byte_len as u32);
+        let res = transport.execute_on(io, pmu_fbq::Queue::High, &mut rpc);
+        io.note(0x4c47_0206, (sequence << 16) | res.unwrap_or_else(|status| status).0);
+        let packed = u32::from(rpc[5]) | (u32::from(rpc[4]) << 8) | ((byte_len as u32) << 16);
+        io.note(0x4c47_01dc, packed);
+        let status = res?;
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        Ok(status)
+    }
+
+    #[inline(never)]
+    fn run_seq_words(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        word_count: usize,
+        sequence: u32,
+    ) -> Result<NvStatus, NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        Self::run_seq_words_in(self.seq_buf.as_ref().ok_or(INVALID_STATE)?, io, transport, word_count, sequence)
+    }
+
+    #[inline(never)]
+    fn write_fbpa_050_all(io: &mut PmuIo<'_, '_>, high_speed: bool) -> Result<(), NvStatus> {
+        for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
+            let reg = gp10x_mclk_p0::FBPA_050_BASE + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE;
+            let cur = io.register_checked(reg)?;
+            io.write_register(reg, gp10x_mclk_p0::fbpa_050_rmw(cur, high_speed))?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_pairs(io: &mut PmuIo<'_, '_>, pairs: &[(u32, u32)]) -> Result<(), NvStatus> {
+        for &(reg, val) in pairs {
+            io.write_register(reg, val)?;
+        }
+        Ok(())
+    }
+
+    /// Scope of the MCLK switch, cached after the first conclusive answer. `Ok(false)` is a
+    /// board outside the observed scope; nothing has been written and nothing is latched.
+    #[inline(never)]
+    fn mclk_in_scope(&mut self, io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
+        if !self.mclk_scope_checked {
+            let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_strap0(io))?;
+            if let Some(active_subp0) = scope {
+                self.mclk_active_subp0 = active_subp0;
+            }
+            self.mclk_supported = scope.is_some();
+            self.mclk_scope_checked = true;
+        }
+        Ok(self.mclk_supported)
+    }
+
+    #[inline(never)]
+    fn init_mclk_once(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        if self.mclk_init_done {
+            return Ok(());
+        }
+        if !self.mclk_in_scope(io)? {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let active_subp0 = self.mclk_active_subp0;
+        self.mclk_touched = true;
+        // Phase A: cold-boot THERM/FBPA CG/LTC init (L445543, L445584, L445593, L445626-445627)
+        // and FBIO delay/shadow bank preload (L445633-445842).
+        // Evidence class: original-driver mmiotrace observation
+        // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt).
+        Self::write_pairs(io, &gp10x_mclk_p0::FBPA_CG_INIT)?;
+        Self::write_pairs(io, &gp10x_mclk_p0::FBIO_SHADOW_BANK_INIT)?;
+        // Phase B: training pattern RAM + initial P8 calibration (0x137300=0x20000103 at L866647).
+        // Evidence class: original-driver mmiotrace observation
+        // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:865556-868371).
+        Self::write_fbpa_050_all(io, false)?;
+        Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+        for idx in 0..gp10x_mclk_p0::PATTERN_ENTRIES {
+            let writes = gp10x_mclk_p0::pattern_ram_writes(idx).ok_or(INVALID_STATE)?;
+            Self::write_pairs(io, &writes)?;
+        }
+        io.write_register(0x0013_7300, 0x2000_0103)?;
+        let n1 = self.write_seq_words(|w| gp10x_mclk_p0::build_seq1_init_p8(active_subp0, w))?;
+        self.run_seq_words(io, transport, n1, 1)?;
+        Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+        Self::write_fbpa_050_all(io, false)?;
+        self.mclk_init_done = true;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn raise_mclk_p0(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        if self.mclk_p0_active {
+            return Ok(());
+        }
+        self.mclk_touched = false;
+        let res: Result<(), NvStatus> = (|| {
+            self.init_mclk_once(io, transport)?;
+            let active_subp0 = self.mclk_active_subp0;
+            self.mclk_touched = true;
+            // Phase C: P8 (405 MHz) -> P0 (5508 MHz) (0x132000=0x98010000 at L874408, 0x137300 at L874465).
+            // Evidence class: original-driver mmiotrace observation
+            // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:873062-875620).
+            Self::write_fbpa_050_all(io, false)?;
+            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+            io.write_register(0x0013_2000, 0x9801_0000)?;
+            io.write_register(0x0013_7300, 0x2000_0103)?;
+            let dram_coeff = io.register_checked(0x0013_2004)?;
+            let pad_b00 = io.register_checked(0x009a_0b00)?;
+            let pad_b08 = io.register_checked(0x009a_0b08)?;
+            let pad_b18 = io.register_checked(0x009a_0b18)?;
+            let mrs14 = io.register_checked(0x009a_035c)?;
+            io.note(0x4c47_01d5, dram_coeff);
+            io.note(0x4c47_01d9, pad_b08);
+            io.note(0x4c47_01da, pad_b18);
+            let n2 = self.write_seq_words(|w| {
+                gp10x_mclk_p0::build_seq2_p8_to_p0(
+                    active_subp0,
+                    pad_b00,
+                    pad_b08,
+                    pad_b18,
+                    dram_coeff,
+                    mrs14,
+                    w,
+                )
+            })?;
+            self.run_seq_words(io, transport, n2, 2)?;
+            self.mclk_p0_active = true;
+            // Verify per-FBP GDDR5X training status straight after SEQ2, before any further
+            // write (0x900974 + fbp*0x4000 == 0 on active subpartitions; Evidence class:
+            // original-driver mmiotrace observation L875199, ahead of the host post-writes
+            // at L875609-875610).
+            for fbp in 0..gp10x_mclk_p0::FBP_COUNT {
+                let mask = gp10x_mclk_p0::training_status_mask(active_subp0, fbp);
+                let st = io.register_checked(0x0090_0974 + (fbp as u32) * gp10x_mclk_p0::FBP_STRIDE)?;
+                if !gp10x_mclk_p0::training_passed(st, mask)? {
+                    io.note(0x4c47_01df, 0x4000_0000 | ((fbp as u32) << 8) | (st & 0xff));
+                    Self::log_mclk_snapshot(io, 0x0302);
+                    return Err(INVALID_STATE);
+                }
+            }
+            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P0)?;
+            Self::write_fbpa_050_all(io, true)?;
+            Self::log_mclk_snapshot(io, 0x0302);
+            Ok(())
+        })();
+        if let Err(err) = res {
+            io.note(0x4c47_01df, err.0);
+        }
+        // Fail closed only when DRAM state may have changed: a refusal or read error before
+        // the first FBPA/FBIO/SEQ write leaves memory at P8 and the boost restorable.
+        gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
+    }
+
+    #[inline(never)]
+    fn restore_mclk_p8_inner(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        seq_buf: &mut ImageBuffer,
+        active_subp0: u8,
+        mclk_p0_active: &mut bool,
+    ) -> Result<(), NvStatus> {
+        if transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        if !*mclk_p0_active {
+            return Ok(());
+        }
+        let res: Result<(), NvStatus> = (|| {
+            // Phase D1: P0 (5508 MHz) -> P5 (810 MHz) (0x137300 at L1044177).
+            // Evidence class: original-driver mmiotrace observation
+            // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1044065-1050081).
+            Self::write_fbpa_050_all(io, false)?;
+            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+            io.write_register(0x0013_7300, 0x2000_0103)?;
+            let pad_b08 = io.register_checked(0x009a_0b08)?;
+            let pad_b18 = io.register_checked(0x009a_0b18)?;
+            let n3 = Self::write_seq_words_in(seq_buf, |w| {
+                gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
+            })?;
+            Self::run_seq_words_in(seq_buf, io, transport, n3, 3)?;
+            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
+            Self::write_fbpa_050_all(io, true)?;
+            Self::log_mclk_snapshot(io, 0x0303);
+
+            // Phase D2: P5 (810 MHz) -> P8 (405 MHz) (0x137300 at L1083593).
+            // Evidence class: original-driver mmiotrace observation
+            // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1083449-1087563).
+            Self::write_fbpa_050_all(io, false)?;
+            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+            io.write_register(0x0013_7300, 0x2000_0103)?;
+            let n4 = Self::write_seq_words_in(seq_buf, |w| {
+                gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w)
+            })?;
+            Self::run_seq_words_in(seq_buf, io, transport, n4, 4)?;
+            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+            Self::write_fbpa_050_all(io, false)?;
+            *mclk_p0_active = false;
+            Self::log_mclk_snapshot(io, 0x0304);
+            Ok(())
+        })();
+        if let Err(err) = res {
+            io.note(0x4c47_01df, err.0 | 0x8000_0000);
+            Self::log_mclk_restore_fault(io);
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn restore_mclk_p8(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        let res = Self::restore_mclk_p8_inner(
+            io,
+            transport,
+            self.seq_buf.as_mut().ok_or(INVALID_STATE)?,
+            self.mclk_active_subp0,
+            &mut self.mclk_p0_active,
+        );
+        if res.is_err() {
+            self.mclk_restore_failed = true;
+        }
+        res
+    }
+
+    #[inline(never)]
+    fn service_mclk_p0(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        mode: u32,
+    ) -> Result<(), NvStatus> {
+        if self.mclk_restore_failed || transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        self.mclk_touched = false;
+        let res = match mode {
+            0 => self.restore_mclk_p8(io, transport),
+            1 => self.probe_mclk_seq(io, transport),
+            // Gate 2 (Probe 2): FBIO shadow bank init + pattern RAM + SEQ1_init at 405 MHz.
+            2 => self.init_mclk_once(io, transport)
+                .map(|()| Self::log_mclk_snapshot(io, 0x0201)),
+            // Mode 3 activates P0 automatically during CUDA boost (ClockHardware::raise).
+            3 => self.mclk_in_scope(io).and_then(|supported| {
+                if supported {
+                    Self::log_mclk_snapshot(io, 0x0300);
+                    Ok(())
+                } else {
+                    Err(NvStatus::NOT_SUPPORTED)
+                }
+            }),
+            _ => Err(NvStatus::INVALID_ARGUMENT),
+        };
+        if let Err(err) = res {
+            io.note(0x4c47_01df, err.0 | (mode << 24));
+        }
+        // Modes 1 and 2 write FBPA/FBIO state and run SEQ scripts: once they have, a failure
+        // leaves DRAM in an unknown state and must refuse every later transition too.
+        gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
+    }
+
+    /// Gate 1 (Probe 1): state dump + no-op/FB_STOP PMU SEQ probe. It changes no memory
+    /// clock, but it is not read-only: the dump arms and restores the `0x132128` frequency
+    /// counter, and the second script pauses and resumes the framebuffer.
+    #[inline(never)]
+    fn probe_mclk_seq(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if !self.mclk_in_scope(io)? {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Self::log_mclk_snapshot(io, 0x0100);
+        let b08 = io.register(0x009a_0b08)?;
+        let b18 = io.register(0x009a_0b18)?;
+        let r050 = io.register(0x0090_0050)?;
+        let r9a00 = io.register(0x009a_0000)?;
+        let r9a280 = io.register(0x009a_0280)?;
+        io.note(0x4c47_01d9, b08);
+        io.note(0x4c47_01da, b18);
+        io.note(0x4c47_01db, r050);
+        io.note(0x4c47_01dd, r9a00);
+        io.note(0x4c47_01de, r9a280);
+        let n_exit = self.write_seq_words(gp10x_mclk_p0::build_probe_exit)?;
+        self.mclk_touched = true;
+        self.run_seq_words(io, transport, n_exit, 16)?;
+        let n_fb = self.write_seq_words(gp10x_mclk_p0::build_probe_fb_stop)?;
+        self.run_seq_words(io, transport, n_fb, 17)?;
+        Self::log_mclk_snapshot(io, 0x0101);
         Ok(())
     }
 }
@@ -1540,6 +2426,11 @@ impl PmuIo<'_, '_> {
 
     fn register(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.aperture.guard.read(offset).map_err(|_| IO_ERROR)
+    }
+
+    /// `register`, then refuse a PRI-error or all-ones word (`gp10x_mclk_p0::checked_sample`).
+    fn register_checked(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        gp10x_mclk_p0::checked_sample(self.register(offset)?)
     }
 
     fn write_register(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {

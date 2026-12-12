@@ -182,6 +182,16 @@ pub const fn classify_context_method_reply(
     }
 }
 
+/// `true` when a `0x400100` or `0x259c` sample is a bitmap rather than a failed PRI read.
+///
+/// `log_gr_interrupt_state` returns without sampling when `0x400100` fails this, and
+/// skips the per-unit fault loop when `0x259c` fails it. All-ones would otherwise
+/// select every unit and read four words at `0x2800 + unit * 16` (128 reads).
+#[inline]
+pub const fn gr_diag_bitmap(word: u32) -> bool {
+    !is_pri_error(word)
+}
+
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
@@ -1301,5 +1311,35 @@ mod tests {
             halt_err.writes.as_slice(),
             &[(FE_CTXSW_USER_STATE, 0x12), (FE_CTXSW_USER_STATE, 0x10)]
         );
+    }
+
+    /// Fault-record reads the per-unit loop issues for `faults`: four words per set bit,
+    /// or none when the word is not a bitmap.
+    fn fault_record_reads(faults: u32) -> usize {
+        if !gr_diag_bitmap(faults) {
+            return 0;
+        }
+        let mut reads = 0;
+        for unit in 0..32 {
+            if faults & (1 << unit) != 0 {
+                reads += 4;
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn gr_diag_bitmap_rejects_pri_error_pending_and_faults() {
+        assert!(gr_diag_bitmap(0));
+        assert!(gr_diag_bitmap(0x10));
+        assert!(gr_diag_bitmap(0x11));
+        assert!(!gr_diag_bitmap(u32::MAX));
+        assert!(!gr_diag_bitmap(0xbad0_0000));
+        assert!(!gr_diag_bitmap(0xbad0_ffff));
+        // All-ones selects 32 units. A PRI word must select none.
+        assert_eq!(fault_record_reads(u32::MAX), 0);
+        assert_eq!(fault_record_reads(0xbad0_ffff), 0);
+        assert_eq!(fault_record_reads(0x11), 8);
+        assert_eq!(fault_record_reads(0), 0);
     }
 }
