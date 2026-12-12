@@ -70,6 +70,7 @@ unsafe extern "C" {
     fn nv_rs_fixture_bus_master_clears() -> u32;
     fn nv_rs_pci_revoke_bus_master_for_suspend(pci: *mut c_void);
     fn nv_rs_pci_clear_suspend_dma_revoked(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_set_bar0_frozen(pci: *mut c_void, frozen: bool);
     fn nv_rs_fixture_queries() -> u32;
     fn nv_rs_fixture_balanced() -> bool;
     fn nv_rs_fixture_clean() -> bool;
@@ -269,6 +270,17 @@ fn validate_pmu_init() {
     );
     assert_eq!(unsafe { owner.read_in_irq(0x10a804) }, Ok(0x2c));
     assert_eq!(unsafe { owner.read_in_irq(0x10a1c4) }, Ok(0x400));
+    unsafe {
+        nv_rs_pci_set_bar0_frozen(owner.token(), true);
+        let frozen_reads = nv_rs_fixture_reads();
+        let frozen_writes = nv_rs_fixture_writes();
+        assert_eq!(owner.read_in_irq(0x10a804), Err(-19));
+        assert_eq!(owner.write_in_irq(0x10a804, 0), Err(-19));
+        assert_eq!(nv_rs_fixture_reads(), frozen_reads);
+        assert_eq!(nv_rs_fixture_writes(), frozen_writes);
+        nv_rs_pci_set_bar0_frozen(owner.token(), false);
+        assert_eq!(owner.read_in_irq(0x10a804), Ok(0x2c));
+    }
     unsafe { nv_rs_fixture_pmu_reply_setup(owner.token(), u32::from(submitted.ticket.sequence)) };
 
     let mut calls = 0;

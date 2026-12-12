@@ -178,9 +178,10 @@ pub mod idx {
         true
     }
 
-    /// Copy `min(dst.len(), src.len())` bytes from the start of `src` to the start of `dst`.
+    /// Copy `min(dst.len(), src.len())` elements from the start of `src` to the start of `dst`.
+    /// Generic so word arrays (for example GPU id lists) share the same no-`memcpy` loop.
     #[inline]
-    pub fn copy(dst: &mut [u8], src: &[u8]) {
+    pub fn copy<T: Copy>(dst: &mut [T], src: &[T]) {
         let n = dst.len().min(src.len());
         let mut i = 0usize;
         while i < n {

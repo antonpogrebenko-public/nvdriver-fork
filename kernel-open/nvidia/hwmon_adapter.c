@@ -120,7 +120,15 @@ struct nv_rs_hwmon_slot {
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
-static struct nv_rs_hwmon_slot nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS];
+/* sample_lock lives for the module, not for one registration. unregister()
+ * clears gpu_id and in_use under nv_rs_hwmon_lock only, so a publisher that
+ * already took sample_lock can still hold it when this slot is reused.
+ * spin_lock_init() here would reset that lock under the holder. */
+static struct nv_rs_hwmon_slot nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS] = {
+    [0 ... NV_RS_HWMON_MAX_GPUS - 1] = {
+        .sample_lock = __SPIN_LOCK_UNLOCKED(nv_rs_hwmon_slots.sample_lock),
+    },
+};
 
 static u32 nv_rs_hwmon_gpu_id(struct pci_dev *pdev)
 {
@@ -656,7 +664,6 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
     }
 
     mutex_init(&slot->poll_lock);
-    spin_lock_init(&slot->sample_lock);
     slot->removing = false;
     slot->mirror_seq = 0;
     slot->gpu_id = gpu_id;

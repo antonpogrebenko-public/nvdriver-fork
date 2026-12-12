@@ -207,7 +207,52 @@ pub mod chip {
         pub const fn is_pascal(self) -> bool {
             !self.is_maxwell()
         }
+
+        /// Whether the signed Pascal runtime loads and starts the NVENC0 encoder ucode on this
+        /// chip. The only image the runtime has (`gp107-nvenc.fw`) is the GP107 one, so no other
+        /// chip may be given it, even though GP102/GP104/GP106 share the rest of that runtime.
+        pub const fn starts_gp107_encoder(self) -> bool {
+            matches!(self, Self::Gp107)
+        }
+
+        /// Boards that take the Pascal Devinit-on-PMU cold POST (kernel
+        /// `devinit_bringup::gp104_runtime_vram`): the Tesla P4 and the GTX 1070 on
+        /// GP104, and the GTX 1080 Ti on GP102.
+        ///
+        /// 580.178.04 installs the same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f): GPU+0x608 _nv031120rm, ClockManager+0x378/0x380 _nv020721rm/_nv020717rm, PMU installer _nv006035rm identical [A]/[E]; see reports/qwen/gp102-post.md
+        ///
+        /// Deliberately narrow: every other Pascal device (the Tesla P40 on GP102, the
+        /// GTX 1080 on GP104, GP106/GP107 boards) keeps its existing path, and the
+        /// GTX-1070-only "firmware-initialized" VRAM shortcut inside
+        /// `gp104_runtime_vram` is not part of this rule (no GP102 evidence for it).
+        pub const fn takes_pascal_devinit_cold_post(self, pci_device: u16) -> bool {
+            (matches!(self, Self::Gp104)
+                && matches!(pci_device, TESLA_P4_PCI_DEVICE | GTX_1070_PCI_DEVICE))
+                || (matches!(self, Self::Gp102) && pci_device == GTX_1080_TI_PCI_DEVICE)
+        }
+
+        /// Cold POST boards that run the Devinit-on-PMU cold POST inside the
+        /// signed-runtime gate and then continue on the signed path: only the GTX
+        /// 1080 Ti on GP102. Run 015/016 (real-silicon guest) showed a cold GP102
+        /// deferred to the legacy open path is zero-filled through PRAMIN for
+        /// minutes, while the signed runtime path is the one verified on posted
+        /// GP102 boards (Runs 008-014). GP104 cold POST boards (Tesla P4, GTX 1070)
+        /// keep deferring to the legacy path, which runs after the signed gate.
+        /// See reports/qwen/gp102-post.md.
+        pub const fn posts_in_signed_runtime_gate(self, pci_device: u16) -> bool {
+            self.takes_pascal_devinit_cold_post(pci_device) && matches!(self, Self::Gp102)
+        }
     }
+
+    /// PCI device ID of the Tesla P4 (GP104), one of the
+    /// [`ChipId::takes_pascal_devinit_cold_post`] boards.
+    pub const TESLA_P4_PCI_DEVICE: u16 = 0x1bb3;
+    /// PCI device ID of the GTX 1070 (GP104), one of the
+    /// [`ChipId::takes_pascal_devinit_cold_post`] boards.
+    pub const GTX_1070_PCI_DEVICE: u16 = 0x1b81;
+    /// PCI device ID of the GTX 1080 Ti (GP102), one of the
+    /// [`ChipId::takes_pascal_devinit_cold_post`] boards.
+    pub const GTX_1080_TI_PCI_DEVICE: u16 = 0x1b06;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum MmuVersion {
@@ -1441,6 +1486,11 @@ pub mod pre_gsp_boot {
         ]
     }
 
+    /// Byte address in a self-indexed WPR_INFO word, excluding its selector.
+    pub const fn wpr_address(raw: u32) -> u64 {
+        ((raw >> 4) as u64) << 12
+    }
+
     /// Decodes `(start, end_inclusive)` bytes from raw `NV_PFB_PRI_MMU_WPR_INFO` (`0x100cd4`)
     /// `ADDR_LO` (`index=2`) and `ADDR_HI` (`index=3`) words (`_nv016745rm`).
     pub const fn decode_wpr_bounds(lo_raw: u32, hi_raw: u32) -> Option<(u64, u64)> {
@@ -1449,8 +1499,8 @@ pub mod pre_gsp_boot {
         {
             return None;
         }
-        let start = ((lo_raw >> 4) as u64) << 12;
-        let last_base = ((hi_raw >> 4) as u64) << 12;
+        let start = wpr_address(lo_raw);
+        let last_base = wpr_address(hi_raw);
         if start == 0 || last_base < start {
             return None;
         }
@@ -1746,7 +1796,12 @@ pub mod fifo {
     pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
         matches!(
             chip,
-            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+            ChipId::Gm107
+                | ChipId::Gp100
+                | ChipId::Gp102
+                | ChipId::Gp104
+                | ChipId::Gp106
+                | ChipId::Gp107
         )
     }
 
@@ -2059,6 +2114,42 @@ mod tests {
         assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
         assert!(!fifo::skips_tsg_preempt(true, false, 4, mask));
         assert!(fifo::skips_tsg_preempt(false, false, 4, 1 << 4));
+    }
+
+    #[test]
+    fn only_gp107_starts_the_gp107_encoder_firmware() {
+        use chip::ChipId::*;
+        for chip in [
+            Gm107, Gm108, Gm200, Gm204, Gm206, Gp100, Gp102, Gp104, Gp106, Gp108,
+        ] {
+            assert!(!chip.starts_gp107_encoder(), "{chip:?}");
+        }
+        assert!(Gp107.starts_gp107_encoder());
+    }
+
+    #[test]
+    fn pascal_copy_runlists_match_gp107() {
+        // PTOP device-info records from a Quadro P2000 Mobile.
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(words),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
     }
 
     #[test]
@@ -2472,6 +2563,15 @@ mod tests {
             }
         );
 
+        assert_eq!(
+            ops[3],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15,
+            }
+        );
+
         // Pascal 0xb069 fault buffer intr: queue 1 -> 0x160/0x180 = 0x200; queue 0 -> 0x1f
         assert_eq!(
             mmu_v2_pascal::fault_intr_mmio(1, true),
@@ -2831,6 +2931,9 @@ mod tests {
         assert!(space < run);
     }
 
+    /// The recorded idle `NV_PFB_PRI_MMU_CTRL` of a P100 (`0x0020_8001`) has space and an
+    /// empty PRI FIFO: an invalidate is sent and found done at once. The encoded MMIO
+    /// sequence must use the same completion polarity as the live polling helper.
     #[test]
     fn pascal_invalidate_requires_fifo_empty() {
         use mmu_v2_pascal::{encode_tlb_invalidate_mmio, invalidate_done, invalidate_space};
@@ -2901,6 +3004,102 @@ mod tests {
         assert_eq!(
             chip::ChipId::Gm107.missing_firmware_log(),
             chip::ChipId::Gm204.missing_firmware_log()
+        );
+    }
+
+    #[test]
+    fn pascal_devinit_cold_post_admits_only_the_verified_boards() {
+        // Tesla P4 / GTX 1070 on GP104 and GTX 1080 Ti on GP102: 580.178.04 installs the
+        // same cold-POST HAL slots for GP102 (HAL 0x1e) and GP104 (0x1f); see
+        // reports/qwen/gp102-post.md.
+        assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::TESLA_P4_PCI_DEVICE));
+        assert!(chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1070_PCI_DEVICE));
+        assert!(chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::GTX_1080_TI_PCI_DEVICE));
+        // Every other Pascal device keeps its existing path: the Tesla P40 on GP102,
+        // the GTX 1080 on GP104 (never admitted), GP106 devices, and the cross-pair
+        // refusals.
+        assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(0x1b38));
+        assert!(!chip::ChipId::Gp104.takes_pascal_devinit_cold_post(0x1b80));
+        assert!(!chip::ChipId::Gp106.takes_pascal_devinit_cold_post(0x1c02));
+        assert!(!chip::ChipId::Gp102.takes_pascal_devinit_cold_post(chip::TESLA_P4_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp104.takes_pascal_devinit_cold_post(chip::GTX_1080_TI_PCI_DEVICE));
+    }
+
+    #[test]
+    fn only_gp102_cold_post_runs_inside_the_signed_runtime_gate() {
+        // GTX 1080 Ti posts inside the signed-runtime gate and continues on the
+        // signed path (Runs 015/016); the GP104 cold POST boards keep deferring
+        // to the legacy path.
+        assert!(chip::ChipId::Gp102.posts_in_signed_runtime_gate(chip::GTX_1080_TI_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::TESLA_P4_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(chip::GTX_1070_PCI_DEVICE));
+        // Devices outside the cold POST list never run inside the gate.
+        assert!(!chip::ChipId::Gp102.posts_in_signed_runtime_gate(0x1b38));
+        assert!(!chip::ChipId::Gp104.posts_in_signed_runtime_gate(0x1b80));
+        assert!(!chip::ChipId::Gp106.posts_in_signed_runtime_gate(0x1c02));
+        assert!(!chip::ChipId::Gp102.posts_in_signed_runtime_gate(chip::TESLA_P4_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp107.posts_in_signed_runtime_gate(chip::GTX_1080_TI_PCI_DEVICE));
+    }
+
+    /// Cargo does not compile the kernel glue; pin that its three cold-POST gates ask the
+    /// predicate, and that a failed POST leaves the open before any framebuffer read.
+    #[test]
+    fn pascal_cold_post_gates_use_the_predicate_and_fail_closed() {
+        let glue = include_str!("../../kernel/adapter_start.rs");
+        let signed = glue
+            .split_once("fn try_gp107_signed_runtime(")
+            .and_then(|(_, rest)| rest.split_once("fn boot_maxwell_pascal_pre_gsp_inner("))
+            .map(|(signed, _)| signed)
+            .expect("signed runtime gate");
+        let geometry = signed
+            .find("read_usable_bytes(")
+            .expect("framebuffer geometry read");
+        let gate = &signed[..geometry];
+        let admit = gate
+            .find("profile.id.takes_pascal_devinit_cold_post(device)")
+            .expect("signed gate asks the predicate");
+        let settled = gate
+            .find("gp104_devinit_settled(&mut guard)")
+            .expect("settled check");
+        let defer = gate
+            .find("if !profile.id.posts_in_signed_runtime_gate(device) {")
+            .expect("boards outside the signed gate defer to the legacy path");
+        let post = gate
+            .find("gp104_runtime_vram(&mut guard, profile.id, device, firmware)?;")
+            .expect("a failed cold POST returns before the geometry read");
+        assert!(admit < settled && settled < defer && defer < post);
+        assert!(gate[defer..post].contains("return Ok(false);"));
+        assert!(
+            !gate.contains("ChipId::Gp104"),
+            "signed gate is chip-specific again"
+        );
+
+        let legacy = glue
+            .split_once("fn boot_maxwell_pascal_pre_gsp_inner(")
+            .and_then(|(_, rest)| rest.split_once("let posted_vram = if runtime {"))
+            .and_then(|(_, rest)| rest.split_once("let probed_vram_bytes"))
+            .map(|(legacy, _)| legacy)
+            .expect("legacy cold-POST gate");
+        let admit = legacy
+            .find("if profile.id.takes_pascal_devinit_cold_post(device) {")
+            .expect("legacy gate asks the predicate");
+        let post = legacy
+            .find("gp104_runtime_vram(&mut guard, profile.id, device, &legacy_fw)?")
+            .expect("a failed cold POST fails the legacy open");
+        assert!(admit < post);
+
+        let bringup = include_str!("../../kernel/devinit_bringup.rs");
+        let vram = bringup
+            .split_once("pub(crate) fn gp104_runtime_vram(")
+            .map(|(_, rest)| rest)
+            .expect("gp104_runtime_vram");
+        let refuse = vram
+            .find("if !chip.takes_pascal_devinit_cold_post(device) {\n        return Ok(None);")
+            .expect("gp104_runtime_vram asks the predicate");
+        let progress = vram.find("devinit_progress()").expect("progress read");
+        assert!(
+            refuse < progress,
+            "the board list is checked before any register state"
         );
     }
 }

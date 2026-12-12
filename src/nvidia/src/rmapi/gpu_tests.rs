@@ -2097,6 +2097,118 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 }
 
 #[test]
+fn p2000_mobile_reports_nvidia_copy_capabilities_and_engine_list() {
+    check_gp107_copy_controls(0x1cba_10de);
+}
+
+#[test]
+fn gtx_1050_reports_nvidia_copy_capabilities_and_engine_list() {
+    check_gp107_copy_controls(0x1c81_10de);
+}
+
+#[test]
+fn gtx_1050_ti_reports_nvidia_copy_capabilities_and_engine_list() {
+    check_gp107_copy_controls(0x1c82_10de);
+}
+
+#[test]
+fn quadro_p620_reports_nvidia_copy_capabilities_and_engine_list() {
+    check_gp107_copy_controls(0x1cb6_10de);
+}
+
+fn check_gp107_copy_controls(pci: u32) {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100(0);
+    gpu.card.pci_info.device_id = (pci >> 16) as u16;
+    gpu.facts = Some(GpuFacts::new(0x1370_00a1, pci, 0x10de, 0xa1));
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut registers = [0xbadf_5040u32; super::node::ATTACH_REGISTERS.len()];
+    registers[0] = 0xa;
+    registers[1] = u32::from(pci == 0x1cba_10de);
+    node.gpu_attach_registers(0, &registers).unwrap();
+    let facts = node.gpus.facts(0xb300).unwrap();
+    let fuse = facts.display_fuse.unwrap();
+    assert_eq!(fuse.display_present(), registers[1] == 0);
+    let loaded = CeMapping::from_present_mask(0xff, 0);
+    for state in [
+        CeState::NotLoaded,
+        CeState::Unknown,
+        CeState::Loaded(loaded),
+    ] {
+        let facts = node.gpus.facts_mut(0xb300).unwrap();
+        facts.ce = state;
+        let stage = facts.class_stage().unwrap();
+        for engine in 0..10 {
+            let supported = state != CeState::NotLoaded && engine < 4;
+            assert_eq!(
+                class_db::records_for_arch(facts.arch(), stage)
+                    .any(|record| record == (0xc0b5, class_db::ENGINE_COPY + engine)),
+                supported
+            );
+        }
+        assert_eq!(
+            stage.removed(class_db::ENGINE_KERNEL_DISPLAY),
+            !fuse.display_present()
+        );
+    }
+
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let control = |node: &mut Node, cmd: u32, len: usize, expected: u32| {
+        let mut request = [0u8; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&cmd.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0; len];
+        let (rc, reply) = escape_call(node, &call, &request, &mut params);
+        assert_eq!((rc, word(&reply, 28)), (0, expected));
+        params
+    };
+
+    let caps = control(&mut node, CMD_CE_ALL_CAPS, 136, 0);
+    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    assert_eq!(word(&caps, 4), 0x03e0_03e0);
+    assert_eq!(word(&caps, 0x80), 0x0f);
+    let engines = control(&mut node, CMD_ENGINES, kernel_ce::ENGINES_BYTES, 0);
+    // The software-only node has no encoder firmware or usable encoder runlist.
+    assert_eq!(word(&engines, 0), 8);
+    let ids: Vec<_> = (0..8).map(|index| word(&engines, 4 + index * 4)).collect();
+    assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x22, 0x26]);
+    let mut engines = [0; kernel_ce::ENGINES_BYTES];
+    assert_eq!(
+        kernel_ce::gp107_four_copy_engine_list(&mut engines, true),
+        status::OK
+    );
+    assert_eq!(word(&engines, 0), 9);
+    let ids: Vec<_> = (0..9).map(|index| word(&engines, 4 + index * 4)).collect();
+    assert_eq!(ids, [1, 9, 10, 11, 12, 0x13, 0x1b, 0x22, 0x26]);
+    for (ce, display) in [(CeState::NotLoaded, Some(fuse)), (CeState::Unknown, None)] {
+        let facts = node.gpus.facts_mut(0xb300).unwrap();
+        facts.ce = ce;
+        facts.display_fuse = display;
+        control(&mut node, CMD_CE_ALL_CAPS, 136, status::NOT_SUPPORTED.0);
+        control(
+            &mut node,
+            CMD_ENGINES,
+            kernel_ce::ENGINES_BYTES,
+            status::NOT_SUPPORTED.0,
+        );
+    }
+}
+
+#[test]
 fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     const BAD: u32 = 0xbadf_5040;
     const GP100: u32 = 0x1300_00a1;
@@ -22542,4 +22654,288 @@ fn gm107_graphics_caps_match_stock() {
         &hex("b0620000000000010000001000080010100000001c8000")[..]
     );
     assert_eq!(params[0x28], 1);
+}
+
+#[test]
+fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
+    use crate::gpu::pascal_sm_order::PesMasks;
+
+    let parse_entries = |params: &[u8], r620: bool| -> (String, Vec<u16>, u16) {
+        let half = |at: usize| u16::from_le_bytes([params[at], params[at + 1]]);
+        let (stride, tail, virt_word) = if r620 {
+            (20usize, 0x2800usize, 9usize)
+        } else {
+            (18usize, 0x2400usize, 8usize)
+        };
+        let count = half(tail);
+        assert_eq!(half(tail + 2), count, "numSm == numTpc");
+        let mut text = Vec::new();
+        let mut virt = Vec::new();
+        for sm in 0..usize::from(count) {
+            let e = sm * stride;
+            assert_eq!(
+                (half(e + 4), half(e + 6)),
+                (0, sm as u16),
+                "localSmId=0, globalTpcId=sm"
+            );
+            for w in 4..virt_word {
+                assert_eq!(half(e + 2 * w), 0);
+            }
+            text.push(std::format!("{}.{}", half(e), half(e + 2)));
+            virt.push(half(e + 2 * virt_word));
+        }
+        assert!(params[usize::from(count) * stride..tail]
+            .iter()
+            .all(|&b| b == 0));
+        (text.join(" "), virt, count)
+    };
+
+    let make_subdev = |boot0: u32, pci_dev: u32, fs: GrFloorsweeping, pes: Option<PesMasks>| {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(boot0, pci_dev, pci_dev, 0xa1);
+        facts.gr_fs = Some(fs);
+        facts.gr_pes = pes;
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let block = device_block(client);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+        assert_eq!(st, 0);
+        let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        (node, who, client, subdev)
+    };
+
+    let run_121b =
+        |node: &mut Node, who: Caller, client: u32, subdev: u32, len: usize| -> (u32, Vec<u8>) {
+            let mut params = std::vec![0xa5u8; len];
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&subdev.to_le_bytes());
+            req[8..12].copy_from_slice(&CMD_GR_GLOBAL_SM_ORDER.to_le_bytes());
+            req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let (rc, top) = escape_call(node, &call, &req, &mut params);
+            assert_eq!(rc, 0);
+            (word(&top, 28), params)
+        };
+
+    // 1. GTX 1080 Ti (GP102, 6 GPCs, 3 PES/GPC, 28 SMs) on both 580 and R620 layouts.
+    let ti_pes = PesMasks {
+        gpcs: 6,
+        ppc_nr: 3,
+        masks: [
+            [0x01, 0x0a, 0x04],
+            [0x01, 0x0a, 0x04],
+            [0x09, 0x12, 0x04],
+            [0x09, 0x12, 0x04],
+            [0x09, 0x12, 0x04],
+            [0x09, 0x12, 0x04],
+        ],
+    };
+    let ti_fs = GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x0f, 0x0f, 0x1f, 0x1f, 0x1f, 0x1f, 0, 0],
+    };
+    let ti_order = "2.0 3.0 4.0 5.0 0.1 1.1 2.2 3.2 4.2 5.2 0.0 1.0 2.4 3.4 4.4 5.4 \
+                    0.3 1.3 2.1 3.1 4.1 5.1 0.2 1.2 2.3 3.3 4.3 5.3";
+    let ti_virt: [u16; 28] = [
+        0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4,
+    ];
+    let ti_expected: Vec<&str> = ti_order.split_whitespace().collect();
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1320_00a1, 0x1b06_10de, ti_fs, Some(ti_pes));
+    for (len, r620) in [(9240usize, false), (10_264usize, true)] {
+        let (st, params) = run_121b(&mut node, who, client, subdev, len);
+        assert_eq!(st, 0);
+        assert_eq!(
+            parse_entries(&params, r620),
+            (ti_expected.join(" "), ti_virt.to_vec(), 28)
+        );
+    }
+
+    // 2. Tesla P100 (GP100, 6 GPCs, 2 PES/GPC) Card 0a:00.0 on 580 and R620 layouts.
+    let p100_0a = PesMasks {
+        gpcs: 6,
+        ppc_nr: 2,
+        masks: [
+            [0x15, 0x0a, 0],
+            [0x05, 0x0a, 0],
+            [0x05, 0x0a, 0],
+            [0x15, 0x0a, 0],
+            [0x15, 0x0a, 0],
+            [0x15, 0x0a, 0],
+        ],
+    };
+    let p100_fs = GrFloorsweeping {
+        gpc_mask: 0x3f,
+        tpc_masks: [0x1f, 0x0f, 0x0f, 0x1f, 0x1f, 0x1f, 0, 0],
+    };
+    let p100_order = "0.0 3.0 4.0 5.0 1.0 2.0 0.3 3.3 4.3 5.3 1.2 2.2 0.1 3.1 4.1 5.1 \
+                      1.1 2.1 0.4 3.4 4.4 5.4 0.2 1.3 2.3 3.2 4.2 5.2";
+    let p100_virt: [u16; 28] = [
+        0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 4, 3, 3, 4, 4, 4,
+    ];
+    let p100_expected: Vec<&str> = p100_order.split_whitespace().collect();
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1300_00a1, 0x15f8_10de, p100_fs, Some(p100_0a));
+    for (len, r620) in [(9240usize, false), (10_264usize, true)] {
+        let (st, params) = run_121b(&mut node, who, client, subdev, len);
+        assert_eq!(st, 0);
+        assert_eq!(
+            parse_entries(&params, r620),
+            (p100_expected.join(" "), p100_virt.to_vec(), 28)
+        );
+    }
+
+    // 3. GP107 (single PES, 2 GPCs x 3 TPCs): round-robin gpcId.localTpcId, virtualTpcId == tpc.
+    let gp107_pes = PesMasks {
+        gpcs: 2,
+        ppc_nr: 1,
+        masks: [[0x07, 0, 0], [0x07, 0, 0], [0; 3], [0; 3], [0; 3], [0; 3]],
+    };
+    let gp107_fs = GrFloorsweeping {
+        gpc_mask: 0x03,
+        tpc_masks: [0x07, 0x07, 0, 0, 0, 0, 0, 0],
+    };
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1370_00a1, 0x1c81_10de, gp107_fs, Some(gp107_pes));
+    let (st, params) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    assert_eq!(
+        parse_entries(&params, false),
+        (
+            String::from("0.0 1.0 0.1 1.1 0.2 1.2"),
+            std::vec![0, 0, 1, 1, 2, 2],
+            6
+        )
+    );
+
+    // 4. Without gr_pes (or with invalid gr_pes) Pascal falls back cleanly; GV100 ignores gr_pes.
+    let (mut node, who, client, subdev) = make_subdev(0x1320_00a1, 0x1b06_10de, ti_fs, None);
+    let (st, fallback) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    let mut invalid_pes = ti_pes;
+    invalid_pes.masks[5] = [0, 0, 0];
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1320_00a1, 0x1b06_10de, ti_fs, Some(invalid_pes));
+    let (st, from_invalid) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    assert_eq!(from_invalid, fallback);
+
+    let (mut node, who, client, subdev) = make_subdev(0x1400_00a1, 0x1db5_10de, ti_fs, None);
+    let (st, gv100_without) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    let (mut node, who, client, subdev) =
+        make_subdev(0x1400_00a1, 0x1db5_10de, ti_fs, Some(ti_pes));
+    let (st, gv100_with) = run_121b(&mut node, who, client, subdev, 9240);
+    assert_eq!(st, 0);
+    assert_eq!(gv100_with, gv100_without);
+
+    // 5. Undersized buffer returns INVALID_PARAM_STRUCT directly.
+    let mut short = [0u8; 64];
+    assert_eq!(
+        gr_global_sm_order_pascal(&ti_pes, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+}
+
+#[test]
+fn gp10x_recorded_engine_lists_are_board_scoped() {
+    for (boot, pci, fuse_read) in [
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1320_00a1, 0x1b00_10de, true),
+        (0x1340_00a1, 0x1b81_10de, true),
+        (0x1360_00a1, 0x1c03_10de, true),
+        (0x1370_00a1, 0x1c82_10de, true),
+        (0x1370_00a1, 0x1cba_10de, true),
+        (0x1340_00a1, 0x1b06_10de, true),
+        (0x1360_00a1, 0x1c07_10de, true),
+        (0x1320_00a1, 0x1c07_10de, true),
+        (0x1320_00a1, 0x1b81_10de, true),
+        // Swept, but the display fuse was never read: no list, as on the generic path.
+        (0x1320_00a1, 0x1b06_10de, false),
+        (0x1320_00a1, 0x1b00_10de, false),
+        (0x1340_00a1, 0x1b81_10de, false),
+        (0x1360_00a1, 0x1c07_10de, false),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (pci >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot, pci, 0x10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut registers = [0xbadf_5040; super::node::ATTACH_REGISTERS.len()];
+        registers[0] = 0xa;
+        registers[1] = 1;
+        node.gpu_attach_registers(0, &registers).unwrap();
+        if !fuse_read {
+            node.gpus.facts_mut(0xb300).unwrap().display_fuse = None;
+        }
+        let mut expected = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
+        if !fuse_read {
+            assert!(node.gpus.facts(0xb300).unwrap().engine_stage().is_none());
+        } else if (pci == 0x1b06_10de && boot == 0x1320_00a1)
+            || (pci == 0x1b81_10de && boot == 0x1340_00a1)
+        {
+            expected[..4].copy_from_slice(&10u32.to_le_bytes());
+            for (i, engine) in [1u32, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26]
+                .iter()
+                .enumerate()
+            {
+                expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&engine.to_le_bytes());
+            }
+        } else if pci == 0x1c07_10de && boot == 0x1360_00a1 {
+            expected[..4].copy_from_slice(&7u32.to_le_bytes());
+            for (i, engine) in [1u32, 9, 10, 11, 12, 0x22, 0x26].iter().enumerate() {
+                expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&engine.to_le_bytes());
+            }
+        } else if matches!(pci, 0x1cba_10de | 0x1c82_10de) {
+            assert_eq!(
+                kernel_ce::gp107_four_copy_engine_list(&mut expected, false),
+                status::OK
+            );
+        } else {
+            let facts = node.gpus.facts(0xb300).unwrap();
+            let stage = facts.engine_stage().unwrap();
+            assert_eq!(
+                kernel_ce::engines_for_arch(facts.arch(), stage, &mut expected),
+                status::OK
+            );
+        }
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let mut request = [0u8; 32];
+        request[..4].copy_from_slice(&client.to_le_bytes());
+        request[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        request[8..12].copy_from_slice(&CMD_ENGINES.to_le_bytes());
+        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        request[24..28].copy_from_slice(&(kernel_ce::ENGINES_BYTES as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
+        let (rc, reply) = escape_call(&mut node, &call, &request, &mut params);
+        let status = if fuse_read {
+            0
+        } else {
+            status::NOT_SUPPORTED.0
+        };
+        assert_eq!((rc, word(&reply, 28)), (0, status));
+        assert_eq!(params, expected, "boot={boot:08x} pci={pci:08x}");
+    }
 }

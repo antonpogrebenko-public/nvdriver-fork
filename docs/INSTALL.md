@@ -326,13 +326,56 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
+
+On GP107, the optional `gp107-nvenc.fw` pack enables the first hardware
+encoder. The extraction command above includes it. Without the pack, CUDA
+remains available and encoder allocations are rejected. The installer
+extracts and installs this pack by default when the matching RM object is
+available. H.264 encoding has been verified only on the Quadro P2000 Mobile.
+A [Quadro P620 report](https://github.com/nvdriver/nvdriver/pull/332#issuecomment-7487612224)
+describes an encoder hang followed by CUDA context creation failures; the
+cause is unresolved. To use CUDA without the optional encoder firmware,
+set `EXTRACT_FIRMWARE=0` when running the installer, supply the other
+required firmware separately, and omit `gp107-nvenc.fw` from both the
+staged `target/firmware/nvidia-rs/` tree and the installed firmware search
+paths. Disabling automatic extraction alone does not prevent the installer
+from copying an already staged pack.
+
+GP102, GP104 and GP106 run the same signed Pascal CUDA runtime but do not
+initialize NVENC. Encoder allocations on those chips are rejected before
+scheduling work.
+
+If GP107 initialization stops for insufficient memory, look in the kernel
+log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
+hexadecimal value is the effective usable VRAM in MiB (after any
+`vram_limit_mb` cap). Check that cap first. A zero value can
+indicate that the platform firmware did not initialize the GPU. Check the
+platform's GPU initialization and firmware configuration before retrying;
+do not treat a zero value as a working CUDA device.
 
 ### GP104 recovery after a Devinit DMA timeout
 
 If a Tesla P4 or GTX 1070 logs `Devinit DMA retained`, close its clients and unbind it from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. Cleanup checks for disabled bus mastering and drained PCIe transactions while the function is unbound.
 
 Binding the function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle. The driver can also release the buffers when PCI reports a physical disconnect.
+
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+A retry does not clear a quarantine.
+
+If firmware retirement fails and the driver reports that a reboot is required,
+`dmesg` shows the quarantine reason (`GP107 runtime quarantined` and the stored
+runtime error) while the device is still bound. The driver retains the hardware
+backing and keeps the module pinned. Reboot before trying to bind this GPU
+again or unload the module.
 
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
