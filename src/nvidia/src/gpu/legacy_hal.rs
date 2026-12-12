@@ -3040,4 +3040,66 @@ mod tests {
         assert!(!chip::ChipId::Gp102.posts_in_signed_runtime_gate(chip::TESLA_P4_PCI_DEVICE));
         assert!(!chip::ChipId::Gp107.posts_in_signed_runtime_gate(chip::GTX_1080_TI_PCI_DEVICE));
     }
+
+    /// Cargo does not compile the kernel glue; pin that its three cold-POST gates ask the
+    /// predicate, and that a failed POST leaves the open before any framebuffer read.
+    #[test]
+    fn pascal_cold_post_gates_use_the_predicate_and_fail_closed() {
+        let glue = include_str!("../../kernel/adapter_start.rs");
+        let signed = glue
+            .split_once("fn try_gp107_signed_runtime(")
+            .and_then(|(_, rest)| rest.split_once("fn boot_maxwell_pascal_pre_gsp_inner("))
+            .map(|(signed, _)| signed)
+            .expect("signed runtime gate");
+        let geometry = signed
+            .find("read_usable_bytes(")
+            .expect("framebuffer geometry read");
+        let gate = &signed[..geometry];
+        let admit = gate
+            .find("profile.id.takes_pascal_devinit_cold_post(device)")
+            .expect("signed gate asks the predicate");
+        let settled = gate
+            .find("gp104_devinit_settled(&mut guard)")
+            .expect("settled check");
+        let defer = gate
+            .find("if !profile.id.posts_in_signed_runtime_gate(device) {")
+            .expect("boards outside the signed gate defer to the legacy path");
+        let post = gate
+            .find("gp104_runtime_vram(&mut guard, profile.id, device, firmware)?;")
+            .expect("a failed cold POST returns before the geometry read");
+        assert!(admit < settled && settled < defer && defer < post);
+        assert!(gate[defer..post].contains("return Ok(false);"));
+        assert!(
+            !gate.contains("ChipId::Gp104"),
+            "signed gate is chip-specific again"
+        );
+
+        let legacy = glue
+            .split_once("fn boot_maxwell_pascal_pre_gsp_inner(")
+            .and_then(|(_, rest)| rest.split_once("let posted_vram = if runtime {"))
+            .and_then(|(_, rest)| rest.split_once("let probed_vram_bytes"))
+            .map(|(legacy, _)| legacy)
+            .expect("legacy cold-POST gate");
+        let admit = legacy
+            .find("if profile.id.takes_pascal_devinit_cold_post(device) {")
+            .expect("legacy gate asks the predicate");
+        let post = legacy
+            .find("gp104_runtime_vram(&mut guard, profile.id, device, &legacy_fw)?")
+            .expect("a failed cold POST fails the legacy open");
+        assert!(admit < post);
+
+        let bringup = include_str!("../../kernel/devinit_bringup.rs");
+        let vram = bringup
+            .split_once("pub(crate) fn gp104_runtime_vram(")
+            .map(|(_, rest)| rest)
+            .expect("gp104_runtime_vram");
+        let refuse = vram
+            .find("if !chip.takes_pascal_devinit_cold_post(device) {\n        return Ok(None);")
+            .expect("gp104_runtime_vram asks the predicate");
+        let progress = vram.find("devinit_progress()").expect("progress read");
+        assert!(
+            refuse < progress,
+            "the board list is checked before any register state"
+        );
+    }
 }
