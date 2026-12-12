@@ -109,6 +109,7 @@ pub mod gp107_sec2;
 pub mod gp107_userd;
 pub mod gp107_voltage;
 pub mod gp107_wpr;
+pub mod gp10x_boost3;
 pub mod gp10x_fan;
 pub mod gp10x_gr_buffers;
 pub mod gp10x_mclk_p0;

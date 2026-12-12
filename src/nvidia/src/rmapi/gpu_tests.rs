@@ -11010,6 +11010,111 @@ fn gv100_pcie_fallback_and_vbios_pwr_limits_override() {
     assert_eq!(sxm2.pwr_limits().max_mw, 300_000);
 }
 
+/// GTX 1080 Ti (GP102, 10de:1b06) power policy envelope: min 125 W, default and enforced max
+/// 250 W. Out-of-range `-pl` requests (< 125 W or > 250 W) are rejected cleanly and
+/// `power.limit` (0x2080a61d), `enforced.power.limit` (0x2080a61f), and control (0x2080a61a)
+/// stay truthful and in sync.
+#[test]
+fn gp102_gtx1080ti_power_limits_are_125_to_300_w_and_reject_out_of_range() {
+    let limits = |sub: &mut Gp100Subdevice| {
+        let mut info = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
+        (word(&info, 0x3f0), word(&info, 0x3f4), word(&info, 0x3f8))
+    };
+    let request = |client: u8, mw: u32| {
+        let mut req = std::vec![0u8; 12];
+        req[0] = 0;
+        req[1] = client;
+        req[4..8].copy_from_slice(&mw.to_le_bytes());
+        req
+    };
+    let requested_mw = |sub: &mut Gp100Subdevice| {
+        let mut out = request(0xfe, 0);
+        assert_eq!(
+            sub.control(CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT, &mut out),
+            0
+        );
+        word(&out, 4)
+    };
+    let enforced_mw = |sub: &mut Gp100Subdevice| {
+        let mut out = std::vec![0u8; 8];
+        assert_eq!(
+            sub.control(CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET, &mut out),
+            0
+        );
+        word(&out, 4)
+    };
+    let control_mw = |sub: &mut Gp100Subdevice| {
+        let mut out = std::vec![0u8; 4432];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_CONTROL, &mut out), 0);
+        word(&out, 0x208)
+    };
+
+    let mut ti = Gp100Subdevice::with_chip(0x1320_00a1, 0x1b06_10de);
+    assert_eq!(ti.facts().power_limit_mw, 250_000);
+    assert_eq!(limits(&mut ti), (125_000, 250_000, 300_000));
+    assert_eq!(requested_mw(&mut ti), 250_000);
+    assert_eq!(enforced_mw(&mut ti), 250_000);
+    assert_eq!(control_mw(&mut ti), 250_000);
+
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    // Valid limits (in-range, rated, and the VBIOS table max of 300 W).
+    for mw in [180_000u32, 125_000, 250_000, 300_000, 180_000] {
+        assert_eq!(ti.control(set, &mut request(0xfe, mw)), 0);
+        assert_eq!(ti.facts().power_limit_mw, mw);
+        assert_eq!(requested_mw(&mut ti), mw);
+        assert_eq!(enforced_mw(&mut ti), mw);
+        assert_eq!(control_mw(&mut ti), mw);
+    }
+
+    // Out-of-range limits rejected cleanly without mutating stored limit.
+    for bad_mw in [0u32, 100_000, 124_999, 300_001, 301_000, 350_000] {
+        assert_eq!(
+            ti.control(set, &mut request(0xfe, bad_mw)),
+            status::INVALID_ARGUMENT.0,
+            "bad_mw={bad_mw}"
+        );
+        assert_eq!(ti.facts().power_limit_mw, 180_000);
+        assert_eq!(requested_mw(&mut ti), 180_000);
+        assert_eq!(enforced_mw(&mut ti), 180_000);
+    }
+
+    // Reset via 0xffffffff restores default 250 W.
+    assert_eq!(ti.control(set, &mut request(0xfd, 0xffff_ffff)), 0);
+    assert_eq!(ti.facts().power_limit_mw, 250_000);
+    assert_eq!(requested_mw(&mut ti), 250_000);
+    assert_eq!(enforced_mw(&mut ti), 250_000);
+}
+
+/// A stored 250 W override on a board whose VBIOS default is 220 W is the cap both RM facts
+/// and the Boost 3.0 governor enforce. 250 W is also the static GP102 fallback, so it must
+/// not be treated as "unset". An empty slot still resolves to the VBIOS default.
+#[test]
+fn gp102_stored_250w_on_220w_default_is_the_rm_and_governor_cap() {
+    use crate::gpu::gp10x_boost3::resolve_power_limit_mw;
+    use crate::rmapi::nvml_ctrl::{PwrLimits, GP102_GTX_1080_TI_PWR_LIMITS};
+
+    let limits = PwrLimits {
+        min_mw: 130_000,
+        default_mw: 220_000,
+        max_mw: 260_000,
+    };
+    let stored = GP102_GTX_1080_TI_PWR_LIMITS.default_mw;
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0, 0xa1);
+    facts.set_vbios_pwr_limits(limits, false);
+    assert_eq!(facts.power_limit_mw, limits.default_mw);
+
+    let cap = limits.resolve_stored(stored);
+    facts.vbios_pwr_limits = Some(limits);
+    facts.power_limit_mw = cap;
+    let governor = resolve_power_limit_mw(limits.min_mw, limits.default_mw, limits.max_mw, stored)
+        .expect("250 W is inside this board's envelope");
+    assert_eq!(cap, 250_000);
+    assert_eq!(governor, 250_000);
+    assert_eq!(facts.power_limit_mw, governor);
+    assert_eq!(limits.resolve_stored(0), limits.default_mw);
+}
+
 /// Runs `cmd` on a fresh subdevice of a GPU with the given `PMC_BOOT_0` and PCI device id,
 /// with a caller-filled parameter block, and returns `(status, reply)`.
 fn subdevice_control_on(boot0: u32, device_id: u16, cmd: u32, params: Vec<u8>) -> (u32, Vec<u8>) {

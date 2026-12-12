@@ -80,6 +80,7 @@ struct nv_rs_gpu_owner {
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
+    bool runtime_fast_tick;
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
@@ -312,6 +313,118 @@ static unsigned int gp10x_thermal_trip_c = 0;
 module_param(gp10x_thermal_trip_c, uint, 0644);
 MODULE_PARM_DESC(gp10x_thermal_trip_c, "Override GP102 thermal safety-net soft MCLK P0->P8 trip threshold in C (0=default 90C; 30..90 accepted, e.g. 60 for idle testing; any other value is ignored and the default applies). After a trip, memory P0 is denied until the die has cooled for 30 s and then returns at the next boost acquisition, not during the running one");
 u32 nv_rs_gp10x_thermal_trip_c(void) { return READ_ONCE(gp10x_thermal_trip_c); }
+static unsigned int gp10x_thermal_target_c = 0;
+module_param(gp10x_thermal_target_c, uint, 0644);
+MODULE_PARM_DESC(gp10x_thermal_target_c, "Optional GP102 Boost 3.0 thermal target override in C (0=VBIOS default e.g. 84C; allowed 60..=VBIOS target so governor backs off earlier; gp10x_thermal_trip_c safety net keeps priority; overridable per-BDF via gp10x_thermal_target_c_map)");
+u32 nv_rs_gp10x_thermal_target_c(void) { return READ_ONCE(gp10x_thermal_target_c); }
+static char gp10x_thermal_target_c_map[256] = "";
+static atomic_t gp10x_thermal_target_c_map_gen = ATOMIC_INIT(1);
+static int gp10x_thermal_target_c_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_thermal_target_c_map_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_thermal_target_c_map_ops = {
+    .set = gp10x_thermal_target_c_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string gp10x_thermal_target_c_map_kps = {
+    .maxlen = sizeof(gp10x_thermal_target_c_map),
+    .string = gp10x_thermal_target_c_map,
+};
+module_param_cb(gp10x_thermal_target_c_map, &gp10x_thermal_target_c_map_ops,
+                &gp10x_thermal_target_c_map_kps, 0644);
+MODULE_PARM_DESC(gp10x_thermal_target_c_map, "Optional per-PCI-BDF GP102 thermal target overrides in C, e.g. '0000:01:00.0=78,02:00.0=0' (0=VBIOS target; absent entry uses gp10x_thermal_target_c)");
+size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out)
+{
+    size_t n, i;
+    u32 gen;
+    if (!out || cap == 0) {
+        if (gen_out)
+            *gen_out = 0;
+        return 0;
+    }
+    kernel_param_lock(THIS_MODULE);
+    gen = (u32)atomic_read(&gp10x_thermal_target_c_map_gen);
+    n = strnlen(gp10x_thermal_target_c_map, sizeof(gp10x_thermal_target_c_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gp10x_thermal_target_c_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    if (gen_out)
+        *gen_out = gen;
+    return n;
+}
+static unsigned int gp10x_boost3 = 0;
+module_param(gp10x_boost3, uint, 0444);
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled)");
+u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
+static unsigned int gp10x_boost3_max_mv = 0;
+module_param(gp10x_boost3_max_mv, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost3_max_mv, "Optional GP102 Boost 3.0 voltage ceiling in mV (0=stock V_rel(T) up to 1068 mV; allowed rated..=1068 mV, never below rated point or above stock; overridable per-BDF via gp10x_boost3_max_mv_map)");
+u32 nv_rs_gp10x_boost3_max_mv(void) { return READ_ONCE(gp10x_boost3_max_mv); }
+static char gp10x_boost3_max_mv_map[256] = "";
+static atomic_t gp10x_boost3_max_mv_map_gen = ATOMIC_INIT(1);
+static int gp10x_boost3_max_mv_map_set(const char *val, const struct kernel_param *kp)
+{
+    int ret = param_set_copystring(val, kp);
+    if (ret == 0) {
+        smp_wmb();
+        atomic_inc(&gp10x_boost3_max_mv_map_gen);
+    }
+    return ret;
+}
+static const struct kernel_param_ops gp10x_boost3_max_mv_map_ops = {
+    .set = gp10x_boost3_max_mv_map_set,
+    .get = param_get_string,
+};
+static struct kparam_string gp10x_boost3_max_mv_map_kps = {
+    .maxlen = sizeof(gp10x_boost3_max_mv_map),
+    .string = gp10x_boost3_max_mv_map,
+};
+module_param_cb(gp10x_boost3_max_mv_map, &gp10x_boost3_max_mv_map_ops,
+                &gp10x_boost3_max_mv_map_kps, 0644);
+MODULE_PARM_DESC(gp10x_boost3_max_mv_map, "Optional per-PCI-BDF GP102 Boost 3.0 voltage ceiling overrides in mV, e.g. '0000:01:00.0=950,02:00.0=0' (0=stock ceiling; absent entry uses gp10x_boost3_max_mv)");
+size_t nv_rs_gp10x_boost3_max_mv_map_copy(u8 *out, size_t cap, u32 *gen_out)
+{
+    size_t n, i;
+    u32 gen;
+    if (!out || cap == 0) {
+        if (gen_out)
+            *gen_out = 0;
+        return 0;
+    }
+    kernel_param_lock(THIS_MODULE);
+    gen = (u32)atomic_read(&gp10x_boost3_max_mv_map_gen);
+    n = strnlen(gp10x_boost3_max_mv_map, sizeof(gp10x_boost3_max_mv_map));
+    if (n > cap)
+        n = cap;
+    for (i = 0; i < n; i++) {
+        WRITE_ONCE(out[i], (u8)gp10x_boost3_max_mv_map[i]);
+        barrier();
+    }
+    kernel_param_unlock(THIS_MODULE);
+    if (gen_out)
+        *gen_out = gen;
+    return n;
+}
+static unsigned int gp10x_boost3_inject_fault = 0;
+module_param(gp10x_boost3_inject_fault, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost3_inject_fault, "Test-only GP102 Boost 3.0 fault injection (0=off, 1=one-shot PMGR 0xffff, 2=persistent PMGR 0xffff, 3=implausible power, 4=one-shot transition 0x56, 5=one-shot PMGR 0xffff + step-down 0x56)");
+u32 nv_rs_gp10x_boost3_inject_fault(void) { return READ_ONCE(gp10x_boost3_inject_fault); }
+/* One-shot modes are taken with a compare-and-swap, so a mode written between the
+ * worker's read and its clear is kept for the next tick instead of being lost. */
+bool nv_rs_gp10x_boost3_consume_inject_fault(u32 observed)
+{
+    return cmpxchg(&gp10x_boost3_inject_fault, observed, 0) == observed;
+}
 static char v100_hbm_ndiv_map[256] = "";
 static atomic_t v100_hbm_ndiv_map_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_map_set(const char *val, const struct kernel_param *kp)
@@ -1061,6 +1174,26 @@ bool nv_rs_runtime_clock_mmio_allowed(struct nv_rs_pci *pci)
            !READ_ONCE(owner->runtime_abandon) && !READ_ONCE(owner->runtime_stop_req);
 }
 
+void nv_rs_runtime_set_fast_tick(struct nv_rs_pci *pci, bool fast)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned long fast_tick;
+
+    if (!owner)
+        return;
+    WRITE_ONCE(owner->runtime_fast_tick, fast);
+    if (!fast)
+        return;
+    /* The pending deadline was armed with the slow period: pull it in, or the
+     * first fast tick comes up to a full slow period late. The caller is the
+     * runtime worker, whose next park already waits with the fast period. */
+    fast_tick = jiffies + msecs_to_jiffies(200);
+    mutex_lock(&owner->runtime_clock_lock);
+    if (time_after(owner->runtime_clock_tick, fast_tick))
+        owner->runtime_clock_tick = fast_tick;
+    mutex_unlock(&owner->runtime_clock_lock);
+}
+
 bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1071,7 +1204,7 @@ bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
     mutex_lock(&owner->runtime_clock_lock);
     if (owner->runtime_clock_available && !READ_ONCE(owner->runtime_stop_req) &&
         time_after_eq(jiffies, owner->runtime_clock_tick)) {
-        owner->runtime_clock_tick = jiffies + msecs_to_jiffies(1000);
+        owner->runtime_clock_tick = jiffies + msecs_to_jiffies(READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000);
         due = true;
     }
     mutex_unlock(&owner->runtime_clock_lock);
@@ -1363,6 +1496,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    WRITE_ONCE(owner->runtime_fast_tick, false);
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -1452,6 +1586,7 @@ static void request_runtime_stop(struct nv_rs_gpu_owner *owner)
     smp_store_release(&owner->runtime_stopping, true);
     smp_store_release(&owner->runtime_started, false);
     owner->runtime_clock_available = false;
+    WRITE_ONCE(owner->runtime_fast_tick, false);
     WRITE_ONCE(owner->runtime_stop_req, true);
     if (owner->runtime_clock_pending) {
         /* A request already taken by the worker still completes there. */
@@ -1828,6 +1963,101 @@ void nv_rs_fan_curve_effective_log(struct nv_rs_pci *pci, bool dry_run,
              info->pwm_slope0_c100 / 100u, info->pwm_slope0_c100 % 100u,
              info->pwm_slope1_c100 / 100u, info->pwm_slope1_c100 % 100u,
              pts);
+}
+void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
+{
+    pr_warn_ratelimited("nvidia_rs: gp10x_power_limit gpu=0x%08x: rejecting out-of-range limit %u mW (allowed %u..=%u mW)\n",
+            gpu_id, req_mw, min_mw, max_mw);
+}
+void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32 min_mw,
+                                          u32 max_mw, u32 fallback_mw)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_boost3: rejecting stored power limit %u mW (allowed %u..=%u mW); falling back to VBIOS rated %u mW\n",
+             bad_mw, min_mw, max_mw, fallback_mw);
+}
+void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
+                                        u32 gpc_mhz, u32 volt_mv)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_boost3: power limit %u mW cannot be met at ladder floor (drawing %u mW at %u MHz / %u mV); holding ladder floor\n",
+             limit_mw, draw_mw, gpc_mhz, volt_mv);
+}
+void nv_rs_gp10x_param_map_warn_log(struct nv_rs_pci *pci, const char *param_name,
+                                    const u8 *raw, size_t len, bool falls_back)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    char safe[129];
+    size_t i, n;
+
+    if (!dev || !param_name)
+        return;
+    n = raw ? (len < 128 ? len : 128) : 0;
+    for (i = 0; i < n; i++) {
+        u8 c = raw[i];
+        safe[i] = (c >= 0x20 && c <= 0x7e) ? (char)c : '?';
+    }
+    safe[n] = '\0';
+    if (falls_back)
+        dev_warn(dev, "%s: rejecting malformed BDF map entry '%s'; falling back to stock default\n",
+                 param_name, safe);
+    else
+        dev_warn(dev, "%s: ignoring malformed BDF map entry '%s'\n",
+                 param_name, safe);
+}
+void nv_rs_gp10x_thermal_target_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_c,
+                                            u32 min_c, u32 vbios_c)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_thermal_target_c: rejecting invalid override %u C from %s (allowed 0=VBIOS or %u..=%u C); falling back to VBIOS target %u C\n",
+             bad_c,
+             from_map ? "gp10x_thermal_target_c_map" : "gp10x_thermal_target_c",
+             min_c, vbios_c, vbios_c);
+}
+void nv_rs_gp10x_thermal_target_applied_log(struct nv_rs_pci *pci, u32 eff_c, u32 vbios_c)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_info(dev, "gp10x_thermal_target_c: enforcing thermal target %u C (VBIOS %u C)\n",
+             eff_c, vbios_c);
+}
+void nv_rs_gp10x_boost3_max_mv_invalid_log(struct nv_rs_pci *pci, bool from_map, u32 bad_mv,
+                                           u32 min_mv, u32 max_mv)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_warn(dev,
+             "gp10x_boost3_max_mv: rejecting invalid voltage cap %u mV from %s (allowed 0=stock or %u..=%u mV); falling back to stock ceiling\n",
+             bad_mv,
+             from_map ? "gp10x_boost3_max_mv_map" : "gp10x_boost3_max_mv",
+             min_mv, max_mv);
+}
+void nv_rs_gp10x_boost3_max_mv_applied_log(struct nv_rs_pci *pci, u32 cap_mv, u32 top_gpc_mhz,
+                                           u32 top_volt_mv)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    dev_info(dev,
+             "gp10x_boost3_max_mv: enforcing voltage ceiling %u mV (effective top ladder point %u MHz @ %u mV)\n",
+             cap_mv, top_gpc_mhz, top_volt_mv);
 }
 void nv_rs_fan_dry_run_log(struct nv_rs_pci *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref,
                            u8 class_id, u32 surface_offset, const u8 *data, size_t len)

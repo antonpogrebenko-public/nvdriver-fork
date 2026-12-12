@@ -158,7 +158,7 @@ fn point_at_or_above(
     chosen.ok_or(NvStatus::NOT_SUPPORTED)
 }
 
-fn slave_frequency(
+pub(crate) fn slave_frequency(
     fll: &[u8],
     mask: u32,
     master_mhz: u16,

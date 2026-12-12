@@ -94,6 +94,9 @@ struct nv_rs_fan_curve_info {
 /* Publish or clear (info == NULL) the active GP102 PMU effective fan curve summary. */
 void nv_rs_hwmon_set_fan_curve(u32 gpu_id, const struct nv_rs_fan_curve_info *info);
 
+/* Immediately publish GP10x power/voltage/clock telemetry (0 = unavailable / -ENODATA; gpc_mhz == U32_MAX leaves clock unchanged). */
+void nv_rs_hwmon_update_gp10x_telemetry(u32 gpu_id, u32 power_mw, u32 volt_uv, u32 gpc_mhz);
+
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 
