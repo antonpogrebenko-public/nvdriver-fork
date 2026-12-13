@@ -123,6 +123,7 @@ unsafe extern "C" {
         max_mw: u32,
         fallback_mw: u32,
     );
+    fn nv_rs_gp10x_boost3_off_log(pci: *mut c_void, reason: u32, detail: *const u32);
     fn nv_rs_gp10x_boost3_power_unmet_log(
         pci: *mut c_void,
         limit_mw: u32,
@@ -365,6 +366,7 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).vf_status).write(vf_status);
             core::ptr::addr_of_mut!((*ptr).vfe_get_buf).write(vfe_get_buf);
             core::ptr::addr_of_mut!((*ptr).pmgr_status).write(pmgr_status);
+            core::ptr::addr_of_mut!((*ptr).hold).write(gp10x_boost3::PowerHold::new());
             core::ptr::addr_of_mut!((*ptr).last_step_ns).write(0);
             core::ptr::addr_of_mut!((*ptr).last_refresh_ns).write(last_refresh_ns);
             core::ptr::addr_of_mut!((*ptr).last_logged_khz).write(last_logged_khz);
@@ -406,6 +408,13 @@ impl Drop for Boost3Box {
     }
 }
 
+fn boost3_off_log(io: &mut PmuIo<'_, '_>, reason: gp10x_boost3::Boost3Refusal) {
+    let detail = [0u32; 4];
+    unsafe {
+        nv_rs_gp10x_boost3_off_log(io.aperture.guard.pci_token(), reason as u32, detail.as_ptr());
+    }
+}
+
 /// Takes a one-shot fault-injection mode: true only if the parameter still held `mode`
 /// and this call cleared it. A mode written in between is left for the next tick.
 fn consume_inject_fault(mode: gp10x_boost3::Boost3InjectFault) -> bool {
@@ -424,6 +433,7 @@ struct Boost3State {
     vrel_uv: u32,
     rated_point: OperatingPoint,
     gov: gp10x_boost3::Boost3Governor,
+    hold: gp10x_boost3::PowerHold,
     ladder: ImageBuffer,
     vf_status: ImageBuffer,
     vfe_get_buf: ImageBuffer,
@@ -1398,6 +1408,11 @@ impl BoardGroups {
                 _ => {}
             }
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
+                let raw_period = io.register(gp107_voltage::VID_PERIOD_REGISTER).unwrap_or(u32::MAX);
+                let raw_duty = io.register(gp107_voltage::VID_DUTY_REGISTER).unwrap_or(u32::MAX);
+                io.note(0x4c47_0280, duty);
+                io.note(0x4c47_0281, raw_period);
+                io.note(0x4c47_0282, raw_duty);
                 return Err(pmu_ls_start::TIMEOUT);
             }
             unsafe { nv_rs_os_schedule_tick() };
@@ -1913,6 +1928,18 @@ impl Session {
             Ok(cfg) => cfg,
             Err(reason) => {
                 io.note(0x4c47_0260, reason as u32);
+                let detail = if reason == gp10x_boost3::Boost3Refusal::PowerPolicyTable {
+                    gp10x_boost3::power_policy_fault(tables.rom).map_or([0; 4], |f| f.words())
+                } else {
+                    [0; 4]
+                };
+                unsafe {
+                    nv_rs_gp10x_boost3_off_log(
+                        io.aperture.guard.pci_token(),
+                        reason as u32,
+                        detail.as_ptr(),
+                    );
+                }
                 return Ok(None);
             }
         };
@@ -1920,6 +1947,14 @@ impl Session {
             Ok(pair) => pair,
             Err(err) => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::Ina3221LiveProbe as u32);
+                let detail = [err.0, 0, 0, 0];
+                unsafe {
+                    nv_rs_gp10x_boost3_off_log(
+                        io.aperture.guard.pci_token(),
+                        gp10x_boost3::Boost3Refusal::Ina3221LiveProbe as u32,
+                        detail.as_ptr(),
+                    );
+                }
                 self.pmgr
                     .resolve_setup_fallback(self.transport_unhealthy(), err)?;
                 return Ok(None);
@@ -1972,6 +2007,7 @@ impl Session {
         let set_status = transport.execute(io, set_arr)?;
         if set_status != NvStatus::OK {
             io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::PmuVfeMonitor as u32);
+            boost3_off_log(io, gp10x_boost3::Boost3Refusal::PmuVfeMonitor);
             return if transport.has_failed() { Err(set_status) } else { Ok(None) };
         }
         drop(vfe_set_buf);
@@ -1982,10 +2018,12 @@ impl Session {
             Ok(Some(uv)) => uv,
             Ok(None) => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::PmuVfeMonitor as u32);
+                boost3_off_log(io, gp10x_boost3::Boost3Refusal::PmuVfeMonitor);
                 return Ok(None);
             }
             Err(err) => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::PmuVfeMonitor as u32);
+                boost3_off_log(io, gp10x_boost3::Boost3Refusal::PmuVfeMonitor);
                 return if transport.has_failed() { Err(err) } else { Ok(None) };
             }
         };
@@ -2007,6 +2045,7 @@ impl Session {
             Ok(n) if n > ladder.rated_idx() + 1 => n,
             _ => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::LadderBuild as u32);
+                boost3_off_log(io, gp10x_boost3::Boost3Refusal::LadderBuild);
                 return Ok(None);
             }
         };
@@ -2720,6 +2759,7 @@ impl ClockHardware {
                 b3.rated_point = target;
                 b3.last_logged_khz = target.clocks.gpc_khz;
                 if b3.gov.on_raise_at(rated_idx) {
+                    b3.hold.start_session();
                     b3.inject_transition_56 = false;
                     b3.last_unmet_power_limit_mw = 0;
                     b3.last_step_ns = 0;
@@ -3352,6 +3392,17 @@ impl ClockHardware {
             // Context is latched at rated after repeated failures; ensure clocks are never boosted.
             if gp10x_boost3::above_rated(self.current, rated) {
                 let _ = self.fail_closed_step_down(io, transport, rated, None);
+                return;
+            }
+            if let Some(b3) = self.boost3.as_mut() {
+                let rated_idx = b3.ladder().rated_idx();
+                if b3.gov.transition_retry_due(now, rated_idx) {
+                    io.note(0x4c47_026b, (8u32 << 16) | (b3.gov.transition_retries() & 0xffff));
+                    b3.hold.start_session();
+                    b3.last_step_ns = now;
+                    b3.fast_tick_on = true;
+                    unsafe { nv_rs_runtime_set_fast_tick(pci, true) };
+                }
             }
             return;
         }
@@ -3434,7 +3485,7 @@ impl ClockHardware {
             }
         }
 
-        let (outcome, target, live_rated, floor_point, consec, sess, log_unmet) = {
+        let (outcome, target, live_rated, floor_point, consec, sess, log_unmet, cur_idx, floor_idx) = {
             let Some(b3) = self.boost3.as_mut() else {
                 return;
             };
@@ -3450,6 +3501,7 @@ impl ClockHardware {
                 eff_thermal_target_c,
             );
             let cap_idx = b3.ladder().cap_index_for_voltage(eff_voltage_cap_uv);
+            let cur_idx = b3.gov.current_idx();
             let outcome = b3.gov.step_with_floor(
                 temp_c,
                 power_mw,
@@ -3486,6 +3538,8 @@ impl ClockHardware {
                 b3.gov.consecutive_failures(),
                 b3.gov.session_failures(),
                 log_unmet,
+                cur_idx,
+                floor_idx,
             )
         };
 
@@ -3505,6 +3559,32 @@ impl ClockHardware {
         if outcome.recovered {
             io.note(0x4c47_026b, (7u32 << 16) | (sess & 0xffff));
         }
+
+        let target = match (self.boost3.as_mut(), power_mw) {
+            (Some(b3), Some(sample_mw)) => {
+                let held_idx = {
+                    let b3: &mut Boost3State = b3;
+                    let ladder = unsafe {
+                        &*b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>()
+                    };
+                    b3.hold.adjust(
+                        ladder,
+                        sample_mw,
+                        eff_power_limit_mw,
+                        cur_idx,
+                        outcome.target_idx,
+                        floor_idx,
+                    )
+                };
+                if held_idx < outcome.target_idx {
+                    b3.gov.rebase(held_idx);
+                    b3.ladder().get(held_idx).unwrap_or(target)
+                } else {
+                    target
+                }
+            }
+            _ => target,
+        };
 
         if log_unmet {
             let draw_mw = power_mw.unwrap_or(0);
@@ -3545,7 +3625,14 @@ impl ClockHardware {
                     b3.fast_tick_on = false;
                 }
                 unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-                let _ = self.fail_closed_step_down(io, transport, live_rated, None);
+                let stepped = self.fail_closed_step_down(io, transport, live_rated, None);
+                if stepped.is_ok() && self.raised && self.current == live_rated {
+                    if let Some(b3) = self.boost3.as_mut() {
+                        if !b3.retire_requested && b3.gov.arm_transition_retry(now) {
+                            io.note(0x4c47_026b, (9u32 << 16) | (b3.gov.transition_retries() & 0xffff));
+                        }
+                    }
+                }
                 return;
             }
             self.emit_boost3_transition(io, target, power_mw, false);
@@ -4077,12 +4164,17 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) {
-        let active = unsafe { nv_rs_gp10x_mclk_p0() } != 0
-            || unsafe { nv_rs_gp10x_boost3() } != 0
-            || self.mclk_p0_active
-            || self.boost3.is_some()
-            || self.mclk_restore_failed
-            || self.thermal_guard.p0_denied();
+        let active = gp10x_mclk_p0::thermal_guard_wanted(gp10x_mclk_p0::ThermalGuardDemand {
+            mclk_mode_set: unsafe { nv_rs_gp10x_mclk_p0() } != 0,
+            boost3_set: unsafe { nv_rs_gp10x_boost3() } != 0,
+            mclk_p0_active: self.mclk_p0_active,
+            boost3_present: self.boost3.is_some(),
+            mclk_restore_failed: self.mclk_restore_failed,
+            p0_denied: self.thermal_guard.p0_denied(),
+            raised: self.raised,
+            clock_changed: self.clock_changed,
+            voltage_changed: self.voltage_changed,
+        });
         if !active || self.thermal_guard.is_latched() {
             return;
         }

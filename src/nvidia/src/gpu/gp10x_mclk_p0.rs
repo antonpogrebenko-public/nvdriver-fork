@@ -1607,6 +1607,31 @@ pub fn decode_gp100_temp_c(raw: u32) -> Option<u32> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThermalGuardDemand {
+    pub mclk_mode_set: bool,
+    pub boost3_set: bool,
+    pub mclk_p0_active: bool,
+    pub boost3_present: bool,
+    pub mclk_restore_failed: bool,
+    pub p0_denied: bool,
+    pub raised: bool,
+    pub clock_changed: bool,
+    pub voltage_changed: bool,
+}
+
+pub const fn thermal_guard_wanted(demand: ThermalGuardDemand) -> bool {
+    demand.mclk_mode_set
+        || demand.boost3_set
+        || demand.mclk_p0_active
+        || demand.boost3_present
+        || demand.mclk_restore_failed
+        || demand.p0_denied
+        || demand.raised
+        || demand.clock_changed
+        || demand.voltage_changed
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThermalAction {
     None,
@@ -3406,6 +3431,61 @@ mod tests {
         }
         assert_eq!(g.step(Some(84), false, 0), ThermalAction::CooldownCleared);
         assert!(!g.p0_denied());
+    }
+
+    #[test]
+    fn thermal_guard_runs_while_the_default_cuda_boost_is_raised() {
+        let idle = ThermalGuardDemand::default();
+        assert!(!thermal_guard_wanted(idle));
+        assert!(thermal_guard_wanted(ThermalGuardDemand {
+            raised: true,
+            ..idle
+        }));
+        assert!(thermal_guard_wanted(ThermalGuardDemand {
+            clock_changed: true,
+            ..idle
+        }));
+        assert!(thermal_guard_wanted(ThermalGuardDemand {
+            voltage_changed: true,
+            ..idle
+        }));
+        for demand in [
+            ThermalGuardDemand {
+                mclk_mode_set: true,
+                ..idle
+            },
+            ThermalGuardDemand {
+                boost3_set: true,
+                ..idle
+            },
+            ThermalGuardDemand {
+                mclk_p0_active: true,
+                ..idle
+            },
+            ThermalGuardDemand {
+                boost3_present: true,
+                ..idle
+            },
+            ThermalGuardDemand {
+                mclk_restore_failed: true,
+                ..idle
+            },
+            ThermalGuardDemand {
+                p0_denied: true,
+                ..idle
+            },
+        ] {
+            assert!(thermal_guard_wanted(demand), "{demand:?}");
+        }
+        let mut guard = ThermalGuard::default();
+        for _ in 0..THERMAL_STEPDOWN_SAMPLES + 2 {
+            assert_eq!(guard.sample(Some(90), false, false, 0), ThermalAction::None);
+        }
+        assert_eq!(
+            guard.sample(Some(THERMAL_HARD_LATCH_C), false, false, 0),
+            ThermalAction::HardLatch
+        );
+        assert!(guard.is_latched());
     }
 
     #[test]

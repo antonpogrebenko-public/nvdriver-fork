@@ -1980,6 +1980,32 @@ void nv_rs_gp10x_boost3_power_invalid_log(struct nv_rs_pci *pci, u32 bad_mw, u32
              "gp10x_boost3: rejecting stored power limit %u mW (allowed %u..=%u mW); falling back to VBIOS rated %u mW\n",
              bad_mw, min_mw, max_mw, fallback_mw);
 }
+void nv_rs_gp10x_boost3_off_log(struct nv_rs_pci *pci, u32 reason, const u32 *detail)
+{
+    static const char *const why[] = {
+        "unknown reason",
+        "not a GTX 1080 Ti",
+        "VBIOS BIT or performance token not found",
+        "VBIOS voltage rail table not accepted",
+        "VBIOS power policy table not accepted",
+        "VBIOS thermal policy table not accepted",
+        "VBIOS power sensor (INA3221) entry not accepted",
+        "VBIOS factory overclock table not accepted",
+        "power sensor (INA3221) did not answer through the PMU",
+        "PMU voltage monitor did not start",
+        "clock ladder could not be built",
+    };
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    u32 d[4] = { 0, 0, 0, 0 };
+
+    if (!dev)
+        return;
+    if (detail)
+        memcpy(d, detail, sizeof(d));
+    dev_warn(dev,
+             "gp10x_boost3: off, core clock stays at the rated point: %s (reason %u, detail %u 0x%08x 0x%08x 0x%08x)\n",
+             why[reason < ARRAY_SIZE(why) ? reason : 0], reason, d[0], d[1], d[2], d[3]);
+}
 void nv_rs_gp10x_boost3_power_unmet_log(struct nv_rs_pci *pci, u32 limit_mw, u32 draw_mw,
                                         u32 gpc_mhz, u32 volt_mv)
 {

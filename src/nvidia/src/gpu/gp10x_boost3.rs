@@ -111,6 +111,11 @@ pub const BOOST3_RECOVERY_GOOD_SAMPLES: u32 = 2;
 /// Consecutive ticks held at ladder floor (index 0) while power still exceeds the enforced
 /// power limit before reporting that the limit cannot be met at the rated operating point.
 pub const BOOST3_FLOOR_LIMIT_UNMET_TICKS: u32 = 5;
+pub const BOOST3_TRANSITION_RETRY_COOLOFF_NS: u64 = 10_000_000_000;
+pub const BOOST3_MAX_TRANSITION_RETRIES: u32 = 3;
+pub const POWER_HOLD_WINDOW: usize = 10;
+pub const POWER_HOLD_GUARD_MW: u32 = 5_000;
+pub const POWER_HOLD_RELAX_TICKS: u32 = 25;
 
 /// Resolve the enforced GP102 Boost 3.0 power limit in milliwatts.
 ///
@@ -876,15 +881,79 @@ where
 /// rather than clamped: a clamped minimum would advertise and accept limits the table
 /// itself excludes.
 pub fn power_envelope_mw(min_mw: u32, rated_mw: u32, max_mw: u32) -> Option<(u32, u32, u32)> {
-    if min_mw < MIN_POWER_LIMIT_MW
-        || min_mw > rated_mw
+    if min_mw > rated_mw
         || rated_mw > max_mw
-        || max_mw > MAX_POWER_LIMIT_MW
+        || !(MIN_POWER_LIMIT_MW..=MAX_POWER_LIMIT_MW).contains(&rated_mw)
         || min_mw > MAX_RATED_POWER_MW
     {
         return None;
     }
-    Some((min_mw, rated_mw.min(MAX_RATED_POWER_MW), max_mw))
+    let rated_mw = rated_mw.min(MAX_RATED_POWER_MW);
+    Some((
+        if min_mw < MIN_POWER_LIMIT_MW {
+            MIN_POWER_LIMIT_MW
+        } else {
+            min_mw
+        },
+        rated_mw,
+        if max_mw > MAX_POWER_LIMIT_MW {
+            MAX_POWER_LIMIT_MW
+        } else {
+            max_mw
+        },
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerPolicyFault {
+    NoPointer,
+    OutOfRom {
+        ptr: u32,
+    },
+    Header {
+        ver: u8,
+        hsz: u8,
+        esz: u8,
+        cnt: u8,
+    },
+    Truncated {
+        hsz: u8,
+        esz: u8,
+        cnt: u8,
+    },
+    NoTotalGpuEntry {
+        cnt: u8,
+        types: u32,
+    },
+    Envelope {
+        min_mw: u32,
+        rated_mw: u32,
+        max_mw: u32,
+    },
+}
+
+impl PowerPolicyFault {
+    pub const fn words(self) -> [u32; 4] {
+        match self {
+            Self::NoPointer => [1, 0, 0, 0],
+            Self::OutOfRom { ptr } => [2, ptr, 0, 0],
+            Self::Header { ver, hsz, esz, cnt } => [
+                3,
+                (ver as u32) << 24 | (hsz as u32) << 16 | (esz as u32) << 8 | cnt as u32,
+                0,
+                0,
+            ],
+            Self::Truncated { hsz, esz, cnt } => {
+                [4, (hsz as u32) << 16 | (esz as u32) << 8 | cnt as u32, 0, 0]
+            }
+            Self::NoTotalGpuEntry { cnt, types } => [5, cnt as u32, types, 0],
+            Self::Envelope {
+                min_mw,
+                rated_mw,
+                max_mw,
+            } => [6, min_mw, rated_mw, max_mw],
+        }
+    }
 }
 
 /// Diagnostic code emitted via `io.note(0x4c47_0260, reason as u32)` on clean refusal.
@@ -980,29 +1049,52 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     Ok(rel_vfe)
 }
 
-fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
+fn inspect_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), PowerPolicyFault> {
     let ptr = le::get::u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
-        .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
-    let tbl = rom.get(ptr..).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    if tbl.len() < 38 || tbl[0] != 0x30 || tbl[1] < 38 || tbl[2] < 46 || tbl[3] == 0 {
-        return Err(Boost3Refusal::PowerPolicyTable);
+        .ok_or(PowerPolicyFault::NoPointer)?;
+    let tbl = rom
+        .get(ptr as usize..)
+        .filter(|tbl| tbl.len() >= 38)
+        .ok_or(PowerPolicyFault::OutOfRom { ptr })?;
+    let (ver, hsz, esz, cnt) = (tbl[0], tbl[1], tbl[2], tbl[3]);
+    if ver != 0x30 || hsz < 38 || esz < 46 || cnt == 0 {
+        return Err(PowerPolicyFault::Header { ver, hsz, esz, cnt });
     }
-    let hsz = usize::from(tbl[1]);
-    let esz = usize::from(tbl[2]);
-    let cnt = usize::from(tbl[3]);
-    let end = hsz.saturating_add(cnt.saturating_mul(esz));
-    let entries = tbl.get(hsz..end).ok_or(Boost3Refusal::PowerPolicyTable)?;
-    for entry in entries.chunks_exact(esz) {
+    let (h, e) = (usize::from(hsz), usize::from(esz));
+    let end = h.saturating_add(usize::from(cnt).saturating_mul(e));
+    let entries = tbl
+        .get(h..end)
+        .ok_or(PowerPolicyFault::Truncated { hsz, esz, cnt })?;
+    let mut types = 0u32;
+    for (index, entry) in entries.chunks_exact(e).enumerate() {
+        if index < 4 {
+            types |= u32::from(entry[0]) << (8 * index);
+        }
         if entry[0] == POWER_POLICY_TYPE_TOTAL_GPU && entry[1] == 0 {
-            let min_mw = le::get::u32(entry, 2).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let rated_mw = le::get::u32(entry, 6).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            let max_mw = le::get::u32(entry, 10).ok_or(Boost3Refusal::PowerPolicyTable)?;
-            return power_envelope_mw(min_mw, rated_mw, max_mw)
-                .ok_or(Boost3Refusal::PowerPolicyTable);
+            let word = |at: usize| le::get::u32(entry, at).unwrap_or(0);
+            let (min_mw, rated_mw, max_mw) = (word(2), word(6), word(10));
+            return power_envelope_mw(min_mw, rated_mw, max_mw).ok_or(PowerPolicyFault::Envelope {
+                min_mw,
+                rated_mw,
+                max_mw,
+            });
         }
     }
-    Err(Boost3Refusal::PowerPolicyTable)
+    Err(PowerPolicyFault::NoTotalGpuEntry { cnt, types })
+}
+
+fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
+    inspect_power_limits_mw(rom, perf).map_err(|_| Boost3Refusal::PowerPolicyTable)
+}
+
+pub fn power_policy_fault(rom: &[u8]) -> Option<PowerPolicyFault> {
+    let bit = rom_bit::locate(rom, 0).ok()?;
+    if bit.status != NvStatus::OK {
+        return None;
+    }
+    let perf = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Perf).ok()?;
+    inspect_power_limits_mw(rom, perf).err()
 }
 
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
@@ -1775,6 +1867,116 @@ pub fn select_rated_operating_point(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerHold {
+    window: [u64; POWER_HOLD_WINDOW],
+    filled: usize,
+    next: usize,
+    ceiling_khz: u32,
+    calm_ticks: u32,
+}
+
+impl Default for PowerHold {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PowerHold {
+    pub const fn new() -> Self {
+        Self {
+            window: [0; POWER_HOLD_WINDOW],
+            filled: 0,
+            next: 0,
+            ceiling_khz: 0,
+            calm_ticks: 0,
+        }
+    }
+
+    pub fn start_session(&mut self) {
+        self.window = [0; POWER_HOLD_WINDOW];
+        self.filled = 0;
+        self.next = 0;
+        self.calm_ticks = 0;
+    }
+
+    pub const fn ceiling_khz(&self) -> u32 {
+        self.ceiling_khz
+    }
+
+    fn weight(ladder: &Boost3Ladder, idx: usize) -> u64 {
+        ladder.get(idx).map_or(0, |point| {
+            let mhz = u64::from(point.clocks.gpc_khz / 1000);
+            let mv = u64::from(point.rail.target_uv / 1000);
+            mhz * mv * mv
+        })
+    }
+
+    pub fn adjust(
+        &mut self,
+        ladder: &Boost3Ladder,
+        power_mw: u32,
+        limit_mw: u32,
+        cur_idx: usize,
+        target_idx: usize,
+        floor_idx: usize,
+    ) -> usize {
+        let here = Self::weight(ladder, cur_idx);
+        self.window[self.next] = (u64::from(power_mw) << 32)
+            .checked_div(here)
+            .unwrap_or(u64::MAX);
+        self.next = (self.next + 1) % POWER_HOLD_WINDOW;
+        self.filled = (self.filled + 1).min(POWER_HOLD_WINDOW);
+        let peak = self.window[..self.filled]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(u64::MAX);
+        let khz = |idx: usize| ladder.get(idx).map_or(0, |point| point.clocks.gpc_khz);
+
+        let mut target = target_idx;
+        if power_mw > limit_mw.saturating_sub(POWER_HOLD_GUARD_MW) {
+            if target >= cur_idx && cur_idx > floor_idx {
+                target = cur_idx - 1;
+            }
+            if target < cur_idx {
+                self.ceiling_khz = khz(target);
+                self.calm_ticks = 0;
+            }
+            return target;
+        }
+
+        let fits = |idx: usize| {
+            let there = Self::weight(ladder, idx);
+            there != 0
+                && peak.saturating_mul(there) >> 32
+                    <= u64::from(limit_mw.saturating_sub(POWER_HOLD_GUARD_MW))
+        };
+        let ceiling_idx = if self.ceiling_khz == 0 {
+            usize::MAX
+        } else {
+            ladder.index_at_or_below(self.ceiling_khz)
+        };
+        if target > cur_idx {
+            let mut allowed = target.min(ceiling_idx).max(cur_idx);
+            while allowed > cur_idx && !fits(allowed) {
+                allowed -= 1;
+            }
+            target = allowed;
+        }
+        if self.ceiling_khz != 0 && cur_idx >= ceiling_idx && fits(ceiling_idx.saturating_add(1)) {
+            self.calm_ticks = self.calm_ticks.saturating_add(1);
+            if self.calm_ticks >= POWER_HOLD_RELAX_TICKS {
+                self.calm_ticks = 0;
+                self.ceiling_khz = khz(ceiling_idx.saturating_add(1));
+            }
+        } else {
+            self.calm_ticks = 0;
+        }
+        target
+    }
+}
+
 /// Closed-loop Boost 3.0 index governor respecting VBIOS voltage, power, and thermal caps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boost3Governor {
@@ -1786,6 +1988,8 @@ pub struct Boost3Governor {
     latched_rated: bool,
     floor_over_limit_ticks: u32,
     power_limit_unmet: bool,
+    retry_at_ns: u64,
+    transition_retries: u32,
 }
 
 impl Default for Boost3Governor {
@@ -1805,6 +2009,8 @@ impl Boost3Governor {
             latched_rated: false,
             floor_over_limit_ticks: 0,
             power_limit_unmet: false,
+            retry_at_ns: 0,
+            transition_retries: 0,
         }
     }
 
@@ -1841,6 +2047,48 @@ impl Boost3Governor {
         self.latched_rated = false;
         self.floor_over_limit_ticks = 0;
         self.power_limit_unmet = false;
+        self.retry_at_ns = 0;
+        self.transition_retries = 0;
+    }
+
+    pub fn arm_transition_retry(&mut self, now_ns: u64) -> bool {
+        if !self.latched_rated
+            || self.transition_retries >= BOOST3_MAX_TRANSITION_RETRIES
+            || self.session_failures >= BOOST3_MAX_SESSION_FAILURES
+        {
+            return false;
+        }
+        self.retry_at_ns = now_ns
+            .wrapping_add(BOOST3_TRANSITION_RETRY_COOLOFF_NS)
+            .max(1);
+        true
+    }
+
+    pub const fn transition_retry_armed(&self) -> bool {
+        self.retry_at_ns != 0
+    }
+
+    pub const fn transition_retries(&self) -> u32 {
+        self.transition_retries
+    }
+
+    pub fn transition_retry_due(&mut self, now_ns: u64, rated_idx: usize) -> bool {
+        if !self.latched_rated || self.retry_at_ns == 0 {
+            return false;
+        }
+        if now_ns.wrapping_sub(self.retry_at_ns) >= u64::MAX / 2 {
+            return false;
+        }
+        self.retry_at_ns = 0;
+        self.transition_retries = self.transition_retries.saturating_add(1);
+        self.latched_rated = false;
+        self.in_recovery = true;
+        self.good_since_failure = 0;
+        self.consecutive_failures = 0;
+        self.current_idx = rated_idx;
+        self.floor_over_limit_ticks = 0;
+        self.power_limit_unmet = false;
+        true
     }
 
     /// Update the governor when hardware raises to the rated point (`rated_idx`).
@@ -1882,6 +2130,7 @@ impl Boost3Governor {
         self.latched_rated = true;
         self.floor_over_limit_ticks = 0;
         self.power_limit_unmet = false;
+        self.retry_at_ns = 0;
     }
 
     /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
@@ -2251,6 +2500,258 @@ mod tests {
         }
     }
 
+    fn eight_point_ladder() -> (Boost3Ladder, usize) {
+        let mut ladder = Boost3Ladder::empty();
+        let khz = [
+            3_189_000u32,
+            3_518_000,
+            3_720_000,
+            3_872_000,
+            3_898_000,
+            3_923_000,
+            3_948_000,
+            3_974_000,
+        ];
+        let uv = [
+            831_250u32, 881_250, 943_750, 1_025_000, 1_031_250, 1_043_750, 1_050_000, 1_050_000,
+        ];
+        for i in 0..khz.len() {
+            ladder.points[i] = test_point(khz[i], uv[i]);
+        }
+        ladder.len = khz.len();
+        ladder.rated_idx = 0;
+        (ladder, 0)
+    }
+
+    #[test]
+    fn governor_retries_after_one_failed_step_and_a_cool_off() {
+        let (ladder, rated_idx) = eight_point_ladder();
+        let len = ladder.len();
+        let cap = len - 1;
+        let limit = 250_000;
+        let mut gov = Boost3Governor::new();
+        assert!(gov.on_raise_at(rated_idx));
+        gov.rebase(5);
+        let step = |gov: &mut Boost3Governor, mw: u32| {
+            gov.step_with_floor(
+                Some(60),
+                Some(mw),
+                Boost3FaultKind::None,
+                len,
+                rated_idx,
+                rated_idx,
+                cap,
+                limit,
+                83,
+                false,
+            )
+        };
+        assert!(step(&mut gov, 137_000).target_idx > 5);
+        gov.rebase(6);
+        assert_eq!(step(&mut gov, 252_000).target_idx, 5);
+
+        let t_fail = 53_375_700_000_000u64;
+        gov.record_transition_failure_at(rated_idx);
+        assert!(gov.is_latched());
+        assert_eq!(gov.current_idx(), rated_idx);
+        assert!(!gov.transition_retry_armed());
+        assert!(!gov.transition_retry_due(t_fail + 3_600_000_000_000, rated_idx));
+        assert!(gov.arm_transition_retry(t_fail));
+
+        let outcome = step(&mut gov, 137_000);
+        assert!(outcome.fail_closed && outcome.latched);
+        assert_eq!(outcome.target_idx, rated_idx);
+        assert!(!gov.transition_retry_due(t_fail + 1_000_000_000, rated_idx));
+        assert!(
+            !gov.transition_retry_due(t_fail + BOOST3_TRANSITION_RETRY_COOLOFF_NS - 1, rated_idx)
+        );
+        assert!(gov.is_latched());
+
+        assert!(gov.transition_retry_due(t_fail + BOOST3_TRANSITION_RETRY_COOLOFF_NS, rated_idx));
+        assert!(!gov.is_latched());
+        assert_eq!(gov.transition_retries(), 1);
+        assert_eq!(gov.current_idx(), rated_idx);
+        let first = step(&mut gov, 137_000);
+        assert!(!first.fail_closed);
+        assert_eq!(first.target_idx, rated_idx);
+        let second = step(&mut gov, 137_000);
+        assert!(second.recovered);
+        assert!(second.target_idx > rated_idx);
+        let mut top = second.target_idx;
+        for _ in 0..20 {
+            top = step(&mut gov, 137_000).target_idx;
+            assert!(top <= cap);
+        }
+        assert_eq!(top, cap);
+        assert!(step(&mut gov, 258_000).target_idx < cap);
+
+        let mut now = t_fail;
+        for retry in 1..BOOST3_MAX_TRANSITION_RETRIES {
+            now += 60_000_000_000;
+            gov.record_transition_failure_at(rated_idx);
+            assert!(gov.arm_transition_retry(now), "retry {retry}");
+            assert!(gov.transition_retry_due(now + BOOST3_TRANSITION_RETRY_COOLOFF_NS, rated_idx));
+        }
+        gov.record_transition_failure_at(rated_idx);
+        assert!(!gov.arm_transition_retry(now + 120_000_000_000));
+        assert!(!gov.transition_retry_due(u64::MAX / 4, rated_idx));
+        assert!(gov.is_latched());
+        assert!(!gov.on_raise_at(rated_idx));
+        gov.reset_at(rated_idx);
+        assert_eq!(gov.transition_retries(), 0);
+        assert!(!gov.is_latched());
+    }
+
+    #[test]
+    fn governor_retry_is_only_for_a_latched_transition_failure() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(0);
+        assert!(!gov.arm_transition_retry(1_000));
+        assert!(!gov.transition_retry_due(u64::MAX / 4, 0));
+        for _ in 0..BOOST3_MAX_SESSION_FAILURES {
+            gov.record_transition_failure_at(0);
+        }
+        assert!(!gov.arm_transition_retry(1_000));
+        assert!(gov.is_latched());
+    }
+
+    fn loaded_mw(ladder: &Boost3Ladder, at_5_mw: u64, idx: usize) -> u32 {
+        let w = |i: usize| {
+            let p = ladder.get(i).unwrap();
+            u64::from(p.clocks.gpc_khz / 1000) * u64::from(p.rail.target_uv / 1000).pow(2)
+        };
+        (at_5_mw * w(idx) / w(5)) as u32
+    }
+
+    fn hold_governor_step(gov: &mut Boost3Governor, len: usize, mw: u32) -> usize {
+        gov.step_with_floor(
+            Some(60),
+            Some(mw),
+            Boost3FaultKind::None,
+            len,
+            0,
+            0,
+            len - 1,
+            250_000,
+            83,
+            false,
+        )
+        .target_idx
+    }
+
+    fn hold_tick(gov: &mut Boost3Governor, hold: &mut PowerHold, ladder: &Boost3Ladder, mw: u32) {
+        let cur = gov.current_idx();
+        let chosen = hold_governor_step(gov, ladder.len(), mw);
+        let held = hold.adjust(ladder, mw, 250_000, cur, chosen, 0);
+        assert!(held <= chosen, "the hold never raises");
+        if held < chosen {
+            gov.rebase(held);
+        }
+    }
+
+    #[test]
+    fn power_hold_does_not_climb_on_the_lulls_of_a_pulsing_load() {
+        let (ladder, rated_idx) = eight_point_ladder();
+        let limit = 250_000u32;
+        let on_mw = |idx: usize| loaded_mw(&ladder, 244_000, idx);
+        assert!(on_mw(6) > limit - POWER_HOLD_GUARD_MW && on_mw(7) > limit);
+
+        let mut bare = Boost3Governor::new();
+        bare.reset_at(rated_idx);
+        let mut bare_over = 0;
+        for n in 0..300 {
+            let on = n % 2 == 1;
+            let mw = if on {
+                on_mw(bare.current_idx())
+            } else {
+                137_000
+            };
+            bare_over += u32::from(on && mw > limit);
+            hold_governor_step(&mut bare, ladder.len(), mw);
+        }
+        assert!(
+            bare_over > 20,
+            "the governor alone goes over again and again: {bare_over}"
+        );
+
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(rated_idx);
+        let mut hold = PowerHold::new();
+        let mut worst = 0;
+        for n in 0..300 {
+            let on = n % 2 == 1;
+            let mw = if on {
+                on_mw(gov.current_idx())
+            } else {
+                137_000
+            };
+            if on {
+                worst = worst.max(mw);
+            }
+            hold_tick(&mut gov, &mut hold, &ladder, mw);
+        }
+        assert!(
+            worst <= limit - POWER_HOLD_GUARD_MW,
+            "worst sample {worst} mW"
+        );
+        assert_eq!(gov.current_idx(), 5);
+    }
+
+    #[test]
+    fn power_hold_remembers_the_ceiling_for_the_next_job() {
+        let (ladder, rated_idx) = eight_point_ladder();
+        let limit = 250_000u32;
+        let mut hold = PowerHold::new();
+        let run_job = |hold: &mut PowerHold| {
+            let mut gov = Boost3Governor::new();
+            gov.reset_at(rated_idx);
+            hold.start_session();
+            let mut over = 0;
+            for n in 0..150 {
+                let full = loaded_mw(&ladder, 244_000, gov.current_idx());
+                let mw = if n < 5 { full / 5 } else { full };
+                over += u32::from(mw > limit);
+                hold_tick(&mut gov, hold, &ladder, mw);
+            }
+            (over, gov.current_idx())
+        };
+        let (first_over, first_idx) = run_job(&mut hold);
+        assert_eq!(
+            first_over, 1,
+            "the first job meets the load at the top once"
+        );
+        assert_eq!(first_idx, 5);
+        assert_eq!(hold.ceiling_khz(), 3_923_000);
+        let (second_over, second_idx) = run_job(&mut hold);
+        assert_eq!(second_over, 0);
+        assert_eq!(second_idx, 5);
+    }
+
+    #[test]
+    fn power_hold_relaxes_slowly_and_steps_down_in_the_guard_band() {
+        let (ladder, rated_idx) = eight_point_ladder();
+        let limit = 250_000u32;
+        let mut hold = PowerHold::new();
+        assert_eq!(hold.adjust(&ladder, 247_000, limit, 6, 6, rated_idx), 5);
+        assert_eq!(hold.ceiling_khz(), 3_923_000);
+        let mut at_floor = PowerHold::new();
+        assert_eq!(at_floor.adjust(&ladder, 247_000, limit, 0, 0, 0), 0);
+        assert_eq!(at_floor.ceiling_khz(), 0);
+        for _ in 0..POWER_HOLD_WINDOW - 1 {
+            assert_eq!(hold.adjust(&ladder, 100_000, limit, 5, 7, rated_idx), 5);
+        }
+        for _ in 0..POWER_HOLD_RELAX_TICKS - 1 {
+            assert_eq!(hold.adjust(&ladder, 100_000, limit, 5, 7, rated_idx), 5);
+            assert_eq!(hold.ceiling_khz(), 3_923_000);
+        }
+        assert_eq!(hold.adjust(&ladder, 100_000, limit, 5, 7, rated_idx), 5);
+        assert_eq!(hold.ceiling_khz(), 3_948_000);
+        assert_eq!(hold.adjust(&ladder, 100_000, limit, 5, 7, rated_idx), 6);
+        assert_eq!(hold.adjust(&ladder, 100_000, limit, 6, 2, rated_idx), 2);
+        let mut fresh = PowerHold::new();
+        assert_eq!(fresh.adjust(&ladder, 189_000, limit, 2, 7, rated_idx), 5);
+    }
+
     #[test]
     fn governor_follows_the_running_point_through_a_ladder_rebuild() {
         let rated_idx = 2;
@@ -2392,9 +2893,76 @@ mod tests {
         );
         // A minimum above the cap used to be lowered to 250 W, below the table's own minimum.
         assert_eq!(power_envelope_mw(260_000, 280_000, 300_000), None);
-        assert_eq!(power_envelope_mw(100_000, 250_000, 300_000), None);
-        assert_eq!(power_envelope_mw(125_000, 250_000, 400_000), None);
         assert_eq!(power_envelope_mw(260_000, 250_000, 300_000), None);
+        assert_eq!(power_envelope_mw(90_000, 100_000, 300_000), None);
+        assert_eq!(power_envelope_mw(125_000, 360_000, 400_000), None);
+        assert_eq!(power_envelope_mw(125_000, 250_000, 200_000), None);
+    }
+
+    #[test]
+    fn power_envelope_narrows_a_wider_vendor_range() {
+        assert_eq!(
+            power_envelope_mw(125_000, 250_000, 375_000),
+            Some((125_000, 250_000, MAX_POWER_LIMIT_MW))
+        );
+        assert_eq!(
+            power_envelope_mw(100_000, 250_000, 300_000),
+            Some((MIN_POWER_LIMIT_MW, 250_000, 300_000))
+        );
+        assert_eq!(
+            power_envelope_mw(100_000, 280_000, 400_000),
+            Some((MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW))
+        );
+    }
+
+    #[test]
+    fn power_policy_fault_names_the_failing_check() {
+        let good = make_synthetic_gp102_rom(0, 250_000, 84, 5);
+        assert_eq!(power_policy_fault(&good), None);
+        let pp = 0x0500 + 38;
+
+        let mut rom = good.clone();
+        rom[0x0500] = 0x31;
+        assert_eq!(
+            power_policy_fault(&rom),
+            Some(PowerPolicyFault::Header {
+                ver: 0x31,
+                hsz: 38,
+                esz: 46,
+                cnt: 1
+            })
+        );
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+
+        let mut rom = good.clone();
+        rom[pp] = 0x22;
+        let fault = power_policy_fault(&rom).unwrap();
+        assert_eq!(
+            fault,
+            PowerPolicyFault::NoTotalGpuEntry {
+                cnt: 1,
+                types: 0x22
+            }
+        );
+        assert_eq!(fault.words(), [5, 1, 0x22, 0]);
+
+        let mut rom = good.clone();
+        rom[pp + 2..pp + 6].copy_from_slice(&260_000u32.to_le_bytes());
+        rom[pp + 6..pp + 10].copy_from_slice(&280_000u32.to_le_bytes());
+        let fault = power_policy_fault(&rom).unwrap();
+        assert_eq!(fault.words(), [6, 260_000, 280_000, 300_000]);
+
+        let mut rom = good.clone();
+        rom[pp + 10..pp + 14].copy_from_slice(&375_000u32.to_le_bytes());
+        assert_eq!(power_policy_fault(&rom), None);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
+        assert_eq!(
+            (cfg.min_power_mw, cfg.rated_power_mw, cfg.max_power_mw),
+            (125_000, 250_000, MAX_POWER_LIMIT_MW)
+        );
     }
 
     #[test]
