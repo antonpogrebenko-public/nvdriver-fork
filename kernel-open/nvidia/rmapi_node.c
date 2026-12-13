@@ -2066,7 +2066,9 @@ static void nv_rs_sysmem_pool_push_pages(struct page **pages, u64 count, int ret
     /* Push in reverse so LIFO pop_hot_batch returns contiguous order-9 runs in forward order,
      * and stop immediately once a positive retention cap is reached so large frees never bloat. */
     while (index < count && nv_rs_sysmem_pool_len() < cap_pages) {
-        if (!nv_rs_sysmem_pool_push(pages[count - 1 - index]))
+        struct page *page = pages[count - 1 - index];
+
+        if (page_ref_count(page) != 1 || !nv_rs_sysmem_pool_push(page))
             break;
         index++;
     }
@@ -7857,6 +7859,10 @@ u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
+    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
+        fput(target);
+        return 0x56; /* NV_ERR_NOT_SUPPORTED */
+    }
     if (nv_rs_dyn_bar1_file_busy(context)) {
         fput(target);
         return NV_RS_STATUS_STATE_IN_USE;
@@ -8037,7 +8043,7 @@ u32 nv_rs_rmapi_os_kernel_map_va(u64 token, u64 offset, u64 length, u64 *address
         return NV_RS_STATUS_INVALID_ARGUMENT;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc) {
+    if (!alloc || alloc->external_dma) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         total = alloc->count << PAGE_SHIFT;
