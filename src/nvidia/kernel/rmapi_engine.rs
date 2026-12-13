@@ -5274,16 +5274,16 @@ impl LiveEngine {
     /// while it is latched PFIFO does not complete runlist updates (P40, #545). Writes back
     /// that one bit. Callers still confirm the drain from the hardware afterwards.
     #[inline(never)]
-    fn ack_pfifo_sched_error(&self) {
+    fn ack_pfifo_sched_error(&self) -> bool {
         let Some(intr) = self.read_pri_register(0x2100) else {
-            return;
+            return false;
         };
         if intr & (1 << 8) == 0 {
-            return;
+            return false;
         }
         let code = self.read_pri_register(0x254c).unwrap_or(u32::MAX);
         unsafe { nv_rs_bringup_note(self.pci, NOTE_PFIFO_SCHED_ERROR, code) };
-        let _ = self.write_pascal_register(0x2100, 1 << 8);
+        self.write_pascal_register(0x2100, 1 << 8).is_ok()
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -10288,10 +10288,20 @@ impl Engine for LiveEngine {
             return status::OK;
         }
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        match runlist_wait_loop(
+        let mut waited = runlist_wait_loop(
             || self.pci_read32_checked(eng_rl_reg),
             || unsafe { nv_rs_os_busy_us(1) },
-        ) {
+        );
+        if waited == Err(status::TIMEOUT)
+            && self.has_gp107_graphics()
+            && self.ack_pfifo_sched_error()
+        {
+            waited = runlist_wait_loop(
+                || self.pci_read32_checked(eng_rl_reg),
+                || unsafe { nv_rs_os_busy_us(1) },
+            );
+        }
+        match waited {
             Ok(()) => {
                 self.runlist_pending[rl] = [false; 2];
                 status::OK
@@ -10312,7 +10322,13 @@ impl Engine for LiveEngine {
                 Err(st) => return st,
             };
             if v == u32::MAX || (v & (1 << 20)) != 0 {
-                return status::TIMEOUT;
+                if !self.has_gp107_graphics() || !self.ack_pfifo_sched_error() {
+                    return status::TIMEOUT;
+                }
+                let waited = self.runlist_wait(gpu, runlist);
+                if waited != status::OK {
+                    return waited;
+                }
             }
             self.runlist_pending[rl] = [false; 2];
         }
@@ -10607,10 +10623,22 @@ impl Engine for LiveEngine {
         bytes: &[u8],
     ) -> NvStatus {
         let mut i = 0usize;
-        while i + 4 <= bytes.len() {
-            let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-            self.pramin_write32(address + offset + (i as u64), w);
-            i += 4;
+        while i < bytes.len() {
+            let at = address + offset + (i as u64);
+            let first = (at & 3) as usize;
+            let take = (4 - first).min(bytes.len() - i);
+            let word = if take == 4 {
+                u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+            } else {
+                let mut word = self.pramin_read32(at & !3);
+                for k in 0..take {
+                    let shift = 8 * (first + k) as u32;
+                    word = (word & !(0xff << shift)) | (u32::from(bytes[i + k]) << shift);
+                }
+                word
+            };
+            self.pramin_write32(at & !3, word);
+            i += take;
         }
         self.flush_bus();
         status::OK
@@ -24434,6 +24462,125 @@ mod tests {
         assert!(eng.has_gp107_graphics());
         assert_eq!(eng.uvm_lifetime, 44);
         assert!(mock.with(|m| m.ccsr_unbinds.is_empty()));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn video_notify_write_stores_the_16_bit_fields_of_a_notification() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const NOTIFIER: u64 = 0x12_3000;
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 74;
+        eng.pci = mock.pci();
+        mock.with(|m| {
+            m.vram.insert(NOTIFIER + 12, 0x5a5a_a5a5);
+            m.vram.insert(NOTIFIER + 16 + 12, 0x1111_2222);
+        });
+        for (offset, value, bytes) in nv_rs_core::rmapi::channel_image::notification(
+            16,
+            [0x0102_0304, 0x0506_0708],
+            0xdead_beef,
+            0x00c0,
+            0xffff,
+        ) {
+            assert_eq!(
+                Engine::video_notify_write(
+                    &mut eng,
+                    74,
+                    NOTIFIER,
+                    offset,
+                    &value.to_le_bytes()[..bytes]
+                ),
+                status::OK
+            );
+        }
+        let word = |at: u64| mock.with(|m| m.vram.get(&(NOTIFIER + at)).copied().unwrap_or(0));
+        assert_eq!(word(16), 0x0102_0304);
+        assert_eq!(word(20), 0x0506_0708);
+        assert_eq!(word(24), 0xdead_beef);
+        assert_eq!(word(28), 0xffff_00c0, "info16 in the low half, status in the high half");
+        assert_eq!(word(12), 0x5a5a_a5a5, "the neighbouring record is untouched");
+        eng.clear_and_free();
+    }
+
+    fn gp107_with_latched_sched_error(mock: &MockPraminGuard, verified: bool) -> LiveEngine {
+        let mut eng = LiveEngine::new();
+        arm_verified_gp107(&mut eng, mock.pci(), 74, 9, 6, 44);
+        if !verified {
+            eng.gp107_graphics = None;
+        }
+        eng.runlist_pending[0][0] = true;
+        mock.with(|m| {
+            m.pfifo_intr = 1 << 8;
+            m.sched_error_code = 0x0d;
+            m.sched_error_holds_runlists = true;
+            m.hub_fault_status = 0;
+        });
+        eng
+    }
+
+    #[test]
+    fn gp107_runlist_wait_acks_a_latched_sched_error_and_confirms_from_hardware() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, true);
+
+        assert_eq!(
+            Engine::runlist_wait(&mut eng, 74, 0),
+            status::OK,
+            "a latched scheduler error must not hold the runlist until a reboot"
+        );
+        assert!(sched_error_acked(&mock));
+        assert_eq!(eng.runlist_pending[0], [false; 2]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gp107_runlist_begin_acks_a_latched_sched_error_and_confirms_from_hardware() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, true);
+
+        assert_eq!(Engine::runlist_begin(&mut eng, 74, 0), status::OK);
+        assert!(sched_error_acked(&mock));
+        assert_eq!(eng.runlist_pending[0], [false; 2]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gp107_runlist_wait_stays_timed_out_when_the_ack_does_not_release_the_runlist() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, true);
+        mock.with(|m| m.runlist_status = 1 << 20);
+
+        assert_eq!(Engine::runlist_wait(&mut eng, 74, 0), status::TIMEOUT);
+        assert_eq!(Engine::runlist_begin(&mut eng, 74, 0), status::TIMEOUT);
+        assert!(sched_error_acked(&mock));
+        assert!(eng.runlist_pending[0][0], "the update is still unconfirmed");
+        assert_eq!(
+            mock.with(|m| m
+                .reg_writes
+                .iter()
+                .filter(|&&(off, _)| off == 0x2100)
+                .count()),
+            1,
+            "the bit is latched once here, so it is written back once"
+        );
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn runlist_wait_without_the_signed_pascal_runtime_writes_no_sched_error_ack() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = gp107_with_latched_sched_error(&mock, false);
+
+        assert_eq!(Engine::runlist_wait(&mut eng, 74, 0), status::TIMEOUT);
+        assert_eq!(Engine::runlist_begin(&mut eng, 74, 0), status::TIMEOUT);
+        assert!(mock.with(|m| m.reg_writes.iter().all(|&(off, _)| off != 0x2100)));
         eng.clear_and_free();
     }
 
