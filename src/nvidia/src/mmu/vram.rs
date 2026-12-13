@@ -465,9 +465,8 @@ pub const fn legacy_requires_physical_probe(
     pci_device: u16,
 ) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
-    matches!(chip, ChipId::Gp100)
+    matches!(chip, ChipId::Gp100 | ChipId::Gp102)
         || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
-        || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
 }
 
 /// Admit a measured legacy capacity before applying an administrative limit.
@@ -509,7 +508,7 @@ fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
         legacy_runtime_capacity(Gp100, 0x15f8, true, 16 << 30, 128),
         Some(128 << 20)
     );
-    for chip in [Gm200, Gp102, Gp106] {
+    for chip in [Gm200, Gp106] {
         assert_eq!(
             legacy_runtime_capacity(chip, 0, false, 0, 0),
             Some(16 << 30)
@@ -562,18 +561,45 @@ fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback(
         legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 4096),
         Some(4096 << 20)
     );
-    // Same chips with other device IDs (GTX 970/980, TITAN X Pascal / 1080 Ti) keep the historical fallback.
+    // The same chip with other device IDs (GTX 970/980) keeps the historical fallback.
     assert_eq!(
         legacy_runtime_capacity(Gm204, 0x13c2, false, 0, 0),
-        Some(16 << 30)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, 0x1b06, false, 0, 0),
         Some(16 << 30)
     );
     // The device match is tied to the chip: a mismatched pair is not gated.
     assert!(!legacy_requires_physical_probe(Gp104, m60));
     assert!(!legacy_requires_physical_probe(Gm200, p40));
+}
+
+#[test]
+fn legacy_runtime_never_publishes_16_gib_on_any_gp102_board() {
+    use crate::gpu::legacy_hal::chip::ChipId::Gp102;
+    for dev in [0x1b06u16, 0x1b00, 0x1b02] {
+        assert!(legacy_requires_physical_probe(Gp102, dev), "{dev:#x}");
+        assert_eq!(
+            legacy_runtime_capacity(Gp102, dev, false, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(Gp102, dev, true, 0, 0),
+            None,
+            "{dev:#x}"
+        );
+        assert_eq!(
+            legacy_runtime_capacity(Gp102, dev, true, 128 << 20, 0),
+            None,
+            "{dev:#x}"
+        );
+    }
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, 0x1b06, true, 11264 << 20, 0),
+        Some(11264 << 20)
+    );
+    assert_eq!(
+        legacy_runtime_capacity(Gp102, 0x1b06, true, 11264 << 20, 4096),
+        Some(4096 << 20)
+    );
 }
 
 /// Select the raw framebuffer size published to the RM node and UVM.
