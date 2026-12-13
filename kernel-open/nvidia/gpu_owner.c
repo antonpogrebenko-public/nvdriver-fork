@@ -816,6 +816,30 @@ void nv_rs_gp10x_pcie_log(struct nv_rs_pci *pci, const u32 *f, u32 count)
                nv_rs_gp10x_pcie_outcome(f[0]), f[0], f[7], f[8], f[9], f[10], f[11], f[12],
                f[13], f[14], f[15], f[16], f[17], f[18], f[19]);
 }
+static unsigned int gp10x_power_hold_avg = 0;
+module_param(gp10x_power_hold_avg, uint, 0644);
+MODULE_PARM_DESC(gp10x_power_hold_avg, "GP102 (10de:1b06) Boost 3.0 power hold (0=every reading 5 W under the limit, 1=average of the readings on the limit, single readings up to 7 W over)");
+u32 nv_rs_gp10x_power_hold_avg(void) { return READ_ONCE(gp10x_power_hold_avg); }
+void nv_rs_gp10x_power_hold_log(struct nv_rs_pci *pci, u32 event, u32 limit_mw, u32 value)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    switch (event) {
+    case 0:
+        dev_info(dev, "gp10x power hold: averaging on the limit %u mW, ceiling %u mW\n",
+                 limit_mw, limit_mw + value);
+        break;
+    case 1:
+        dev_warn(dev, "gp10x power hold: reading %u mW above the ceiling for limit %u mW; peak hold until the next start\n",
+                 value, limit_mw);
+        break;
+    default:
+        dev_warn(dev, "gp10x power hold: no power reading; peak hold until the next start\n");
+        break;
+    }
+}
 static unsigned int gp10x_idle_p8 = 0;
 module_param(gp10x_idle_p8, uint, 0644);
 MODULE_PARM_DESC(gp10x_idle_p8, "GP102 (10de:1b06) idle clocks (0=boot clocks, 1=VBIOS P8 minimum clocks at the boot voltage after idle_pstate_delay_s with no client)");

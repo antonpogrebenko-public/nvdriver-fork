@@ -122,6 +122,8 @@ unsafe extern "C" {
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_gp10x_boost3() -> u32;
     fn nv_rs_gp10x_idle_p8() -> u32;
+    fn nv_rs_gp10x_power_hold_avg() -> u32;
+    fn nv_rs_gp10x_power_hold_log(pci: *mut c_void, event: u32, limit_mw: u32, value: u32);
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_gp10x_idle_log(pci: *mut c_void, event: u32, status: u32, khz: *const u32);
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
@@ -3642,10 +3644,13 @@ impl ClockHardware {
             }
         }
 
+        let mut average_active = false;
+        let mut hold_event: Option<(u32, u32)> = None;
         let (outcome, target, live_rated, floor_point, consec, sess, log_unmet, cur_idx, floor_idx) = {
             let Some(b3) = self.boost3.as_mut() else {
                 return;
             };
+            let b3: &mut Boost3State = b3;
             let eff_thermal_target_c = b3.effective_thermal_target_c(io);
             let eff_voltage_cap_uv = b3.effective_voltage_cap_uv(io);
             let len = b3.ladder().len();
@@ -3659,9 +3664,34 @@ impl ClockHardware {
             );
             let cap_idx = b3.ladder().cap_index_for_voltage(eff_voltage_cap_uv);
             let cur_idx = b3.gov.current_idx();
+            let average_asked = unsafe { nv_rs_gp10x_power_hold_avg() } != 0;
+            if average_asked && power_mw.is_none() {
+                if let Some(reason) = b3.hold.average_sensor_failed() {
+                    hold_event = Some((reason as u32, 0));
+                }
+            }
+            let governor_power_mw = match power_mw {
+                Some(sample_mw) if b3.hold.average_active(average_asked) => {
+                    average_active = true;
+                    if b3.hold.announce_average() {
+                        hold_event = Some((0, gp10x_boost3::AVERAGE_HOLD_CEILING_OVER_MW));
+                    }
+                    let ladder = unsafe {
+                        &*b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>()
+                    };
+                    b3.hold.observe(ladder, sample_mw, cur_idx);
+                    Some(b3.hold.governor_input_mw(ladder, cur_idx, sample_mw))
+                }
+                other => other,
+            };
+            b3.gov.set_step_up_headroom_mw(if average_active {
+                0
+            } else {
+                gp10x_boost3::BOOST3_STEP_UP_HEADROOM_MW
+            });
             let outcome = b3.gov.step_with_floor(
                 temp_c,
-                power_mw,
+                governor_power_mw,
                 fault,
                 len,
                 rated_idx,
@@ -3700,6 +3730,9 @@ impl ClockHardware {
             )
         };
 
+        if let Some((event, value)) = hold_event {
+            unsafe { nv_rs_gp10x_power_hold_log(pci, event, eff_power_limit_mw, value) };
+        }
         if outcome.fail_closed {
             io.note(0x4c47_026b, ((fault as u32) << 16) | (consec & 0xffff));
             if outcome.newly_latched {
@@ -3724,14 +3757,36 @@ impl ClockHardware {
                     let ladder = unsafe {
                         &*b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>()
                     };
-                    b3.hold.adjust(
-                        ladder,
-                        sample_mw,
-                        eff_power_limit_mw,
-                        cur_idx,
-                        outcome.target_idx,
-                        floor_idx,
-                    )
+                    if average_active {
+                        let (idx, fallback) = b3.hold.decide_average(
+                            ladder,
+                            sample_mw,
+                            eff_power_limit_mw,
+                            cur_idx,
+                            outcome.target_idx,
+                            floor_idx,
+                        );
+                        if let Some(reason) = fallback {
+                            unsafe {
+                                nv_rs_gp10x_power_hold_log(
+                                    pci,
+                                    reason as u32,
+                                    eff_power_limit_mw,
+                                    sample_mw,
+                                )
+                            };
+                        }
+                        idx
+                    } else {
+                        b3.hold.adjust(
+                            ladder,
+                            sample_mw,
+                            eff_power_limit_mw,
+                            cur_idx,
+                            outcome.target_idx,
+                            floor_idx,
+                        )
+                    }
                 };
                 if held_idx < outcome.target_idx {
                     b3.gov.rebase(held_idx);
