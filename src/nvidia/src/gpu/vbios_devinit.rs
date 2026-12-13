@@ -459,6 +459,30 @@ pub fn pack_devinit_buffers(
         .and_then(|end| rom.get(img.scripts_rom_off..end))
         .ok_or(Error::Truncated)?;
 
+    let non_sec_code_size = img
+        .imem_load_size
+        .checked_sub(img.imem_sec_size)
+        .ok_or(Error::BadUcodeDesc)?;
+    let sec_code_size = img.imem_sec_size.wrapping_add(0xff) & !0xff;
+    let sec_code_off = if img.imem_sec_size == 0 {
+        img.imem_phys_base
+            .wrapping_add(img.imem_sec_base)
+            .wrapping_sub(img.imem_virt_base)
+    } else {
+        let off = img
+            .imem_sec_base
+            .checked_sub(img.imem_virt_base)
+            .and_then(|rel| rel.checked_add(img.imem_phys_base))
+            .ok_or(Error::BadUcodeDesc)?;
+        if (off as usize)
+            .checked_add(sec_code_size as usize)
+            .is_none_or(|end| end > code_buf.len())
+        {
+            return Err(Error::BadUcodeDesc);
+        }
+        off
+    };
+
     zero_bytes(&mut code_buf[..code_sz]);
     copy_bytes(&mut code_buf[code_dst_start..code_dst_end], imem_src);
 
@@ -487,12 +511,9 @@ pub fn pack_devinit_buffers(
         code_buf_size: code_sz as u32,
         data_buf_size: data_sz as u32,
         non_sec_code_off: img.imem_phys_base,
-        non_sec_code_size: img.imem_load_size.wrapping_sub(img.imem_sec_size),
-        sec_code_off: img
-            .imem_phys_base
-            .wrapping_add(img.imem_sec_base)
-            .wrapping_sub(img.imem_virt_base),
-        sec_code_size: img.imem_sec_size.wrapping_add(0xff) & !0xff,
+        non_sec_code_size,
+        sec_code_off,
+        sec_code_size,
     })
 }
 
@@ -1516,6 +1537,59 @@ mod tests {
         assert_eq!(
             pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
             Err(Error::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn pack_devinit_buffers_rejects_a_secure_range_outside_the_code_buffer() {
+        let img = DevinitImage {
+            ucode_rom_offset: 0x100,
+            imem_phys_base: 0,
+            imem_load_size: 0x200,
+            imem_virt_base: 0,
+            imem_sec_base: 0x100,
+            imem_sec_size: 0x100,
+            dmem_offset: 0x200,
+            dmem_phys_base: 0,
+            dmem_load_size: 0x100,
+            boot_status_dmem_off: None,
+            tables_dmem_off: 0x100,
+            tables_rom_off: 0x400,
+            tables_size: 0x40,
+            scripts_dmem_off: 0x140,
+            scripts_rom_off: 0x440,
+            scripts_size: 0x40,
+        };
+        let rom = [0u8; 0x800];
+        let mut code_buf = [0u8; 0x400];
+        let mut data_buf = [0u8; 0x400];
+        let packed = pack_devinit_buffers(&rom, &img, &mut code_buf, &mut data_buf).unwrap();
+        assert_eq!(
+            (
+                packed.non_sec_code_size,
+                packed.sec_code_off,
+                packed.sec_code_size
+            ),
+            (0x100, 0x100, 0x100)
+        );
+
+        let mut oversized = img;
+        oversized.imem_sec_size = 0x300;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &oversized, &mut code_buf, &mut data_buf),
+            Err(Error::BadUcodeDesc)
+        );
+        let mut below = img;
+        below.imem_virt_base = 0x200;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &below, &mut code_buf, &mut data_buf),
+            Err(Error::BadUcodeDesc)
+        );
+        let mut outside = img;
+        outside.imem_sec_base = 0x1_0000;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &outside, &mut code_buf, &mut data_buf),
+            Err(Error::BadUcodeDesc)
         );
     }
 }
