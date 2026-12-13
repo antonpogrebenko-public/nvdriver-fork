@@ -97,6 +97,8 @@ u32 nv_rs_gp10x_thermal_trip_c(void);
 u32 nv_rs_gp10x_thermal_target_c(void);
 size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_gp10x_boost3(void);
+u32 nv_rs_gp10x_idle_p8(void);
+void nv_rs_gp10x_idle_log(struct nv_rs_pci *pci, u32 event, u32 status, const u32 *khz);
 u32 nv_rs_gp10x_boost3_max_mv(void);
 size_t nv_rs_gp10x_boost3_max_mv_map_copy(u8 *out, size_t cap, u32 *gen_out);
 u32 nv_rs_gp10x_boost3_inject_fault(void);

@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan, gp10x_idle, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -48,6 +48,13 @@ const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
     (XBAR2CLK, 2, 0x136400), (SYS2CLK, 0, 0x136e00),
 ];
 const PROM_BASE: u32 = 0x30_0000;
+const IDLE_LOG_ARMED: u32 = 1;
+const IDLE_LOG_REFUSED: u32 = 2;
+const IDLE_LOG_ENTERED: u32 = 3;
+const IDLE_LOG_LEFT: u32 = 4;
+const IDLE_LOG_ENTER_FAILED: u32 = 5;
+const IDLE_LOG_ENTER_FAILED_LOW: u32 = 6;
+const IDLE_LOG_LEAVE_FAILED: u32 = 7;
 const PROM_BYTES: usize = 0x40000;
 
 pub(super) struct ClockState {
@@ -114,6 +121,9 @@ unsafe extern "C" {
     );
     fn nv_rs_gp10x_thermal_trip_c() -> u32;
     fn nv_rs_gp10x_boost3() -> u32;
+    fn nv_rs_gp10x_idle_p8() -> u32;
+    fn nv_rs_idle_pstate_delay_s() -> u32;
+    fn nv_rs_gp10x_idle_log(pci: *mut c_void, event: u32, status: u32, khz: *const u32);
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
     fn nv_rs_gp10x_boost3_consume_inject_fault(observed: u32) -> bool;
     fn nv_rs_gp10x_boost3_power_invalid_log(
@@ -329,6 +339,8 @@ struct ClockHardware {
     thermal_last_sample_ns: u64,
     boost_tick_last_ns: u64,
     boost3: Option<Boost3Box>,
+    idle: gp10x_idle::IdleFloor,
+    idle_minimums: Option<FllClocks>,
 }
 
 struct Boost3Box {
@@ -2166,9 +2178,24 @@ impl Session {
             thermal_hard_latched,
             boost3,
         );
+        let mut clock = clock;
         if clock.is_err() {
             // The Boost3 state went down with the failed allocation; release PMGR if owned.
             let _ = self.release_pmgr(io);
+        }
+        if let (true, Ok(clock)) = (board.gp102, clock.as_mut()) {
+            if unsafe { nv_rs_gp10x_idle_p8() } != 0 {
+                let pci = io.aperture.guard.pci_token();
+                let plan = gp10x_idle::idle_plan_from_tables(&levels, tables.fll, initial);
+                let hardware = &mut clock.data().hardware;
+                hardware.idle = gp10x_idle::IdleFloor::new(plan.point.ok());
+                hardware.idle_minimums = plan.minimums;
+                let (event, status) = match plan.point {
+                    Ok(_) => (IDLE_LOG_ARMED, unsafe { nv_rs_idle_pstate_delay_s() }),
+                    Err(refusal) => (IDLE_LOG_REFUSED, refusal as u32),
+                };
+                hardware.log_idle(pci, event, status);
+            }
         }
         if board.gp102 {
             let pci = io.aperture.guard.pci_token();
@@ -2225,6 +2252,7 @@ impl Session {
         }
         let hardware = &mut clock.data().hardware;
         let latched_before = hardware.mclk_restore_failed;
+        let _ = hardware.leave_idle(&mut io, &mut self.transport);
         let restored = hardware.restore(&mut io, &mut self.transport);
         let pci = io.aperture.guard.pci_token();
         hardware.report_new_mclk_latch(pci, latched_before);
@@ -2403,7 +2431,12 @@ impl Session {
                 && !clock.hardware.voltage_changed;
             if clock.hardware.gp102 && all_idle {
                 let mclk_gen = unsafe { nv_rs_gp10x_mclk_p0_gen() };
-                if clock.hardware.mclk_gen.is_pending(mclk_gen) {
+                let mclk_pending = clock.hardware.mclk_gen.is_pending(mclk_gen);
+                if !mclk_pending {
+                    let quiet = tick_res.is_ok() && !self.transport.has_failed();
+                    clock.hardware.service_idle(&mut io, &mut self.transport, quiet);
+                }
+                if mclk_pending && clock.hardware.leave_idle(&mut io, &mut self.transport).is_ok() {
                     let mode = unsafe { nv_rs_gp10x_mclk_p0() };
                     let result = clock.hardware.service_mclk_p0(&mut io, &mut self.transport, mode);
                     let _ = clock.hardware.mclk_gen.record_attempt(
@@ -2610,6 +2643,8 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost_tick_last_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost3).write(boost3);
+            core::ptr::addr_of_mut!((*hardware).idle).write(gp10x_idle::IdleFloor::new(None));
+            core::ptr::addr_of_mut!((*hardware).idle_minimums).write(None);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -2686,6 +2721,7 @@ impl ClockHardware {
         if self.has_pending_rollback() && !self.can_retry_rollback(transport) {
             return Err(gp107_boost::RESET_REQUIRED);
         }
+        self.leave_idle(io, transport)?;
         self.restore(io, transport)?;
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
@@ -2946,11 +2982,132 @@ impl ClockHardware {
                     Some(self.baseline.rail.target_uv),
                     idle_mw,
                     eff_cap_mw,
-                    Some(self.baseline.clocks.gpc_khz / 2000),
+                    Some(self.shown_idle_gpc_khz() / 2000),
                 );
             }
         }
         res
+    }
+
+    fn shown_idle_gpc_khz(&self) -> u32 {
+        match self.idle.point() {
+            Some(idle) if self.idle.is_low() => idle.gpc_khz,
+            _ => self.baseline.clocks.gpc_khz,
+        }
+    }
+
+    fn log_idle(&self, pci: *mut c_void, event: u32, status: u32) {
+        let idle = self.idle.point().unwrap_or(self.baseline.clocks);
+        let base = self.baseline.clocks;
+        let low = self.idle_minimums.unwrap_or(FllClocks { gpc_khz: 0, xbar_khz: 0, sys_khz: 0 });
+        let khz = [
+            idle.gpc_khz, idle.xbar_khz, idle.sys_khz, base.gpc_khz, base.xbar_khz, base.sys_khz,
+            low.gpc_khz, low.xbar_khz, low.sys_khz,
+        ];
+        unsafe { nv_rs_gp10x_idle_log(pci, event, status, khz.as_ptr()) };
+    }
+
+    fn idle_step(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        fll: &[u8],
+        vid: &gp107_voltage::ThermalVid,
+        packet_buf: &mut ImageBuffer,
+        rail: LogicRail,
+        clocks: FllClocks,
+        ascending: bool,
+    ) -> Result<(), NvStatus> {
+        if transport.has_failed() {
+            return Err(INVALID_STATE);
+        }
+        let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
+            packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
+        let point = OperatingPoint { clocks, rail };
+        BoardGroups::set_fll_requests(io, transport, fll, point, ascending, packet)?;
+        let duty = vid.expected_duty(rail.target_uv)?;
+        if BoardGroups::read_vid(io, vid)? != (duty, rail.target_uv) {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    fn publish_idle_clock(&mut self, io: &mut PmuIo<'_, '_>) {
+        let gpc_mhz = Some(self.shown_idle_gpc_khz() / 2000);
+        let uv = self.baseline.rail.target_uv;
+        if let Some(b3) = self.boost3.as_mut() {
+            let cap_mw = b3.effective_power_limit_mw(io);
+            let pci = io.aperture.guard.pci_token();
+            crate::rmapi_node::gp10x_publish_transition_volt(pci, uv, cap_mw, gpc_mhz);
+        }
+    }
+
+    fn leave_idle(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        if !self.idle.is_low() {
+            return Ok(());
+        }
+        let pci = io.aperture.guard.pci_token();
+        let (fll, vid, baseline) = (self.fll.bytes(), &self.vid, self.baseline);
+        let packet_buf = &mut self.packet;
+        let left = self.idle.leave(baseline.clocks, |clocks, ascending| {
+            Self::idle_step(io, transport, fll, vid, packet_buf, baseline.rail, clocks, ascending)
+        });
+        match left {
+            Ok(_) => {
+                if self.idle.entries() == 1 {
+                    self.log_idle(pci, IDLE_LOG_LEFT, 0);
+                }
+                self.publish_idle_clock(io);
+                Ok(())
+            }
+            Err(status) => {
+                self.log_idle(pci, IDLE_LOG_LEAVE_FAILED, status.0);
+                Err(status)
+            }
+        }
+    }
+
+    fn service_idle(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        quiet: bool,
+    ) {
+        if self.idle.point().is_none() {
+            return;
+        }
+        let quiet = quiet
+            && !self.mclk_p0_active
+            && !self.mclk_restore_failed
+            && !self.thermal_guard.is_latched();
+        let enabled = unsafe { nv_rs_gp10x_idle_p8() } != 0;
+        let delay_ns = u64::from(unsafe { nv_rs_idle_pstate_delay_s() }) * 1_000_000_000;
+        let now_ns = io.clock.monotonic_ns();
+        let pci = io.aperture.guard.pci_token();
+        let (fll, vid, baseline) = (self.fll.bytes(), &self.vid, self.baseline);
+        let packet_buf = &mut self.packet;
+        let event = self.idle.tick(enabled, quiet, now_ns, delay_ns, baseline.clocks, |clocks, ascending| {
+            Self::idle_step(io, transport, fll, vid, packet_buf, baseline.rail, clocks, ascending)
+        });
+        let Some(event) = event else { return };
+        match event {
+            gp10x_idle::Event::Entered => {
+                if self.idle.entries() == 1 {
+                    self.log_idle(pci, IDLE_LOG_ENTERED, 0);
+                }
+            }
+            gp10x_idle::Event::Left => {}
+            gp10x_idle::Event::EnterFailedRestored(status) => {
+                self.log_idle(pci, IDLE_LOG_ENTER_FAILED, status.0);
+            }
+            gp10x_idle::Event::EnterFailedUnrestored(status) => {
+                self.log_idle(pci, IDLE_LOG_ENTER_FAILED_LOW, status.0);
+            }
+        }
+        self.publish_idle_clock(io);
     }
 
     fn boost3_fast_tick(&self) -> bool {
@@ -3724,7 +3881,14 @@ impl ClockHardware {
     /// readback without issuing any PMU command.
     #[inline(never)]
     fn verify_baseline_readback(&self, io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
-        BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)?;
+        let at_baseline =
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102);
+        match (at_baseline, self.idle.point()) {
+            (Err(_), Some(idle)) if self.idle.is_low() => {
+                BoardGroups::verify_fll(io, self.fll.bytes(), idle, self.gp102)?
+            }
+            (result, _) => result?,
+        }
         let uv = self.baseline.rail.target_uv;
         let duty = self.vid.expected_duty(uv)?;
         if BoardGroups::read_vid(io, &self.vid)? != (duty, uv) {

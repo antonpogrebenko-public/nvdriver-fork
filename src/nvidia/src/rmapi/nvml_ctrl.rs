@@ -1804,7 +1804,7 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
     if power_mw == 0 {
         return status::NOT_SUPPORTED;
     }
-    let mw = power_mw.clamp(25_000, 300_000);
+    let mw = power_mw.clamp(5_000, 300_000);
     put(params, 0x008, mw);
     put(params, 0x010, mw);
     put(params, 0x024, mw);

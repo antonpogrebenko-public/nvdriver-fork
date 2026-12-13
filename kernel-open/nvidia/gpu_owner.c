@@ -816,6 +816,48 @@ void nv_rs_gp10x_pcie_log(struct nv_rs_pci *pci, const u32 *f, u32 count)
                nv_rs_gp10x_pcie_outcome(f[0]), f[0], f[7], f[8], f[9], f[10], f[11], f[12],
                f[13], f[14], f[15], f[16], f[17], f[18], f[19]);
 }
+static unsigned int gp10x_idle_p8 = 0;
+module_param(gp10x_idle_p8, uint, 0644);
+MODULE_PARM_DESC(gp10x_idle_p8, "GP102 (10de:1b06) idle clocks (0=boot clocks, 1=VBIOS P8 minimum clocks at the boot voltage after idle_pstate_delay_s with no client)");
+u32 nv_rs_gp10x_idle_p8(void) { return READ_ONCE(gp10x_idle_p8); }
+void nv_rs_gp10x_idle_log(struct nv_rs_pci *pci, u32 event, u32 status, const u32 *k)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev || !k)
+        return;
+    switch (event) {
+    case 1:
+        dev_info(dev, "gp10x idle: armed, idle %u/%u/%u kHz (core/bus/system, 2x), boot %u/%u/%u kHz, VBIOS P8 %u/%u/%u kHz, after %u s with no client\n",
+                 k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8], status);
+        break;
+    case 2:
+        dev_printk(status == 3 ? KERN_INFO : KERN_WARNING, dev,
+                   "gp10x idle: not armed, boot clocks %u/%u/%u kHz (core/bus/system, 2x), VBIOS P8 %u/%u/%u kHz (reason %u)\n",
+                   k[3], k[4], k[5], k[6], k[7], k[8], status);
+        break;
+    case 3:
+        dev_info(dev, "gp10x idle: at idle clocks %u/%u/%u kHz (logged once)\n",
+                 k[0], k[1], k[2]);
+        break;
+    case 4:
+        dev_info(dev, "gp10x idle: back at boot clocks %u/%u/%u kHz (logged once)\n",
+                 k[3], k[4], k[5]);
+        break;
+    case 5:
+        dev_warn(dev, "gp10x idle: step to idle clocks failed (status 0x%x); back at boot clocks %u/%u/%u kHz, off until the next start\n",
+                 status, k[3], k[4], k[5]);
+        break;
+    case 6:
+        dev_warn(dev, "gp10x idle: step to idle clocks failed (status 0x%x), boot clocks not confirmed; retried before the next job, off until the next start\n",
+                 status);
+        break;
+    default:
+        dev_warn(dev, "gp10x idle: return to boot clocks %u/%u/%u kHz failed (status 0x%x); retried before the next job\n",
+                 k[3], k[4], k[5], status);
+        break;
+    }
+}
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397)");

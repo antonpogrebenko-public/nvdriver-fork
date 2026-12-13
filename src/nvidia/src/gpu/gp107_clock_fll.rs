@@ -37,6 +37,8 @@ impl FllScale {
     }
 }
 
+const GP10X_LOWEST_NDIV: u32 = 8;
+
 /// Decode a raw NAFLL request/status word (`+0x58`) into 1x clock kHz.
 /// GP10x (`boot0_arch == 0x130 && boot0_impl != 0`) uses 405 MHz / 16 (2x)
 /// -> 405 MHz / 32 per ndiv step (live GP102/GP107 VBIOS FLL tables;
@@ -46,11 +48,13 @@ pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
         return None;
     }
     let ndiv = (raw_reg >> 4) & 0x1ff;
-    if !(40..=300).contains(&ndiv) {
+    let boot_id = super::chip_arch::BootId::decode(boot0, 0);
+    let gp10x = boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0x0;
+    let lowest = if gp10x { GP10X_LOWEST_NDIV } else { 40 };
+    if !(lowest..=300).contains(&ndiv) {
         return None;
     }
-    let boot_id = super::chip_arch::BootId::decode(boot0, 0);
-    if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl != 0x0 {
+    if gp10x {
         Some((ndiv * 405_000) / 32)
     } else {
         Some(ndiv * 7_500)
@@ -295,7 +299,10 @@ mod tests {
         assert_eq!(decode_nafll_khz(gp100_boot0, 100 << 4), Some(750_000));
         assert_eq!(decode_nafll_khz(gv100_boot0, 100 << 4), Some(750_000));
 
-        assert_eq!(decode_nafll_khz(gp102_boot0, 39 << 4), None);
+        assert_eq!(decode_nafll_khz(gp102_boot0, 11 << 4), Some(139_218));
+        assert_eq!(decode_nafll_khz(gp102_boot0, 39 << 4), Some(493_593));
+        assert_eq!(decode_nafll_khz(gp102_boot0, 7 << 4), None);
+        assert_eq!(decode_nafll_khz(gp100_boot0, 39 << 4), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, 301 << 4), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, 0xbadf_1100), None);
         assert_eq!(decode_nafll_khz(gp102_boot0, u32::MAX), None);
