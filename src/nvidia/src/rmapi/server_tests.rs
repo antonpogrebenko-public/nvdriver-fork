@@ -965,3 +965,61 @@ fn global_control_index_preserves_first_match_and_misses() {
         );
     }
 }
+
+#[test]
+fn power_limit_set_is_refused_to_a_non_administrator() {
+    use super::control_table::METHODS;
+    use crate::rmapi::gpu::{
+        CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET, CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET,
+    };
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    let method = METHODS
+        .iter()
+        .find(|entry| entry.id == set)
+        .expect("0x2080e61e is in the control table");
+    assert_ne!(method.flags & 0x4, 0);
+    assert!(refused_to_non_admin(set, &CALLER));
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    assert!(!refused_to_non_admin(set, &admin));
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    assert!(!refused_to_non_admin(set, &kernel));
+    assert!(!refused_to_non_admin(
+        CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET,
+        &CALLER
+    ));
+}
+
+#[test]
+fn context_promote_and_evict_are_refused_to_a_non_administrator() {
+    use super::control_table::METHODS;
+    use crate::rmapi::channel::{CMD_CTX_BUFFER_SIZE, CMD_EVICT_CTX, CMD_PROMOTE_CTX};
+    let flags = |cmd: u32| {
+        METHODS
+            .iter()
+            .find(|entry| entry.id == cmd)
+            .expect("the control is in the table")
+            .flags
+    };
+    assert_ne!(flags(CMD_PROMOTE_CTX) & 0x4, 0);
+    assert_eq!(flags(CMD_EVICT_CTX) & 0xc, 0);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    let kernel = Caller {
+        owner: KERNEL_MODESET_OWNER,
+        ..CALLER
+    };
+    for cmd in [CMD_PROMOTE_CTX, CMD_EVICT_CTX] {
+        assert!(refused_to_non_admin(cmd, &CALLER));
+        assert!(!refused_to_non_admin(cmd, &admin));
+        assert!(!refused_to_non_admin(cmd, &kernel));
+    }
+    assert!(!refused_to_non_admin(CMD_CTX_BUFFER_SIZE, &CALLER));
+}

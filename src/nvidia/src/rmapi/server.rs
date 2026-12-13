@@ -69,6 +69,14 @@ impl Caller {
     }
 }
 
+pub(crate) const fn refused_to_non_admin(cmd: u32, caller: &Caller) -> bool {
+    (cmd == crate::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
+        || cmd == crate::rmapi::channel::CMD_PROMOTE_CTX
+        || cmd == crate::rmapi::channel::CMD_EVICT_CTX)
+        && !caller.admin
+        && !caller.is_kernel()
+}
+
 /// One object as class code sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectRef {
@@ -2153,6 +2161,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::NOT_SUPPORTED;
         }
         if object.internal_class != CLIENT_CLASS_ID {
+            if refused_to_non_admin(request.cmd, caller) {
+                return status::INSUFFICIENT_PERMISSIONS;
+            }
             return objects.control(&object, method, params);
         }
         match request.cmd {
