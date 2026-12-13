@@ -69,6 +69,15 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    // The GR fault capture is diagnostic only and off unless gp10x_mclk_p0 is
+    // set. Keep it off here, as it is by default: the production method then
+    // returns before any register access.
+    fn gr_diag_enabled(&self) -> bool {
+        false
+    }
+
+    fn log_gr_interrupt_state(&mut self, _: u32) {}
+
     /* ENGINE_METHODS */
 }
 

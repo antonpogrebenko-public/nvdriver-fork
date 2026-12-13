@@ -105,6 +105,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool runtime_draining;
+    bool runtime_fast_tick;
     bool aer_recovering;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
