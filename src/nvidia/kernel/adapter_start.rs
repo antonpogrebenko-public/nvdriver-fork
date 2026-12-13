@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gp10x_pcie_log(pci: *mut core::ffi::c_void, fields: *const u32, count: u32);
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_arch_log(
@@ -1902,6 +1903,39 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 }
 
 #[inline(never)]
+fn apply_gp102_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+) {
+    use nv_rs_core::gpu::gp10x_pcie_link::{raise_link_speed, UpstreamPort};
+    let requested = effective_force_pcie_gen(pci);
+    if requested == 0 {
+        return;
+    }
+    struct Port(*mut core::ffi::c_void);
+    impl UpstreamPort for Port {
+        fn max_gen(&mut self) -> u32 {
+            unsafe { nv_rs_pci_upstream_max_gen(self.0) }
+        }
+        fn target_gen(&mut self) -> u32 {
+            unsafe { nv_rs_pci_upstream_get_target_gen(self.0) }
+        }
+        fn set_target_gen(&mut self, generation: u32) -> i32 {
+            unsafe { nv_rs_pci_upstream_set_target_gen(self.0, generation) }
+        }
+    }
+    let report = raise_link_speed(
+        io,
+        &mut Port(pci),
+        requested,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    let fields = report.fields();
+    unsafe { nv_rs_gp10x_pcie_log(pci, fields.as_ptr(), fields.len() as u32) };
+}
+
+#[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
     inventory: bool,
@@ -2744,6 +2778,7 @@ fn try_gp107_runtime_clock(
 fn try_gp107_signed_runtime(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    pcie_override_done: &mut bool,
 ) -> Result<bool, i32> {
     use crate::gp107_firmware;
     unsafe extern "C" {
@@ -2781,6 +2816,10 @@ fn try_gp107_signed_runtime(
         if let Some(firmware) = signed_post_fw.as_ref() {
             // The GP102 cold POST ran; continue on the signed path below.
             crate::devinit_bringup::gp104_runtime_vram(&mut guard, profile.id, device, firmware)?;
+        }
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
+            *pcie_override_done = true;
+            apply_gp102_pcie_gen_override(pci, &mut guard);
         }
         (
             nv_rs_core::mmu::vram::read_usable_bytes(|reg| gp107_firmware::read_pri_status(&mut guard, reg))?,
@@ -2857,6 +2896,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _api = unsafe { ApiGuard::acquire() };
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
+    #[allow(unused_mut)]
+    let mut pcie_override_done = false;
     #[cfg(not(nv_rs_edu_guest))]
     if runtime
         && matches!(
@@ -2866,7 +2907,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
                 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
         )
-        && try_gp107_signed_runtime(lease, profile)?
+        && try_gp107_signed_runtime(lease, profile, &mut pcie_override_done)?
     {
         return Ok(());
     }
@@ -2972,12 +3013,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
-        pci,
-        &mut guard,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    if profile.id == ChipId::Gp102 {
+        if !pcie_override_done {
+            apply_gp102_pcie_gen_override(pci, &mut guard);
+        }
+    } else {
+        let _ = apply_opt_in_pcie_gen_override(
+            pci,
+            &mut guard,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        );
+    }
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.

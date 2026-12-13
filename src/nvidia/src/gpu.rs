@@ -113,6 +113,7 @@ pub mod gp10x_boost3;
 pub mod gp10x_fan;
 pub mod gp10x_gr_buffers;
 pub mod gp10x_mclk_p0;
+pub mod gp10x_pcie_link;
 pub mod gp10x_vpr_scrub;
 pub mod gr_fecs_start;
 pub mod gr_global_buffers;

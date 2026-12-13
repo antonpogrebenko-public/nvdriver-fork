@@ -770,6 +770,52 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
 }
+static const char *nv_rs_gp10x_pcie_outcome(u32 outcome)
+{
+    switch (outcome) {
+    case 1: return "raised";
+    case 2: return "already at or above the target";
+    case 3: return "raised, but the lane count changed";
+    case 10: return "refused: generation not 2 to 5";
+    case 11: return "refused: card or port cannot do 5 GT/s";
+    case 12: return "refused: card link state unreadable";
+    case 13: return "refused: no upstream port";
+    case 14: return "refused: 2241c does not enable rates above 2.5 GT/s";
+    case 15: return "refused: 8c1c0 advertises less than the target";
+    case 16: return "refused: 8c040 rate disagrees with the link speed";
+    case 17: return "refused: earlier 8c040 directive still pending";
+    case 18: return "refused: port did not take the target; restored";
+    case 19: return "refused: card did not take the target; restored";
+    case 20: return "failed: link speed unchanged; restored";
+    case 21: return "failed: link speed unchanged; restore NOT confirmed";
+    case 22: return "failed: card stopped answering; port target restored";
+    case 23: return "refused: ASPM is enabled";
+    case 24: return "refused: 8 GT/s needs a completed equalisation";
+    case 25: return "failed: 8 GT/s without a completed equalisation; restored";
+    default: return "unknown outcome";
+    }
+}
+static const char *nv_rs_pcie_gen_name(u32 gen)
+{
+    switch (gen) {
+    case 1: return "2.5 GT/s";
+    case 2: return "5.0 GT/s";
+    case 3: return "8.0 GT/s";
+    default: return "unknown speed";
+    }
+}
+void nv_rs_gp10x_pcie_log(struct nv_rs_pci *pci, const u32 *f, u32 count)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev || !f || count < 20)
+        return;
+    dev_printk((f[0] >= 1 && f[0] <= 2) ? KERN_INFO : KERN_WARNING, dev,
+               "PCIe link override: requested gen %u, target gen %u, %s x%u -> %s x%u: %s (outcome %u, directives %u, port max gen %u, port target %u -> %u, 8c040 %08x -> %08x, 8c1c0 %08x, 2241c %08x, card target %u -> %u, ASPM %u, LnkSta2 %02x -> %02x)\n",
+               f[1], f[2], nv_rs_pcie_gen_name(f[3]), f[4], nv_rs_pcie_gen_name(f[5]), f[6],
+               nv_rs_gp10x_pcie_outcome(f[0]), f[0], f[7], f[8], f[9], f[10], f[11], f[12],
+               f[13], f[14], f[15], f[16], f[17], f[18], f[19]);
+}
 static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397)");
