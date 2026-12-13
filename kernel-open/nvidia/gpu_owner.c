@@ -840,6 +840,65 @@ void nv_rs_gp10x_power_hold_log(struct nv_rs_pci *pci, u32 event, u32 limit_mw, 
         break;
     }
 }
+static unsigned int gp10x_job_idle = 0;
+module_param(gp10x_job_idle, uint, 0644);
+MODULE_PARM_DESC(gp10x_job_idle, "GP102 (10de:1b06) Boost 3.0 while a client is open and the GPU is idle (0=hold the raised point, 1=rated point after 1 s, VBIOS P8 core clocks after 20 s, back on the first busy reading)");
+u32 nv_rs_gp10x_job_idle(void) { return READ_ONCE(gp10x_job_idle); }
+static unsigned int gp10x_job_idle_mem = 0;
+module_param(gp10x_job_idle_mem, uint, 0644);
+MODULE_PARM_DESC(gp10x_job_idle_mem, "GP102 (10de:1b06) with gp10x_job_idle=1 and gp10x_mclk_p0=3 (0=memory clock unchanged, 1=memory clock to P8 in the 20 s idle state and back to P0 on the first busy reading)");
+u32 nv_rs_gp10x_job_idle_mem(void) { return READ_ONCE(gp10x_job_idle_mem); }
+void nv_rs_gp10x_job_idle_log(struct nv_rs_pci *pci, u32 event, u32 a, u32 b)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    switch (event) {
+    case 1:
+        dev_info_once(dev, "gp10x job idle: idle 1 s, rated point %u MHz at %u mV (logged once)\n", a, b);
+        break;
+    case 2:
+        dev_info_ratelimited(dev, "gp10x job idle: idle 20 s, core %u MHz at %u mV, memory at P0\n", a, b);
+        break;
+    case 3:
+        dev_info_once(dev, "gp10x job idle: busy, back to %u MHz at %u mV (logged once)\n", a, b);
+        break;
+    case 4:
+        dev_info_ratelimited(dev, "gp10x job idle: busy, back from the idle clocks to %u MHz at %u mV\n", a, b);
+        break;
+    case 5:
+        dev_warn(dev, "gp10x job idle: a clock step failed (status 0x%x); off until the next start\n", a);
+        break;
+    case 6:
+        dev_warn(dev, "gp10x job idle: more than 12 returns in a minute; off until the next start\n");
+        break;
+    case 7:
+        dev_info_once(dev, "gp10x job idle: no VBIOS P8 clocks below the running point; no 20 s step (logged once)\n");
+        break;
+    case 8:
+        dev_info_ratelimited(dev, "gp10x job idle: memory clock to P8\n");
+        break;
+    case 9:
+        dev_info_ratelimited(dev, "gp10x job idle: memory clock to P0: busy (PGRAPH 0x%08x, PFIFO 0x%08x)\n", a, b);
+        break;
+    case 11:
+        dev_info_ratelimited(dev, "gp10x job idle: memory clock to P0: idle step switched off\n");
+        break;
+    case 12:
+        dev_info_ratelimited(dev, "gp10x job idle: memory clock to P0: step-down to the rated point\n");
+        break;
+    case 13:
+        dev_info_ratelimited(dev, "gp10x job idle: idle 20 s, core %u MHz at %u mV, memory at P8\n", a, b);
+        break;
+    case 14:
+        dev_warn(dev, "gp10x job idle: memory clock stays at P8 for the rest of the job (%s)\n", a == 1 ? "the thermal guard denies P0" : a == 2 ? "a core clock step failed" : "a memory-clock failure is latched or the PMU link is down");
+        break;
+    default:
+        dev_warn(dev, "gp10x job idle: memory clock switch %s failed (status 0x%x); off until the next start\n", b ? "up" : "down", a);
+        break;
+    }
+}
 static unsigned int gp10x_idle_p8 = 0;
 module_param(gp10x_idle_p8, uint, 0644);
 MODULE_PARM_DESC(gp10x_idle_p8, "GP102 (10de:1b06) idle clocks (0=boot clocks, 1=VBIOS P8 minimum clocks at the boot voltage after idle_pstate_delay_s with no client)");

@@ -1,5 +1,5 @@
-//! GP102 idle clocks: the VBIOS P8 minimums, entered with no client. The policy follows stock's
-//! observed behaviour ([O] GTX 1080 Ti, 580.196.07), not REA.
+//! GP102 idle clocks: the VBIOS P8 minimums, entered with no client and, opt-in, while a client's
+//! GPU is idle. The policy follows stock's observed behaviour ([O] GTX 1080 Ti, 580.196.07), not REA.
 
 use crate::gpu::gp107_clock_fll;
 use crate::gpu::gp107_clock_pstate::{ClockBounds, ClockPstates};
@@ -208,6 +208,178 @@ impl IdleFloor {
                 Err(status)
             }
         }
+    }
+}
+
+pub const JOB_IDLE_RATED_TICKS: u32 = 5;
+pub const JOB_IDLE_LOW_NS: u64 = 20_000_000_000;
+pub const JOB_IDLE_CHURN_WINDOW_NS: u64 = 60_000_000_000;
+pub const JOB_IDLE_CHURN_RETURNS: u32 = 12;
+pub const JOB_IDLE_RESUME_HOP_BINS: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobIdleStep {
+    Run {
+        climb: bool,
+    },
+    Rated,
+    Low,
+    Resume {
+        gpc_khz: u32,
+        from_low: bool,
+        churn_off: bool,
+    },
+}
+
+pub fn job_low_clocks(minimums: Option<FllClocks>, current: FllClocks) -> Option<FllClocks> {
+    idle_clocks(minimums?, current).ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobMemoryAction {
+    None,
+    Lower,
+    Raise,
+}
+
+pub fn job_memory_action(
+    step: JobIdleStep,
+    entering_low: bool,
+    enabled: bool,
+    memory_at_p0: bool,
+    lowered: bool,
+) -> JobMemoryAction {
+    match step {
+        JobIdleStep::Low if entering_low && enabled && memory_at_p0 && !lowered => {
+            JobMemoryAction::Lower
+        }
+        JobIdleStep::Resume { .. } if lowered => JobMemoryAction::Raise,
+        _ => JobMemoryAction::None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobLevel {
+    Busy,
+    Rated,
+    Low,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobIdle {
+    level: JobLevel,
+    idle_ticks: u32,
+    idle_since_ns: u64,
+    resume_khz: u32,
+    churn_since_ns: u64,
+    churn_returns: u32,
+    off: bool,
+}
+
+impl Default for JobIdle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobIdle {
+    pub const fn new() -> Self {
+        Self {
+            level: JobLevel::Busy,
+            idle_ticks: 0,
+            idle_since_ns: 0,
+            resume_khz: 0,
+            churn_since_ns: 0,
+            churn_returns: 0,
+            off: false,
+        }
+    }
+
+    pub const fn is_low(&self) -> bool {
+        matches!(self.level, JobLevel::Low)
+    }
+
+    pub const fn is_dropped(&self) -> bool {
+        !matches!(self.level, JobLevel::Busy)
+    }
+
+    pub const fn is_off(&self) -> bool {
+        self.off
+    }
+
+    pub fn start_session(&mut self) {
+        self.level = JobLevel::Busy;
+        self.idle_ticks = 0;
+        self.churn_returns = 0;
+    }
+
+    pub fn abandon(&mut self) {
+        self.level = JobLevel::Busy;
+        self.idle_ticks = 0;
+    }
+
+    pub fn step_failed(&mut self) {
+        self.abandon();
+        self.off = true;
+    }
+
+    pub fn tick(
+        &mut self,
+        enabled: bool,
+        busy: bool,
+        now_ns: u64,
+        cur_gpc_khz: u32,
+        low_available: bool,
+    ) -> JobIdleStep {
+        if self.off || !enabled || busy {
+            self.idle_ticks = 0;
+            if !self.is_dropped() {
+                return JobIdleStep::Run { climb: true };
+            }
+            let from_low = self.is_low();
+            self.level = JobLevel::Busy;
+            let churn_off = !self.off && enabled && self.note_return(now_ns);
+            self.off |= churn_off;
+            return JobIdleStep::Resume {
+                gpc_khz: self.resume_khz,
+                from_low,
+                churn_off,
+            };
+        }
+        match self.level {
+            JobLevel::Busy => {
+                if self.idle_ticks == 0 {
+                    self.idle_since_ns = now_ns;
+                }
+                self.idle_ticks = self.idle_ticks.saturating_add(1);
+                if self.idle_ticks < JOB_IDLE_RATED_TICKS {
+                    return JobIdleStep::Run { climb: false };
+                }
+                self.level = JobLevel::Rated;
+                self.resume_khz = cur_gpc_khz;
+                JobIdleStep::Rated
+            }
+            JobLevel::Rated => {
+                if low_available && now_ns.wrapping_sub(self.idle_since_ns) >= JOB_IDLE_LOW_NS {
+                    self.level = JobLevel::Low;
+                    JobIdleStep::Low
+                } else {
+                    JobIdleStep::Rated
+                }
+            }
+            JobLevel::Low => JobIdleStep::Low,
+        }
+    }
+
+    fn note_return(&mut self, now_ns: u64) -> bool {
+        if self.churn_returns == 0
+            || now_ns.wrapping_sub(self.churn_since_ns) >= JOB_IDLE_CHURN_WINDOW_NS
+        {
+            self.churn_since_ns = now_ns;
+            self.churn_returns = 0;
+        }
+        self.churn_returns += 1;
+        self.churn_returns > JOB_IDLE_CHURN_RETURNS
     }
 }
 
@@ -550,5 +722,330 @@ mod tests {
         assert_eq!(pmu.clocks, BASELINE);
         assert_eq!(tick(&mut floor, &mut pmu, false, true, 30), None);
         assert_eq!(pmu.requests.len(), 2);
+    }
+
+    const TICK: u64 = 200_000_000;
+
+    #[test]
+    fn job_memory_stays_at_p8_through_the_idle_state_until_the_first_busy_tick() {
+        const RATED: u32 = 3_188_000;
+        const LOW: u32 = 278_000;
+        let mut job = JobIdle::new();
+        let (mut now, mut gpc, mut at_p0, mut lowered) = (0u64, 3_974_000u32, true, false);
+        let (mut lowers, mut raises) = (0, 0);
+        let mut tick = |busy: bool, job: &mut JobIdle| {
+            now += TICK;
+            let step = job.tick(true, busy, now, gpc, true);
+            let entering_low = step == JobIdleStep::Low && gpc > LOW;
+            match job_memory_action(step, entering_low, true, at_p0, lowered) {
+                JobMemoryAction::Lower => {
+                    assert_eq!(gpc, RATED, "the switch down runs at the rated clocks");
+                    (at_p0, lowered) = (false, true);
+                    lowers += 1;
+                }
+                JobMemoryAction::Raise => {
+                    (at_p0, lowered) = (true, false);
+                    raises += 1;
+                }
+                JobMemoryAction::None => {}
+            }
+            match step {
+                JobIdleStep::Rated => gpc = RATED,
+                JobIdleStep::Low => gpc = LOW,
+                JobIdleStep::Resume { gpc_khz, .. } => gpc = gpc_khz,
+                JobIdleStep::Run { .. } => {}
+            }
+            (step, at_p0, lowers, raises)
+        };
+        for n in 0..100 {
+            let (step, at_p0, ..) = tick(false, &mut job);
+            assert_ne!(step, JobIdleStep::Low, "tick {n}");
+            assert!(at_p0, "memory is not touched before the 20 s state");
+        }
+        assert_eq!(tick(false, &mut job), (JobIdleStep::Low, false, 1, 0));
+        for _ in 0..600 {
+            assert_eq!(tick(false, &mut job), (JobIdleStep::Low, false, 1, 0));
+        }
+        let (step, at_p0, lowers, raises) = tick(true, &mut job);
+        assert!(matches!(step, JobIdleStep::Resume { from_low: true, .. }));
+        assert_eq!((at_p0, lowers, raises), (true, 1, 1));
+        for _ in 0..50 {
+            assert_eq!(
+                tick(true, &mut job),
+                (JobIdleStep::Run { climb: true }, true, 1, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn job_memory_action_needs_the_parameter_p0_memory_and_the_entering_tick() {
+        let low = JobIdleStep::Low;
+        let resume = JobIdleStep::Resume {
+            gpc_khz: 3_188_000,
+            from_low: true,
+            churn_off: false,
+        };
+        assert_eq!(
+            job_memory_action(low, true, true, true, false),
+            JobMemoryAction::Lower
+        );
+        assert_eq!(
+            job_memory_action(low, true, false, true, false),
+            JobMemoryAction::None
+        );
+        assert_eq!(
+            job_memory_action(low, true, true, false, false),
+            JobMemoryAction::None
+        );
+        assert_eq!(
+            job_memory_action(low, false, true, true, false),
+            JobMemoryAction::None
+        );
+        assert_eq!(
+            job_memory_action(low, true, true, false, true),
+            JobMemoryAction::None
+        );
+        assert_eq!(
+            job_memory_action(low, false, true, false, true),
+            JobMemoryAction::None
+        );
+        assert_eq!(
+            job_memory_action(JobIdleStep::Rated, false, true, true, false),
+            JobMemoryAction::None
+        );
+        assert_eq!(
+            job_memory_action(resume, false, false, false, true),
+            JobMemoryAction::Raise
+        );
+        assert_eq!(
+            job_memory_action(resume, false, true, true, false),
+            JobMemoryAction::None
+        );
+        assert_eq!(
+            job_memory_action(JobIdleStep::Run { climb: true }, false, true, false, true),
+            JobMemoryAction::None
+        );
+    }
+
+    #[test]
+    fn job_idle_has_a_low_point_when_the_card_booted_at_the_p8_clocks() {
+        let minimums = FllClocks {
+            gpc_khz: 278_000,
+            xbar_khz: 1_088_000,
+            sys_khz: 1_088_000,
+        };
+        let boot = minimums;
+        assert_eq!(idle_clocks(minimums, boot), Err(Refusal::AlreadyAtFloor));
+        let no_client_point: Option<FllClocks> = idle_clocks(minimums, boot).ok();
+        assert_eq!(
+            no_client_point, None,
+            "what the in-job step used to be given"
+        );
+
+        let rated = FllClocks {
+            gpc_khz: 3_188_000,
+            xbar_khz: 2_176_000,
+            sys_khz: 2_176_000,
+        };
+        let low = job_low_clocks(Some(minimums), rated);
+        assert_eq!(low, Some(minimums));
+        let mut job = JobIdle::new();
+        let mut now = 0;
+        let steps = (0..101)
+            .map(|_| {
+                now += TICK;
+                job.tick(true, false, now, rated.gpc_khz, low.is_some())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(steps[100], JobIdleStep::Low);
+        assert!(job.is_low());
+
+        let mixed = FllClocks {
+            gpc_khz: 3_188_000,
+            xbar_khz: 900_000,
+            sys_khz: 1_088_000,
+        };
+        assert_eq!(
+            job_low_clocks(Some(minimums), mixed),
+            Some(FllClocks {
+                gpc_khz: 278_000,
+                xbar_khz: 900_000,
+                sys_khz: 1_088_000
+            })
+        );
+        assert_eq!(job_low_clocks(None, rated), None);
+        assert_eq!(job_low_clocks(Some(minimums), minimums), None);
+    }
+
+    fn job_run(
+        job: &mut JobIdle,
+        now: &mut u64,
+        busy: bool,
+        ticks: usize,
+        khz: u32,
+    ) -> Vec<JobIdleStep> {
+        (0..ticks)
+            .map(|_| {
+                *now += TICK;
+                job.tick(true, busy, *now, khz, true)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn job_idle_follows_nvidia_rated_after_1_s_idle_clocks_after_20_s() {
+        let mut job = JobIdle::new();
+        let mut now = 1_000_000_000;
+        assert_eq!(
+            job_run(&mut job, &mut now, true, 3, 3_974_000),
+            vec![JobIdleStep::Run { climb: true }; 3]
+        );
+        let steps = job_run(&mut job, &mut now, false, 5, 3_974_000);
+        assert_eq!(steps[..4], [JobIdleStep::Run { climb: false }; 4]);
+        assert_eq!(steps[4], JobIdleStep::Rated);
+        assert!(job.is_dropped() && !job.is_low());
+        let steps = job_run(&mut job, &mut now, false, 96, 3_188_000);
+        assert!(steps[..95].iter().all(|step| *step == JobIdleStep::Rated));
+        assert_eq!(steps[95], JobIdleStep::Low);
+        assert!(job.is_low());
+        assert_eq!(
+            job_run(&mut job, &mut now, false, 600, 278_000),
+            vec![JobIdleStep::Low; 600]
+        );
+        assert_eq!(
+            job_run(&mut job, &mut now, true, 2, 278_000),
+            [
+                JobIdleStep::Resume {
+                    gpc_khz: 3_974_000,
+                    from_low: true,
+                    churn_off: false
+                },
+                JobIdleStep::Run { climb: true }
+            ]
+        );
+        assert!(!job.is_dropped() && !job.is_off());
+    }
+
+    #[test]
+    fn job_idle_ignores_gaps_shorter_than_a_second_and_does_nothing_when_off() {
+        let mut job = JobIdle::new();
+        let mut now = 0;
+        for _ in 0..50 {
+            assert_eq!(
+                job_run(&mut job, &mut now, false, 4, 3_900_000),
+                vec![JobIdleStep::Run { climb: false }; 4]
+            );
+            assert_eq!(
+                job_run(&mut job, &mut now, true, 1, 3_900_000),
+                [JobIdleStep::Run { climb: true }]
+            );
+        }
+        assert!(!job.is_dropped());
+        for _ in 0..300 {
+            now += TICK;
+            assert_eq!(
+                job.tick(false, false, now, 3_900_000, true),
+                JobIdleStep::Run { climb: true }
+            );
+        }
+        let steps = (0..400)
+            .map(|_| {
+                now += TICK;
+                job.tick(true, false, now, 3_900_000, false)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(steps[399], JobIdleStep::Rated);
+        assert!(!job.is_low());
+    }
+
+    #[test]
+    fn job_idle_switched_off_while_low_resumes_once() {
+        let mut job = JobIdle::new();
+        let mut now = 0;
+        job_run(&mut job, &mut now, false, 101, 3_500_000);
+        assert!(job.is_low());
+        now += TICK;
+        assert_eq!(
+            job.tick(false, false, now, 278_000, true),
+            JobIdleStep::Resume {
+                gpc_khz: 3_500_000,
+                from_low: true,
+                churn_off: false
+            }
+        );
+        now += TICK;
+        assert_eq!(
+            job.tick(false, false, now, 3_500_000, true),
+            JobIdleStep::Run { climb: true }
+        );
+        assert!(!job.is_off());
+    }
+
+    #[test]
+    fn job_idle_switches_itself_off_on_churn_and_on_a_failed_step() {
+        let mut job = JobIdle::new();
+        let mut now = 0;
+        let mut returns = 0u32;
+        let off_at = loop {
+            job_run(&mut job, &mut now, false, 5, 3_900_000);
+            returns += 1;
+            match job_run(&mut job, &mut now, true, 5, 3_188_000)[0] {
+                JobIdleStep::Resume {
+                    gpc_khz: 3_900_000,
+                    from_low: false,
+                    churn_off,
+                } => {
+                    if churn_off {
+                        break returns;
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(returns < 100);
+        };
+        assert_eq!(off_at, JOB_IDLE_CHURN_RETURNS + 1);
+        assert!(now < 30_000_000_000);
+        assert!(job.is_off() && !job.is_dropped());
+        assert_eq!(
+            job_run(&mut job, &mut now, false, 300, 3_900_000),
+            vec![JobIdleStep::Run { climb: true }; 300]
+        );
+        job.start_session();
+        assert!(job.is_off());
+
+        let mut job = JobIdle::new();
+        let mut now = 0;
+        for _ in 0..200 {
+            job_run(&mut job, &mut now, false, 5, 3_900_000);
+            assert_eq!(
+                job_run(&mut job, &mut now, true, 25, 3_188_000)[0],
+                JobIdleStep::Resume {
+                    gpc_khz: 3_900_000,
+                    from_low: false,
+                    churn_off: false
+                }
+            );
+        }
+        assert!(!job.is_off());
+
+        let mut job = JobIdle::new();
+        let mut now = 0;
+        job_run(&mut job, &mut now, false, 101, 3_900_000);
+        job.step_failed();
+        assert!(job.is_off() && !job.is_dropped());
+        assert_eq!(
+            job_run(&mut job, &mut now, true, 1, 3_900_000),
+            [JobIdleStep::Run { climb: true }]
+        );
+
+        let mut job = JobIdle::new();
+        let mut now = 0;
+        job_run(&mut job, &mut now, false, 101, 3_900_000);
+        job.abandon();
+        assert!(!job.is_off() && !job.is_dropped());
+        assert_eq!(
+            job_run(&mut job, &mut now, true, 1, 3_900_000),
+            [JobIdleStep::Run { climb: true }]
+        );
     }
 }

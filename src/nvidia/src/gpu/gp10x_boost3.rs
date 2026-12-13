@@ -120,6 +120,8 @@ pub const BOOST3_STEP_UP_HEADROOM_MW: u32 = 12_000;
 pub const AVERAGE_HOLD_PEAK_OVER_MW: u32 = 3_000;
 pub const AVERAGE_HOLD_STEP_DOWN_OVER_MW: u32 = 5_000;
 pub const AVERAGE_HOLD_CEILING_OVER_MW: u32 = 7_000;
+pub const AVERAGE_HOLD_STEADY_SWING_MW: u32 = 6_000;
+pub const AVERAGE_HOLD_STEADY_TICKS: u32 = 150;
 
 /// Resolve the enforced GP102 Boost 3.0 power limit in milliwatts.
 ///
@@ -1880,6 +1882,7 @@ pub struct PowerHold {
     calm_ticks: u32,
     average_off: bool,
     average_announced: bool,
+    steady_ticks: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1905,6 +1908,7 @@ impl PowerHold {
             calm_ticks: 0,
             average_off: false,
             average_announced: false,
+            steady_ticks: 0,
         }
     }
 
@@ -1913,6 +1917,7 @@ impl PowerHold {
         self.filled = 0;
         self.next = 0;
         self.calm_ticks = 0;
+        self.steady_ticks = 0;
     }
 
     pub const fn ceiling_khz(&self) -> u32 {
@@ -1947,6 +1952,16 @@ impl PowerHold {
             .unwrap_or(u64::MAX);
         self.next = (self.next + 1) % POWER_HOLD_WINDOW;
         self.filled = (self.filled + 1).min(POWER_HOLD_WINDOW);
+        let mean_mw = Self::scaled(ladder, self.mean(), cur_idx);
+        if u64::from(power_mw) > mean_mw.saturating_add(u64::from(AVERAGE_HOLD_STEADY_SWING_MW)) {
+            self.steady_ticks = 0;
+        } else {
+            self.steady_ticks = self.steady_ticks.saturating_add(1);
+        }
+    }
+
+    pub const fn average_steady(&self) -> bool {
+        self.steady_ticks >= AVERAGE_HOLD_STEADY_TICKS
     }
 
     fn peak(&self) -> u64 {
@@ -2080,6 +2095,10 @@ impl PowerHold {
             self.average_off = true;
             let idx = self.decide_peak(ladder, power_mw, limit_mw, cur_idx, target_idx, floor_idx);
             return (idx, Some(AverageFallback::OverCeiling));
+        }
+        if !self.average_steady() {
+            let idx = self.decide_peak(ladder, power_mw, limit_mw, cur_idx, target_idx, floor_idx);
+            return (idx, None);
         }
         let (peak, mean) = (self.peak(), self.mean());
         let limit = u64::from(limit_mw);
@@ -2857,13 +2876,13 @@ mod tests {
         mw: u32,
     ) -> Option<AverageFallback> {
         let cur = gov.current_idx();
-        let active = hold.average_active(true);
+        hold.observe(ladder, mw, cur);
+        let active = hold.average_active(true) && hold.average_steady();
         gov.set_step_up_headroom_mw(if active {
             0
         } else {
             BOOST3_STEP_UP_HEADROOM_MW
         });
-        hold.observe(ladder, mw, cur);
         let input = if active {
             hold.governor_input_mw(ladder, cur, mw)
         } else {
@@ -2895,7 +2914,7 @@ mod tests {
         let mut gov = Boost3Governor::new();
         let mut hold = PowerHold::new();
         let mut worst = 0;
-        for _ in 0..300 {
+        for _ in 0..600 {
             let mw = burn_mw(&ladder, 240_500, gov.current_idx());
             worst = worst.max(mw);
             assert_eq!(average_tick(&mut gov, &mut hold, &ladder, mw), None);
@@ -2913,7 +2932,7 @@ mod tests {
         let mut gov = Boost3Governor::new();
         let mut hold = PowerHold::new();
         let (mut over, mut worst, mut sum, mut count) = (0u32, 0u32, 0u64, 0u64);
-        for n in 0..600u32 {
+        for n in 0..900u32 {
             let base = burn_mw(&ladder, 240_500, gov.current_idx());
             let mw = if n % 2 == 0 {
                 base + 4_000
@@ -2921,7 +2940,7 @@ mod tests {
                 base - 4_000
             };
             assert_eq!(average_tick(&mut gov, &mut hold, &ladder, mw), None);
-            if n >= 100 {
+            if n >= 400 {
                 over += u32::from(mw > 250_000);
                 worst = worst.max(mw);
                 sum += u64::from(mw);
@@ -2944,6 +2963,7 @@ mod tests {
             let mut gov = Boost3Governor::new();
             let mut hold = PowerHold::new();
             let mut worst = 0;
+            let mut fallbacks = 0;
             for n in 0..600 {
                 let mw = if n % 2 == 1 {
                     burn_mw(&ladder, 232_000, gov.current_idx())
@@ -2954,39 +2974,97 @@ mod tests {
                     worst = worst.max(mw);
                 }
                 if average {
-                    assert_eq!(average_tick(&mut gov, &mut hold, &ladder, mw), None);
+                    let over = mw > 250_000 + AVERAGE_HOLD_CEILING_OVER_MW;
+                    match average_tick(&mut gov, &mut hold, &ladder, mw) {
+                        Some(AverageFallback::OverCeiling) => {
+                            assert!(over && fallbacks == 0, "tick {n}: {mw}");
+                            fallbacks += 1;
+                        }
+                        other => assert_eq!(other, None),
+                    }
+                    assert_eq!(hold.average_active(true), fallbacks == 0);
+                    assert!(
+                        !over || fallbacks == 1,
+                        "tick {n}: {mw} did not end averaging"
+                    );
                 } else {
                     hold_tick(&mut gov, &mut hold, &ladder, mw);
                 }
             }
-            (gov.current_idx(), worst)
+            (gov.current_idx(), worst, fallbacks)
         };
-        let (peak_idx, peak_worst) = run(false);
-        let (average_idx, average_worst) = run(true);
+        let (peak_idx, peak_worst, _) = run(false);
+        let (average_idx, average_worst, fallbacks) = run(true);
+        assert_eq!(fallbacks, 1, "the overshoot at the start ends averaging");
         assert!(peak_worst <= 250_000 - POWER_HOLD_GUARD_MW);
-        assert!(average_idx > peak_idx, "{average_idx} against {peak_idx}");
-        assert!(
-            average_worst <= 250_000 + AVERAGE_HOLD_PEAK_OVER_MW,
-            "worst {average_worst}"
-        );
+        assert_eq!(average_idx, peak_idx);
+        assert_eq!(average_worst, peak_worst);
+    }
+
+    #[test]
+    fn average_hold_does_not_average_on_a_load_with_bursts() {
+        let ladder = ten_point_ladder();
+        let mut gov = Boost3Governor::new();
+        let mut hold = PowerHold::new();
+        let mut worst = 0;
+        for n in 0..3_000u32 {
+            let base = burn_mw(&ladder, 236_000, gov.current_idx());
+            let mw = if n % 25 == 24 { base + 10_000 } else { base };
+            assert_eq!(average_tick(&mut gov, &mut hold, &ladder, mw), None);
+            assert!(!hold.average_steady());
+            if n >= 50 {
+                worst = worst.max(mw);
+            }
+        }
+        assert!(worst <= 250_000, "worst {worst}");
+    }
+
+    #[test]
+    fn average_hold_starts_after_30_s_steady_and_a_swing_puts_it_back() {
+        let ladder = ten_point_ladder();
+        let mut gov = Boost3Governor::new();
+        let mut hold = PowerHold::new();
+        for n in 0..AVERAGE_HOLD_STEADY_TICKS - 1 {
+            let mw = burn_mw(&ladder, 240_500, gov.current_idx());
+            average_tick(&mut gov, &mut hold, &ladder, mw);
+            assert!(!hold.average_steady(), "tick {n}");
+        }
+        assert_eq!(gov.current_idx(), 0);
+        for _ in 0..200 {
+            let mw = burn_mw(&ladder, 240_500, gov.current_idx());
+            average_tick(&mut gov, &mut hold, &ladder, mw);
+        }
+        assert!(hold.average_steady());
+        assert_eq!(gov.current_idx(), 1);
+        let mw = burn_mw(&ladder, 240_500, 1) + 7_000;
+        assert!(mw <= 257_000);
+        assert_eq!(average_tick(&mut gov, &mut hold, &ladder, mw), None);
+        assert!(!hold.average_steady() && hold.average_active(true));
+        assert_eq!(gov.current_idx(), 0);
     }
 
     #[test]
     fn average_hold_falls_back_to_the_peak_hold_above_the_ceiling() {
         let ladder = ten_point_ladder();
-        let mut gov = Boost3Governor::new();
-        let mut hold = PowerHold::new();
-        for _ in 0..100 {
-            let mw = burn_mw(&ladder, 240_500, gov.current_idx());
-            average_tick(&mut gov, &mut hold, &ladder, mw);
-        }
-        assert_eq!(gov.current_idx(), 1);
+        let settled = || {
+            let mut gov = Boost3Governor::new();
+            let mut hold = PowerHold::new();
+            for _ in 0..400 {
+                let mw = burn_mw(&ladder, 240_500, gov.current_idx());
+                average_tick(&mut gov, &mut hold, &ladder, mw);
+            }
+            assert_eq!(gov.current_idx(), 1);
+            assert!(hold.average_steady());
+            (gov, hold)
+        };
+        let (mut gov, mut hold) = settled();
         assert_eq!(
             average_tick(&mut gov, &mut hold, &ladder, 257_000),
             None,
             "exactly the ceiling is not over it"
         );
-        gov.rebase(1);
+        assert!(hold.average_active(true));
+        let (mut gov, mut hold) = settled();
         assert_eq!(
             average_tick(&mut gov, &mut hold, &ladder, 257_001),
             Some(AverageFallback::OverCeiling)
@@ -3003,6 +3081,31 @@ mod tests {
         assert!(worst <= 250_000 - POWER_HOLD_GUARD_MW);
         hold.start_session();
         assert!(!hold.average_active(true));
+    }
+
+    #[test]
+    fn average_hold_ends_on_a_reading_over_the_ceiling_before_it_ever_averaged() {
+        let ladder = ten_point_ladder();
+        let mut gov = Boost3Governor::new();
+        let mut hold = PowerHold::new();
+        for _ in 0..5 {
+            assert_eq!(average_tick(&mut gov, &mut hold, &ladder, 200_000), None);
+        }
+        assert!(!hold.average_steady());
+        assert_eq!(
+            average_tick(&mut gov, &mut hold, &ladder, 257_001),
+            Some(AverageFallback::OverCeiling)
+        );
+        assert!(!hold.average_active(true));
+        for _ in 0..400 {
+            let mw = burn_mw(&ladder, 240_500, gov.current_idx());
+            assert_eq!(average_tick(&mut gov, &mut hold, &ladder, mw), None);
+        }
+        assert_eq!(
+            gov.current_idx(),
+            0,
+            "the peak hold's point, never the extra bin"
+        );
     }
 
     #[test]

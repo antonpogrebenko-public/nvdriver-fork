@@ -48,6 +48,20 @@ const FLL_CONTROLLERS: [(u32, u8, u32); 8] = [
     (XBAR2CLK, 2, 0x136400), (SYS2CLK, 0, 0x136e00),
 ];
 const PROM_BASE: u32 = 0x30_0000;
+const JOB_IDLE_LOG_RATED: u32 = 1;
+const JOB_IDLE_LOG_LOW: u32 = 2;
+const JOB_IDLE_LOG_BACK: u32 = 3;
+const JOB_IDLE_LOG_BACK_FROM_LOW: u32 = 4;
+const JOB_IDLE_LOG_FAILED: u32 = 5;
+const JOB_IDLE_LOG_CHURN: u32 = 6;
+const JOB_IDLE_LOG_NO_LOW_POINT: u32 = 7;
+const JOB_IDLE_LOG_MEM_DOWN: u32 = 8;
+const JOB_IDLE_LOG_MEM_UP: u32 = 9;
+const JOB_IDLE_LOG_MEM_FAILED: u32 = 10;
+const JOB_IDLE_LOG_MEM_UP_SWITCHED_OFF: u32 = 11;
+const JOB_IDLE_LOG_MEM_UP_STEP_DOWN: u32 = 12;
+const JOB_IDLE_LOG_LOW_MEM_P8: u32 = 13;
+const JOB_IDLE_LOG_MEM_STAYS_P8: u32 = 14;
 const IDLE_LOG_ARMED: u32 = 1;
 const IDLE_LOG_REFUSED: u32 = 2;
 const IDLE_LOG_ENTERED: u32 = 3;
@@ -123,6 +137,9 @@ unsafe extern "C" {
     fn nv_rs_gp10x_boost3() -> u32;
     fn nv_rs_gp10x_idle_p8() -> u32;
     fn nv_rs_gp10x_power_hold_avg() -> u32;
+    fn nv_rs_gp10x_job_idle() -> u32;
+    fn nv_rs_gp10x_job_idle_mem() -> u32;
+    fn nv_rs_gp10x_job_idle_log(pci: *mut c_void, event: u32, a: u32, b: u32);
     fn nv_rs_gp10x_power_hold_log(pci: *mut c_void, event: u32, limit_mw: u32, value: u32);
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_gp10x_idle_log(pci: *mut c_void, event: u32, status: u32, khz: *const u32);
@@ -381,6 +398,8 @@ impl Boost3Box {
             core::ptr::addr_of_mut!((*ptr).vfe_get_buf).write(vfe_get_buf);
             core::ptr::addr_of_mut!((*ptr).pmgr_status).write(pmgr_status);
             core::ptr::addr_of_mut!((*ptr).hold).write(gp10x_boost3::PowerHold::new());
+            core::ptr::addr_of_mut!((*ptr).job_idle).write(gp10x_idle::JobIdle::new());
+            core::ptr::addr_of_mut!((*ptr).job_mem_lowered).write(false);
             core::ptr::addr_of_mut!((*ptr).last_step_ns).write(0);
             core::ptr::addr_of_mut!((*ptr).last_refresh_ns).write(last_refresh_ns);
             core::ptr::addr_of_mut!((*ptr).last_logged_khz).write(last_logged_khz);
@@ -448,6 +467,8 @@ struct Boost3State {
     rated_point: OperatingPoint,
     gov: gp10x_boost3::Boost3Governor,
     hold: gp10x_boost3::PowerHold,
+    job_idle: gp10x_idle::JobIdle,
+    job_mem_lowered: bool,
     ladder: ImageBuffer,
     vf_status: ImageBuffer,
     vfe_get_buf: ImageBuffer,
@@ -2796,6 +2817,8 @@ impl ClockHardware {
                 let rated_idx = b3.ladder().rated_idx();
                 b3.rated_point = target;
                 b3.last_logged_khz = target.clocks.gpc_khz;
+                b3.job_idle.start_session();
+                b3.job_mem_lowered = false;
                 if b3.gov.on_raise_at(rated_idx) {
                     b3.hold.start_session();
                     b3.inject_transition_56 = false;
@@ -2855,6 +2878,9 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
         if self.gp102 {
+            if !transport.has_failed() {
+                self.leave_job_idle(io, transport, true);
+            }
             return gp107_boost::settle_retry_budget(
                 self.restore_gp102(io, transport),
                 &mut self.rollback_retries,
@@ -3250,6 +3276,7 @@ impl ClockHardware {
         rated: OperatingPoint,
         power_mw: Option<u32>,
     ) -> Result<(), NvStatus> {
+        self.leave_job_idle(io, transport, false);
         let pci = io.aperture.guard.pci_token();
         let eff_power_cap_mw = self
             .boost3
@@ -3644,7 +3671,13 @@ impl ClockHardware {
             }
         }
 
+        let Some(climb) = self.service_job_idle(io, transport, now, power_mw, eff_power_limit_mw)
+        else {
+            return;
+        };
+
         let mut average_active = false;
+        let mut averaging_now = false;
         let mut hold_event: Option<(u32, u32)> = None;
         let (outcome, target, live_rated, floor_point, consec, sess, log_unmet, cur_idx, floor_idx) = {
             let Some(b3) = self.boost3.as_mut() else {
@@ -3680,11 +3713,16 @@ impl ClockHardware {
                         &*b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>()
                     };
                     b3.hold.observe(ladder, sample_mw, cur_idx);
-                    Some(b3.hold.governor_input_mw(ladder, cur_idx, sample_mw))
+                    if b3.hold.average_steady() {
+                        averaging_now = true;
+                        Some(b3.hold.governor_input_mw(ladder, cur_idx, sample_mw))
+                    } else {
+                        Some(sample_mw)
+                    }
                 }
                 other => other,
             };
-            b3.gov.set_step_up_headroom_mw(if average_active {
+            b3.gov.set_step_up_headroom_mw(if averaging_now {
                 0
             } else {
                 gp10x_boost3::BOOST3_STEP_UP_HEADROOM_MW
@@ -3828,27 +3866,313 @@ impl ClockHardware {
             tick.gpc_mhz,
         );
 
+        let target = if !climb && target.clocks.gpc_khz > self.current.clocks.gpc_khz {
+            if let Some(b3) = self.boost3.as_mut() {
+                b3.gov.rebase(cur_idx);
+            }
+            self.current
+        } else {
+            target
+        };
+
         if target != self.current {
             if let Err(err) = self.transition_operating_point(io, transport, target) {
-                io.note(0x4c47_026f, err.0);
-                if let Some(b3) = self.boost3.as_mut() {
-                    let rated_idx = b3.ladder().rated_idx();
-                    b3.gov.record_transition_failure_at(rated_idx);
-                    b3.fast_tick_on = false;
-                }
-                unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
-                let stepped = self.fail_closed_step_down(io, transport, live_rated, None);
-                if stepped.is_ok() && self.raised && self.current == live_rated {
-                    if let Some(b3) = self.boost3.as_mut() {
-                        if !b3.retire_requested && b3.gov.arm_transition_retry(now) {
-                            io.note(0x4c47_026b, (9u32 << 16) | (b3.gov.transition_retries() & 0xffff));
-                        }
-                    }
-                }
+                self.boost3_transition_failed(io, transport, live_rated, now, err);
                 return;
             }
             self.emit_boost3_transition(io, target, power_mw, false);
         }
+    }
+
+    #[inline(never)]
+    fn boost3_transition_failed(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        live_rated: OperatingPoint,
+        now: u64,
+        err: NvStatus,
+    ) {
+        let pci = io.aperture.guard.pci_token();
+        io.note(0x4c47_026f, err.0);
+        if let Some(b3) = self.boost3.as_mut() {
+            let rated_idx = b3.ladder().rated_idx();
+            b3.gov.record_transition_failure_at(rated_idx);
+            b3.fast_tick_on = false;
+        }
+        unsafe { nv_rs_runtime_set_fast_tick(pci, false) };
+        let stepped = self.fail_closed_step_down(io, transport, live_rated, None);
+        if stepped.is_ok() && self.raised && self.current == live_rated {
+            if let Some(b3) = self.boost3.as_mut() {
+                if !b3.retire_requested && b3.gov.arm_transition_retry(now) {
+                    io.note(0x4c47_026b, (9u32 << 16) | (b3.gov.transition_retries() & 0xffff));
+                }
+            }
+        }
+    }
+
+    fn gpu_busy(io: &mut PmuIo<'_, '_>) -> (bool, u32, u32) {
+        let bad = |value: u32| (value >> 20) == 0xbad;
+        match (io.register(0x40_0700), io.register(0x00_2640)) {
+            (Ok(gr), Ok(eng)) => {
+                (bad(gr) || bad(eng) || gr != 0 || (eng & 0x8000_0000) != 0, gr, eng)
+            }
+            (gr, eng) => (true, gr.unwrap_or(u32::MAX), eng.unwrap_or(u32::MAX)),
+        }
+    }
+
+    #[inline(never)]
+    fn service_job_idle(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        now: u64,
+        power_mw: Option<u32>,
+        eff_power_limit_mw: u32,
+    ) -> Option<bool> {
+        let pci = io.aperture.guard.pci_token();
+        let enabled = unsafe { nv_rs_gp10x_job_idle() } != 0;
+        let low_clocks = gp10x_idle::job_low_clocks(self.idle_minimums, self.current.clocks)
+            .or_else(|| {
+                self.boost3.as_ref().filter(|b3| b3.job_idle.is_low()).map(|_| self.current.clocks)
+            });
+        let current = self.current;
+        let (step, rated, rated_idx, busy, mem_lowered) = {
+            let b3 = self.boost3.as_mut()?;
+            if !enabled && !b3.job_idle.is_dropped() {
+                return Some(true);
+            }
+            let busy = Self::gpu_busy(io);
+            let step = b3.job_idle.tick(
+                enabled,
+                busy.0,
+                now,
+                current.clocks.gpc_khz,
+                low_clocks.is_some(),
+            );
+            (step, b3.rated_point(), b3.ladder().rated_idx(), busy, b3.job_mem_lowered)
+        };
+        let entering_low = matches!(step, gp10x_idle::JobIdleStep::Low)
+            && low_clocks.is_some_and(|clocks| clocks.gpc_khz < current.clocks.gpc_khz);
+        let memory = gp10x_idle::job_memory_action(
+            step,
+            entering_low,
+            unsafe { nv_rs_gp10x_job_idle_mem() } != 0 && self.gp102 && !self.mclk_restore_failed,
+            self.mclk_p0_active,
+            mem_lowered,
+        );
+        let mut hop_from = None;
+        let (target, event, idx) = match step {
+            gp10x_idle::JobIdleStep::Run { climb } => return Some(climb),
+            gp10x_idle::JobIdleStep::Rated if current.clocks.gpc_khz <= rated.clocks.gpc_khz => {
+                (current, None, None)
+            }
+            gp10x_idle::JobIdleStep::Rated => (rated, Some(JOB_IDLE_LOG_RATED), Some(rated_idx)),
+            gp10x_idle::JobIdleStep::Low => match low_clocks {
+                Some(_)
+                    if memory == gp10x_idle::JobMemoryAction::Lower
+                        && !self.job_idle_lower_memory(io, transport) =>
+                {
+                    return None;
+                }
+                Some(clocks) if entering_low => {
+                    let event = if self.mclk_p0_active || !self.gp102 {
+                        JOB_IDLE_LOG_LOW
+                    } else {
+                        JOB_IDLE_LOG_LOW_MEM_P8
+                    };
+                    (OperatingPoint { clocks, rail: current.rail }, Some(event), None)
+                }
+                _ => (current, None, None),
+            },
+            gp10x_idle::JobIdleStep::Resume { gpc_khz, from_low, churn_off } => {
+                if churn_off {
+                    unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_CHURN, 0, 0) };
+                }
+                let b3 = self.boost3.as_mut()?;
+                let idx = b3.ladder().index_at_or_below(gpc_khz);
+                let point = b3.ladder().get(idx).unwrap_or(rated);
+                hop_from = Some(if current.clocks.gpc_khz < rated.clocks.gpc_khz {
+                    rated_idx.min(idx)
+                } else {
+                    b3.ladder().index_at_or_below(current.clocks.gpc_khz).min(idx)
+                });
+                let event = if from_low { JOB_IDLE_LOG_BACK_FROM_LOW } else { JOB_IDLE_LOG_BACK };
+                (point, Some(event), Some(idx))
+            }
+        };
+        if matches!(step, gp10x_idle::JobIdleStep::Rated) && low_clocks.is_none() {
+            unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_NO_LOW_POINT, 0, 0) };
+        }
+        if target != self.current {
+            let mut moved = Ok(());
+            if memory == gp10x_idle::JobMemoryAction::Raise {
+                let why = if busy.0 && enabled {
+                    (JOB_IDLE_LOG_MEM_UP, busy.1, busy.2)
+                } else {
+                    (JOB_IDLE_LOG_MEM_UP_SWITCHED_OFF, 0, 0)
+                };
+                let first = hop_from
+                    .and_then(|at| self.boost3.as_ref().and_then(|b3| b3.ladder().get(at)))
+                    .unwrap_or(rated);
+                moved = self.transition_operating_point(io, transport, first);
+                if moved.is_ok() && !self.job_idle_raise_memory(io, transport, why) {
+                    if let (Some(b3), Some(at)) = (self.boost3.as_mut(), hop_from) {
+                        b3.gov.rebase(at);
+                    }
+                    return None;
+                }
+            }
+            if let (Some(mut at), Some(idx)) = (hop_from, idx) {
+                while moved.is_ok() && at < idx {
+                    let hop = self.boost3.as_ref().and_then(|b3| b3.ladder().get(at));
+                    if let Some(hop) = hop.filter(|hop| *hop != self.current) {
+                        moved = self.transition_operating_point(io, transport, hop);
+                    }
+                    at = at.saturating_add(gp10x_idle::JOB_IDLE_RESUME_HOP_BINS);
+                }
+            }
+            let moved = moved.and_then(|()| self.transition_operating_point(io, transport, target));
+            if let Err(err) = moved {
+                unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_FAILED, err.0, 0) };
+                if let Some(b3) = self.boost3.as_mut() {
+                    b3.job_idle.step_failed();
+                    if core::mem::replace(&mut b3.job_mem_lowered, false) {
+                        unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_MEM_STAYS_P8, 2, 0) };
+                    }
+                }
+                self.boost3_transition_failed(io, transport, rated, now, err);
+                return None;
+            }
+            if let Some(event) = event {
+                unsafe {
+                    nv_rs_gp10x_job_idle_log(
+                        pci,
+                        event,
+                        target.clocks.gpc_khz / 2000,
+                        target.rail.target_uv / 1000,
+                    )
+                };
+            }
+            self.emit_boost3_transition(io, target, power_mw, false);
+        }
+        if let (Some(b3), Some(idx)) = (self.boost3.as_mut(), idx) {
+            b3.gov.rebase(idx);
+        }
+        crate::rmapi_node::gp10x_publish_power_volt(
+            pci,
+            Some(self.current.rail.target_uv),
+            power_mw.unwrap_or(0),
+            eff_power_limit_mw,
+            Some(self.current.clocks.gpc_khz / 2000),
+        );
+        None
+    }
+
+    fn leave_job_idle(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        for_restore: bool,
+    ) {
+        let clocks_back = self.leave_job_idle_clocks(io, transport);
+        let owed = self.boost3.as_ref().is_some_and(|b3| b3.job_mem_lowered);
+        if owed && !for_restore && clocks_back {
+            let _ = self.job_idle_raise_memory(
+                io,
+                transport,
+                (JOB_IDLE_LOG_MEM_UP_STEP_DOWN, 0, 0),
+            );
+        } else if let Some(b3) = self.boost3.as_mut() {
+            b3.job_mem_lowered = false;
+        }
+    }
+
+    fn job_idle_lower_memory(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> bool {
+        let pci = io.aperture.guard.pci_token();
+        match self.restore_mclk_p8(io, transport) {
+            Ok(()) => {
+                if let Some(b3) = self.boost3.as_mut() {
+                    b3.job_mem_lowered = true;
+                }
+                unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_MEM_DOWN, 0, 0) };
+                true
+            }
+            Err(err) => {
+                unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_MEM_FAILED, err.0, 0) };
+                if let Some(b3) = self.boost3.as_mut() {
+                    b3.job_idle.step_failed();
+                }
+                false
+            }
+        }
+    }
+
+    fn job_idle_raise_memory(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        why: (u32, u32, u32),
+    ) -> bool {
+        if let Some(b3) = self.boost3.as_mut() {
+            b3.job_mem_lowered = false;
+        }
+        if self.mclk_p0_active {
+            return true;
+        }
+        let pci = io.aperture.guard.pci_token();
+        if self.mclk_restore_failed || self.thermal_guard.p0_denied() || transport.has_failed() {
+            let denied = u32::from(self.thermal_guard.p0_denied());
+            unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_MEM_STAYS_P8, denied, 0) };
+            return true;
+        }
+        match self.raise_mclk_p0(io, transport) {
+            Ok(()) => {
+                unsafe { nv_rs_gp10x_job_idle_log(pci, why.0, why.1, why.2) };
+                true
+            }
+            Err(err) => {
+                unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_MEM_FAILED, err.0, 1) };
+                if let Some(b3) = self.boost3.as_mut() {
+                    b3.job_idle.step_failed();
+                }
+                false
+            }
+        }
+    }
+
+    fn leave_job_idle_clocks(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> bool {
+        let Some(b3) = self.boost3.as_mut() else {
+            return true;
+        };
+        if !b3.job_idle.is_dropped() {
+            return true;
+        }
+        let was_low = b3.job_idle.is_low();
+        b3.job_idle.abandon();
+        let (rated, rated_idx) = (b3.rated_point(), b3.ladder().rated_idx());
+        if !was_low || !self.raised || self.current.clocks.gpc_khz >= rated.clocks.gpc_khz {
+            return true;
+        }
+        b3.gov.rebase(rated_idx);
+        let target = OperatingPoint { clocks: rated.clocks, rail: self.current.rail };
+        if let Err(err) = self.transition_operating_point(io, transport, target) {
+            let pci = io.aperture.guard.pci_token();
+            unsafe { nv_rs_gp10x_job_idle_log(pci, JOB_IDLE_LOG_FAILED, err.0, 0) };
+            if let Some(b3) = self.boost3.as_mut() {
+                b3.job_idle.step_failed();
+            }
+            return false;
+        }
+        true
     }
 }
 
